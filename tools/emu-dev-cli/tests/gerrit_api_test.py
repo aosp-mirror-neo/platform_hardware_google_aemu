@@ -23,16 +23,23 @@ import gzip
 import http.client
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
 import urllib.error
 
-from core.actor_policy import ActorKind, ActorPolicy
-from core.errors import AuthError, ExecutionError, UsageError
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    ERROR_CODE_POLICY_DENIED,
+    ERROR_CODE_PUSH_OPTION_DENIED,
+    StateGateMode,
+)
+from core.errors import AuthError, ExecutionError, FormalGateError, UsageError
 from core.git import FakeGitService, ProdGitService
-from core.process import FakeProcessRunner
+from core.process import FakeProcessRunner, ProcessResult
 from lib.gerrit_api import (
     GerritClient,
     GerritCommentMessage,
@@ -163,7 +170,10 @@ class GerritApiTest(unittest.TestCase):
             self.assertEqual(len(resolved_t.messages), 2)
 
     def test_post_review_replies_batches_by_patchset(self) -> None:
-        client = GerritClient(token="fake-token")
+        client = GerritClient(
+            token="fake-token",
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+        )
         replies = [
             GerritReplyInput(
                 comment_id="c_ps2",
@@ -689,6 +699,240 @@ class GerritApiTest(unittest.TestCase):
         self.assertEqual(client._request_json("/a/changes/?q=status:open"), [])
         self.assertTrue(client._urllib_auth_failed)
         self.assertEqual(mock_acquire_token.call_count, 1)
+
+    def test_gerrit_client_actor_policy_enforces_mutations_and_change_edits(self) -> None:
+        reply = GerritReplyInput(comment_id="c1", file_path="a.py", line=1, patch_set=1, message="Done.")
+        auto_advisory = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT, state_gate_mode=StateGateMode.ADVISORY
+        )
+        locked_human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True
+        )
+        unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        ambiguous = ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)
+        failed_role = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False
+        )
+
+        # Interactive review calls succeed for unlocked HUMAN; change edits remain blocked.
+        human_client = GerritClient(token="fake-token", actor_policy=unlocked_human)
+        with mock.patch.object(human_client, "_request_json", return_value={}) as mock_json, mock.patch.object(
+            human_client, "_request_raw", return_value=""
+        ) as mock_raw:
+            human_client.post_review_replies("42659931", [reply])
+            self.assertTrue(human_client.set_revision_file_reviewed("42659931", "a.py", reviewed=True))
+            self.assertEqual(mock_json.call_count, 1)
+            self.assertEqual(mock_raw.call_count, 1)
+            mock_raw.reset_mock()
+            for fn in (
+                lambda: human_client.save_change_edit_file("42659931", "a.py", "x"),
+                lambda: human_client.set_commit_message("42659931", "feat: x"),
+                lambda: human_client.publish_change_edit("42659931"),
+                lambda: human_client.discard_change_edit("42659931"),
+                # Per-call looser override must NOT relax stricter bound HUMAN policy.
+                lambda: human_client.save_change_edit_file(
+                    "42659931", "a.py", "x", actor_policy=auto_advisory
+                ),
+                lambda: human_client.set_commit_message(
+                    "42659931", "feat: x", actor_policy=auto_advisory
+                ),
+                lambda: human_client.publish_change_edit("42659931", actor_policy=auto_advisory),
+                lambda: human_client.discard_change_edit("42659931", actor_policy=auto_advisory),
+            ):
+                with self.assertRaises(AuthError) as cm:
+                    fn()
+                self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+            mock_raw.assert_not_called()
+
+        # Locked HUMAN, AMBIGUOUS, and failed role agent are blocked on ALL 6 methods,
+        # even when a looser per-call actor_policy is supplied.
+        for denied_policy in (locked_human, ambiguous, failed_role):
+            client = GerritClient(token="fake-token", actor_policy=denied_policy)
+            with mock.patch.object(client, "_request_json") as mock_json, mock.patch.object(
+                client, "_request_raw"
+            ) as mock_raw:
+                for fn in (
+                    lambda: client.post_review_replies("42659931", [reply]),
+                    lambda: client.post_review_replies("42659931", [reply], actor_policy=auto_advisory),
+                    lambda: client.set_revision_file_reviewed("42659931", "a.py", reviewed=True),
+                    lambda: client.set_revision_file_reviewed(
+                        "42659931", "a.py", reviewed=True, actor_policy=auto_advisory
+                    ),
+                    lambda: client.save_change_edit_file("42659931", "a.py", "x"),
+                    lambda: client.set_commit_message("42659931", "feat: x"),
+                    lambda: client.publish_change_edit("42659931"),
+                    lambda: client.discard_change_edit("42659931"),
+                ):
+                    with self.assertRaises(AuthError) as cm:
+                        fn()
+                    self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+                mock_json.assert_not_called()
+                mock_raw.assert_not_called()
+
+        enforce_client = GerritClient(
+            token="fake-token",
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT, state_gate_mode=StateGateMode.ENFORCE
+            ),
+        )
+        with mock.patch.object(enforce_client, "_request_json", return_value={}) as mock_json:
+            enforce_client.post_review_replies("42659931", [reply])
+            enforce_client.post_review_replies("42659931", [reply], actor_policy=unlocked_human)
+            self.assertEqual(mock_json.call_count, 2)
+            with self.assertRaises(AuthError):
+                enforce_client.post_review_replies("42659931", [reply], actor_policy=locked_human)
+        for fn in (
+            lambda: enforce_client.save_change_edit_file("42659931", "a.py", "x"),
+            lambda: enforce_client.save_change_edit_file(
+                "42659931", "a.py", "x", actor_policy=auto_advisory
+            ),
+            lambda: enforce_client.set_commit_message("42659931", "feat: x"),
+            lambda: enforce_client.set_commit_message(
+                "42659931", "feat: x", actor_policy=auto_advisory
+            ),
+            lambda: enforce_client.publish_change_edit("42659931"),
+            lambda: enforce_client.publish_change_edit("42659931", actor_policy=auto_advisory),
+            lambda: enforce_client.discard_change_edit("42659931"),
+            lambda: enforce_client.discard_change_edit("42659931", actor_policy=auto_advisory),
+        ):
+            with self.assertRaises(FormalGateError) as cm:
+                fn()
+            self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+
+        advisory_client = GerritClient(
+            token="fake-token",
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT, state_gate_mode=StateGateMode.ADVISORY
+            ),
+        )
+        with mock.patch.object(advisory_client, "_request_raw", return_value="{}") as mock_raw:
+            self.assertEqual(advisory_client.save_change_edit_file("42659931", "a.py", "x")["status"], "ok")
+            self.assertEqual(advisory_client.set_commit_message("42659931", "feat: x")["status"], "ok")
+            self.assertEqual(advisory_client.publish_change_edit("42659931")["status"], "ok")
+            self.assertEqual(advisory_client.discard_change_edit("42659931")["status"], "ok")
+            self.assertEqual(mock_raw.call_count, 4)
+
+    def test_upload_cl_respects_notify_none_and_blocks_disallowed_options(self) -> None:
+        for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS):
+            git = FakeGitService()
+            git.queue_repo_upload_response(returncode=0, stdout="Upload succeeded")
+            policy = ActorPolicy.for_testing(actor_kind=kind)
+            res = upload_cl(
+                Path("/tmp/repo"),
+                notify="NONE",
+                git_service=git,
+                actor_policy=policy,
+            )
+            self.assertEqual(res["notify"], "NONE")
+            self.assertEqual(git.config_values.get("push.negotiate"), "false")
+            self.assertIn("notify=NONE", git.repo_upload_calls[0].args)
+
+            for kwargs in ({"notify": "ALL"}, {"extra_options": ("submit",)}):
+                with self.assertRaises(AuthError) as cm:
+                    upload_cl(
+                        Path("/tmp/repo"),
+                        git_service=git,
+                        actor_policy=policy,
+                        **kwargs,
+                    )
+                self.assertEqual(cm.exception.error_code, ERROR_CODE_PUSH_OPTION_DENIED)
+
+        # AUTONOMOUS_AGENT + ENFORCE blocks gate bypass and suppresses --no-verify retries.
+        enforce_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        enforce_runner = FakeProcessRunner()
+        enforce_runner.queue_response(returncode=0, stdout="")  # git config
+        enforce_runner.register_prefix(
+            ["repo", "upload"],
+            ProcessResult(
+                args=("repo",),
+                returncode=1,
+                stderr="Hook failed; use --no-verify to bypass",
+            ),
+        )
+        with mock.patch.dict("os.environ", {"AEMU_SKIP_REVIEW_SWARM": "1"}):
+            with self.assertRaises(ExecutionError):
+                upload_cl(
+                    Path("/tmp/repo"),
+                    process_runner=enforce_runner,
+                    actor_policy=enforce_policy,
+                )
+        with self.assertRaises(RuntimeError):
+            upload_cl(
+                Path("/tmp/repo"),
+                process_runner=enforce_runner,
+                actor_policy=enforce_policy,
+            )
+        self.assertFalse(any("--no-verify" in call.args for call in enforce_runner.calls))
+
+        # ADVISORY allows automatic --no-verify retry when repo upload suggests it.
+        advisory_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ADVISORY,
+        )
+        advisory_git = FakeGitService()
+        advisory_git.queue_repo_upload_response(
+            returncode=1,
+            stderr="Hook failed; pass --no-verify to upload anyway",
+        )
+        advisory_git.queue_repo_upload_response(
+            returncode=0,
+            stdout="Upload succeeded with --no-verify",
+        )
+        adv_res = upload_cl(
+            Path("/tmp/repo"),
+            git_service=advisory_git,
+            actor_policy=advisory_policy,
+        )
+        self.assertEqual(adv_res["status"], "success")
+        self.assertEqual(len(advisory_git.repo_upload_calls), 2)
+        self.assertIn("--no-verify", advisory_git.repo_upload_calls[1].args)
+
+        # Bound ENFORCE on ProdGitService monotonically overrides None or ADVISORY actor_policy
+        # before any `.git/config` mutation or `--no-verify` retry.
+        for override_pol in (None, advisory_policy):
+            bound_runner = FakeProcessRunner()
+            bound_git = ProdGitService(
+                bound_runner,
+                default_cwd=Path("/tmp/repo"),
+                actor_policy=enforce_policy,
+            )
+            with mock.patch.dict("os.environ", {"AEMU_SKIP_REVIEW_SWARM": "1"}):
+                with self.assertRaises(ExecutionError):
+                    upload_cl(
+                        Path("/tmp/repo"),
+                        git_service=bound_git,
+                        actor_policy=override_pol,
+                    )
+            self.assertEqual(bound_runner.calls, [])
+
+            bound_retry_runner = FakeProcessRunner()
+            bound_retry_runner.queue_response(returncode=0, stdout="")  # git config
+            bound_retry_runner.queue_response(
+                returncode=1,
+                stderr="Hook failed; use --no-verify to bypass",
+            )
+            bound_retry_git = ProdGitService(
+                bound_retry_runner,
+                default_cwd=Path("/tmp/repo"),
+                actor_policy=enforce_policy,
+            )
+            with mock.patch.dict("os.environ", {}, clear=False):
+                os.environ.pop("AEMU_SKIP_REVIEW_SWARM", None)
+                with self.assertRaisesRegex(
+                    RuntimeError,
+                    r"StateGateMode\.ENFORCE suppressed '--no-verify' retry",
+                ):
+                    upload_cl(
+                        Path("/tmp/repo"),
+                        git_service=bound_retry_git,
+                        actor_policy=override_pol,
+                    )
+            self.assertFalse(
+                any("--no-verify" in call.args for call in bound_retry_runner.calls)
+            )
 
 
 if __name__ == "__main__":

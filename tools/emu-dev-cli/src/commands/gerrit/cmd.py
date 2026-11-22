@@ -30,7 +30,13 @@ from commands.gerrit.ping_for_review import (
     PingArgs,
     PingResult,
 )
+from commands.gerrit.reply_queue import (
+    build_direct_reply,
+    publish_replies_from_queue,
+    stage_reply_in_queue,
+)
 from commands.gerrit.stack import GerritStackCommand
+from core.actor_policy import ActorPolicy
 from core.command import (
     Command,
     CommandGroup,
@@ -39,6 +45,7 @@ from core.command import (
     bind_command,
 )
 from core.context import ExecutionContext
+from core.errors import EmuCliError
 from lib.gerrit_api import (
     DEFAULT_GERRIT_HOST,
     GerritClient,
@@ -48,6 +55,11 @@ from lib.gerrit_api import (
     render_comments_markdown,
     resolve_project_repo_path,
     upload_cl,
+)
+from lib.gerrit_policy import (
+    STAGE_ONLY_POLICY_REMEDIATION,
+    require_gerrit_review_action,
+    resolve_effective_actor_policy,
 )
 from lib.output import format_markdown_table
 from workflows.core import get_state_base_dir, resume_workflow_session
@@ -309,166 +321,92 @@ def handle_gerrit_checkout(args: argparse.Namespace) -> CommandResult:
     )
 
 
-def handle_gerrit_reply(args: argparse.Namespace) -> CommandResult:
+def handle_gerrit_reply(
+    args: argparse.Namespace,
+    *,
+    ctx: ExecutionContext | None = None,
+    actor_policy: ActorPolicy | None = None,
+) -> CommandResult:
     """Stages or publishes Gerrit comment replies and resolution states."""
     json_mode = getattr(args, "json", False)
+    stage_only = bool(getattr(args, "stage_only", False))
+    action_label = "stage Gerrit review reply (--stage-only)" if stage_only else "post Gerrit review reply"
+    policy = require_gerrit_review_action(
+        action_label,
+        actor_policy=actor_policy,
+        ctx=ctx,
+        remediation=STAGE_ONLY_POLICY_REMEDIATION if stage_only else None,
+    )
     if args.from_queue:
         q_path = Path(args.from_queue)
         if not q_path.is_file():
             return _fail(f"Queue file not found: {q_path}", json_mode=json_mode)
-        q_data = json.loads(q_path.read_text(encoding="utf-8"))
-        client = GerritClient(host=args.host)
-        published_total = 0
-        for cl_entry in q_data.get("cls") or []:
-            cl_num = str(cl_entry.get("cl_number") or cl_entry.get("change_id"))
-            replies: list[GerritReplyInput] = []
-            for thread in cl_entry.get("unresolved_threads") or []:
-                if thread.get("published"):
-                    continue
-                msg = (thread.get("staged_reply") or "").strip() or "Done."
-                comment_id = str(
-                    thread.get("leaf_id") or thread.get("root_id") or ""
-                )
-                if not comment_id:
-                    continue
-                replies.append(
-                    GerritReplyInput(
-                        comment_id=comment_id,
-                        file_path=str(thread.get("file_path", "")),
-                        line=int(thread.get("line") or 0),
-                        patch_set=int(thread.get("patch_set") or 1),
-                        message=msg,
-                        resolve=bool(thread.get("resolve", True)),
-                    )
-                )
-            if replies:
-                client.post_review_replies(
-                    cl_num,
-                    replies,
-                    top_message=args.message or None,
-                )
-                for thread in cl_entry.get("unresolved_threads") or []:
-                    thread["published"] = True
-                published_total += len(replies)
-        q_path.write_text(json.dumps(q_data, indent=2), encoding="utf-8")
+        client = GerritClient(host=args.host, actor_policy=policy)
+        published_total = publish_replies_from_queue(q_path, client, top_message=args.message or None)
         if json_mode:
-            _print_json(
-                {
-                    "status": "success",
-                    "published_replies": published_total,
-                    "queue_file": str(q_path),
-                }
-            )
+            _print_json({"status": "success", "published_replies": published_total, "queue_file": str(q_path)})
         else:
             print(f"Published {published_total} reply(s) from {q_path}")
-        return CommandResult.success(
-            action="gerrit reply",
-            metadata={META_KEY_ALREADY_RENDERED: True},
-        )
+        return CommandResult.success(action="gerrit reply", metadata={META_KEY_ALREADY_RENDERED: True})
 
     try:
         ident = _resolve_cl_or_exit(args.cl, args.repo, json_mode=json_mode)
     except ValueError as exc:
         return _fail(str(exc), json_mode=json_mode)
-    if args.stage_only:
+    if stage_only:
         if not args.queue_file or not args.comment_id or not args.message:
-            return _fail(
-                "--stage-only requires --queue-file, --comment-id, and --message.",
-                json_mode=json_mode,
-            )
+            return _fail("--stage-only requires --queue-file, --comment-id, and --message.", json_mode=json_mode)
         q_path = Path(args.queue_file)
         if not q_path.is_file():
             return _fail(f"Queue file not found: {q_path}", json_mode=json_mode)
-        q_data = json.loads(q_path.read_text(encoding="utf-8"))
-        matched = False
-        for cl_entry in q_data.get("cls") or []:
-            if str(cl_entry.get("cl_number")) != ident and str(
-                cl_entry.get("change_id")
-            ) != ident:
-                continue
-            for thread in cl_entry.get("unresolved_threads") or []:
-                if args.comment_id in (
-                    thread.get("root_id"),
-                    thread.get("leaf_id"),
-                ):
-                    thread["staged_reply"] = args.message
-                    thread["resolve"] = not args.unresolve
-                    matched = True
-        if not matched:
-            return _fail(
-                f"Comment ID {args.comment_id} not found for CL {ident} in {q_path}",
-                json_mode=json_mode,
-            )
-        q_path.write_text(json.dumps(q_data, indent=2), encoding="utf-8")
+        if not stage_reply_in_queue(
+            q_path, ident, comment_id=args.comment_id, message=args.message, resolve=not args.unresolve
+        ):
+            return _fail(f"Comment ID {args.comment_id} not found for CL {ident} in {q_path}", json_mode=json_mode)
         if json_mode:
-            _print_json(
-                {
-                    "status": "success",
-                    "staged": True,
-                    "cl": ident,
-                    "comment_id": args.comment_id,
-                }
-            )
+            _print_json({"status": "success", "staged": True, "cl": ident, "comment_id": args.comment_id})
         else:
             print(f"Staged reply for comment {args.comment_id} on CL {ident}")
-        return CommandResult.success(
-            action="gerrit reply",
-            metadata={META_KEY_ALREADY_RENDERED: True},
-        )
+        return CommandResult.success(action="gerrit reply", metadata={META_KEY_ALREADY_RENDERED: True})
 
-    client = GerritClient(host=args.host)
+    client = GerritClient(host=args.host, actor_policy=policy)
     replies_to_post: list[GerritReplyInput] = []
     if args.comment_id:
-        threads = client.get_comment_threads(ident, include_resolved=True)
-        target_thread = None
-        for thread in threads:
-            if args.comment_id in (thread.root_id, thread.leaf_id):
-                target_thread = thread
-                break
-        if target_thread is None:
-            return _fail(
-                f"Comment ID {args.comment_id} not found on CL {ident}",
-                json_mode=json_mode,
-            )
-        replies_to_post.append(
-            GerritReplyInput(
-                comment_id=target_thread.leaf_id,
-                file_path=target_thread.file_path,
-                line=target_thread.line,
-                patch_set=target_thread.patch_set,
-                message=args.message or "Done.",
-                resolve=not bool(args.unresolve),
-            )
+        reply_input = build_direct_reply(
+            client, ident, args.comment_id, message=args.message or "Done.", resolve=not bool(args.unresolve)
         )
-    client.post_review_replies(
-        ident,
-        replies_to_post,
-        top_message=None if args.comment_id else (args.message or None),
-    )
+        if reply_input is None:
+            return _fail(f"Comment ID {args.comment_id} not found on CL {ident}", json_mode=json_mode)
+        replies_to_post.append(reply_input)
+    client.post_review_replies(ident, replies_to_post, top_message=None if args.comment_id else (args.message or None))
     if json_mode:
-        _print_json(
-            {
-                "status": "success",
-                "cl": ident,
-                "posted_replies": len(replies_to_post),
-            }
-        )
+        _print_json({"status": "success", "cl": ident, "posted_replies": len(replies_to_post)})
     else:
         print(f"Posted review reply to CL {ident}")
-    return CommandResult.success(
-        action="gerrit reply",
-        metadata={META_KEY_ALREADY_RENDERED: True},
-    )
+    return CommandResult.success(action="gerrit reply", metadata={META_KEY_ALREADY_RENDERED: True})
 
 
-def handle_gerrit_upload(args: argparse.Namespace) -> CommandResult:
+def handle_gerrit_upload(
+    args: argparse.Namespace,
+    *,
+    ctx: ExecutionContext | None = None,
+    actor_policy: ActorPolicy | None = None,
+) -> CommandResult:
     """Uploads current branch to Gerrit via repo upload."""
     json_mode = getattr(args, "json", False)
+    eff_policy = resolve_effective_actor_policy(actor_policy, ctx=ctx)
     try:
         result = upload_cl(
             Path(args.repo).resolve(),
             presubmit=not args.no_presubmit,
+            notify=getattr(args, "notify", "OWNER"),
+            extra_options=getattr(args, "push_options", ()) or (),
+            git_service=ctx.git_service if ctx is not None else None,
+            process_runner=ctx.process_runner if ctx is not None else None,
+            actor_policy=eff_policy,
         )
+    except EmuCliError:
+        raise
     except Exception as exc:
         return _fail(str(exc), json_mode=json_mode)
 
@@ -744,7 +682,7 @@ class GerritReplyCommand(Command[argparse.Namespace, Any]):
     def execute(
         self, args: argparse.Namespace, ctx: ExecutionContext | None = None
     ) -> CommandResult:
-        return handle_gerrit_reply(args)
+        return handle_gerrit_reply(args, ctx=ctx)
 
 
 class GerritUploadCommand(Command[argparse.Namespace, Any]):
@@ -762,11 +700,24 @@ class GerritUploadCommand(Command[argparse.Namespace, Any]):
             action="store_true",
             help="Omit --label Presubmit-Ready+1 when uploading",
         )
+        parser.add_argument(
+            "--notify",
+            default="OWNER",
+            help="Gerrit notification setting (default: OWNER; NONE to suppress)",
+        )
+        parser.add_argument(
+            "-o",
+            "--push-option",
+            dest="push_options",
+            action="append",
+            default=[],
+            help="Additional Gerrit push option passed to repo upload (-o key=value)",
+        )
 
     def execute(
         self, args: argparse.Namespace, ctx: ExecutionContext | None = None
     ) -> CommandResult:
-        return handle_gerrit_upload(args)
+        return handle_gerrit_upload(args, ctx=ctx)
 
 
 class GerritWaitCommand(Command[argparse.Namespace, Any]):
@@ -900,7 +851,7 @@ class GerritUiCommand(Command[argparse.Namespace, Any]):
     def execute(
         self, args: argparse.Namespace, ctx: ExecutionContext | None = None
     ) -> CommandResult:
-        return handle_gerrit_ui(args)
+        return handle_gerrit_ui(args, ctx=ctx)
 
 
 class GerritCommand(CommandGroup):
@@ -935,7 +886,12 @@ def register_parser(subparsers: Any) -> argparse.ArgumentParser:
     return GerritCommand().register(subparsers)
 
 
-def handle_gerrit_ui(args: argparse.Namespace) -> CommandResult:
+def handle_gerrit_ui(
+    args: argparse.Namespace,
+    *,
+    ctx: ExecutionContext | None = None,
+    actor_policy: ActorPolicy | None = None,
+) -> CommandResult:
     """Starts the fast multi-commit Gerrit web UI or exports a static snapshot."""
     from commands.gerrit.ui_server import serve_gerrit_ui
 
@@ -947,6 +903,7 @@ def handle_gerrit_ui(args: argparse.Namespace) -> CommandResult:
         query=args.query,
         open_browser=not args.no_browser,
         export_static_path=args.export_static,
+        actor_policy=resolve_effective_actor_policy(actor_policy, ctx=ctx),
     )
     return CommandResult.success(
         action="gerrit ui",

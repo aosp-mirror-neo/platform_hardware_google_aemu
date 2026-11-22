@@ -37,6 +37,7 @@ from lib.gerrit_api import (
     GerritClient,
     parse_cl_identifier,
 )
+from lib.gerrit_policy import require_gerrit_remote_mutation
 
 DEFAULT_PING_TIMEOUT_SEC = 1800
 DEFAULT_PING_POLL_INTERVAL_SEC = 20
@@ -220,10 +221,16 @@ class GerritPingForReviewCommand(Command[PingArgs, PingResult]):
     def validate(
         self, args: PingArgs | argparse.Namespace, ctx: ExecutionContext
     ) -> PingArgs:
-        del ctx
-        if isinstance(args, PingArgs):
-            return self._validate_ping_args(args)
-        return self.parse_args(args)
+        validated = (
+            self._validate_ping_args(args)
+            if isinstance(args, PingArgs)
+            else self.parse_args(args)
+        )
+        require_gerrit_remote_mutation(
+            f"ping reviewer '{validated.to}' for ag/{validated.cl}",
+            ctx=ctx,
+        )
+        return validated
 
     def _validate_ping_args(self, args: PingArgs) -> PingArgs:
         resolved_to = normalize_chat_dm_recipient(
@@ -280,7 +287,10 @@ class GerritPingForReviewCommand(Command[PingArgs, PingResult]):
         if self._gerrit_client_factory is not None:
             return self._gerrit_client_factory(ctx, host)
         return GerritClient(
-            host=host, runner=ctx.process_runner, prefer_cli=True
+            host=host,
+            runner=ctx.process_runner,
+            prefer_cli=True,
+            actor_policy=ctx.actor_policy,
         )
 
     def execute(

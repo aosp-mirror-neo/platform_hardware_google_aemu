@@ -97,13 +97,9 @@ _DEDICATED_REQUIREMENTS = frozenset(
 GerritClientBuilder = Callable[[ExecutionContext, str], GerritClient]
 
 
-def build_gerrit_client(
-    ctx: ExecutionContext, host: str, factory: GerritClientBuilder | None = None
-) -> GerritClient:
+def build_gerrit_client(ctx: ExecutionContext, host: str, factory: GerritClientBuilder | None = None) -> GerritClient:
     """Returns a client from `factory` (tests), or the gob-curl backed GerritClient for `host`."""
-    if factory is not None:
-        return factory(ctx, host)
-    return GerritClient(host=host, runner=ctx.process_runner, prefer_cli=True)
+    return factory(ctx, host) if factory is not None else GerritClient(host=host, runner=ctx.process_runner, prefer_cli=True, actor_policy=ctx.actor_policy)
 
 
 def _signed(score: int) -> str:

@@ -12,17 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gerrit REST API client and local Git workspace coordination utilities.
-
-Provides authenticated inspection of Gerrit changes, comment thread tree
-reconstruction, automated inline reply and thread resolution publishing,
-active review polling, and local repository checkout/upload operations.
-"""
+"""Gerrit REST API client and local Git workspace coordination utilities."""
 
 from __future__ import annotations
 
 import base64
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 import gzip
@@ -43,9 +39,14 @@ import urllib.request
 import xml.etree.ElementTree as ET
 
 from clients.oauth import OAuthTokenManager, get_ssl_context
+from core.actor_policy import ActorPolicy
 from core.git import GitService, ProdGitService
 from core.poller import poll_until
 from core.process import ProcessRunner, SubprocessRunner
+from lib.gerrit_policy import (
+    require_change_edit_policy,
+    require_gerrit_review_action,
+)
 from lib.gerrit_upload import upload_cl as upload_cl
 from lib.workspace import WorkspacePathResolver
 
@@ -331,6 +332,7 @@ class GerritClient:
         gob_curl_bin: str | None = None,
         prefer_cli: bool = False,
         urlopen: Callable[..., Any] | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         self.host = host.rstrip("/")
         self.api_host = self.host.replace(
@@ -340,6 +342,7 @@ class GerritClient:
         self._runner = runner
         self._gob_curl_bin = gob_curl_bin
         self._urlopen = urlopen
+        self._actor_policy = actor_policy
         self._urllib_auth_failed = bool(prefer_cli and token is None)
         self._conn_lock = threading.Lock()
         self._idle_conns: dict[str, list[http.client.HTTPSConnection]] = {}
@@ -348,6 +351,11 @@ class GerritClient:
             scopes=[GERRIT_OAUTH_SCOPE],
             env_vars=["GERRIT_TOKEN", "OAUTH2_TOKEN", "ANDROID_BUILD_TOKEN"],
         )
+
+    @property
+    def actor_policy(self) -> ActorPolicy | None:
+        """Returns the bound `ActorPolicy`, or `None` for fail-closed lazy lookup."""
+        return self._actor_policy
 
     def close(self) -> None:
         """Closes all pooled idle Keep-Alive HTTPS connections."""
@@ -705,8 +713,18 @@ class GerritClient:
         file_path: str,
         reviewed: bool = True,
         revision: str = "current",
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> bool:
-        """Marks or unmarks a file as reviewed for the authenticated user via `PUT`/`DELETE /changes/{id}/revisions/{rev}/files/{file}/reviewed`."""
+        """Marks or unmarks a file as reviewed for the authenticated user via `PUT`/`DELETE /changes/{id}/revisions/{rev}/files/{file}/reviewed`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_gerrit_review_action(
+            f"set file reviewed state on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         encoded_rev = urllib.parse.quote(str(revision).strip(), safe="")
         clean_path = str(file_path).strip()
@@ -889,17 +907,23 @@ class GerritClient:
         change_id: str | int,
         file_path: str,
         content: str | bytes,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Saves file content to a change edit via `PUT /changes/{id}/edit/{file_path}`."""
+        """Saves file content to a change edit via `PUT /changes/{id}/edit/{file_path}`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"save change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         encoded_file = urllib.parse.quote(file_path.strip(), safe="")
         endpoint = f"/a/changes/{encoded_id}/edit/{encoded_file}"
-        if isinstance(content, str):
-            content_bytes = content.encode("utf-8")
-        else:
-            content_bytes = content
-        b64_content = base64.b64encode(content_bytes).decode("ascii")
-        payload = {"binary_content": b64_content}
+        content_bytes = content.encode("utf-8") if isinstance(content, str) else content
+        payload = {"binary_content": base64.b64encode(content_bytes).decode("ascii")}
         raw_res = self._request_raw(endpoint, method="PUT", data=payload)
         return {
             "status": "ok",
@@ -915,12 +939,20 @@ class GerritClient:
         message: str,
         *,
         notify: str = "OWNER",
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Modifies the commit message of a change edit via `PUT /changes/{id}/message` with mandatory notify: OWNER."""
+        """Modifies the commit message of a change edit with mandatory notify: OWNER.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"edit commit message on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
-        endpoint = f"/a/changes/{encoded_id}/message"
         payload = {"message": message, "notify": notify or "OWNER"}
-        raw_res = self._request_raw(endpoint, method="PUT", data=payload)
+        raw_res = self._request_raw(f"/a/changes/{encoded_id}/message", method="PUT", data=payload)
         return {
             "status": "ok",
             "change_id": str(change_id),
@@ -935,12 +967,20 @@ class GerritClient:
         change_id: str | int,
         *,
         notify: str = "OWNER",
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Publishes the change edit as a new patchset via `POST /changes/{id}/edit:publish` with mandatory notify: OWNER."""
+        """Publishes the change edit as a new patchset with mandatory notify: OWNER.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"publish change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
-        endpoint = f"/a/changes/{encoded_id}/edit:publish"
         payload = {"notify": notify or "OWNER"}
-        raw_res = self._request_raw(endpoint, method="POST", data=payload)
+        raw_res = self._request_raw(f"/a/changes/{encoded_id}/edit:publish", method="POST", data=payload)
         return {
             "status": "ok",
             "change_id": str(change_id),
@@ -952,8 +992,18 @@ class GerritClient:
     def discard_change_edit(
         self,
         change_id: str | int,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Discards the active change edit via `DELETE /changes/{id}/edit`."""
+        """Discards the active change edit via `DELETE /changes/{id}/edit`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"discard change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         endpoint = f"/a/changes/{encoded_id}/edit"
         raw_res = self._request_raw(endpoint, method="DELETE")
@@ -1010,17 +1060,26 @@ class GerritClient:
         change_id: str,
         replies: list[GerritReplyInput],
         top_message: str | None = None,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> list[dict[str, Any]]:
-        """Posts inline comment replies grouped by their target patchset.
+        """Posts inline comment replies grouped by patchset without voting labels.
 
         Voting on review labels (e.g. `Code-Review+2`) is intentionally unsupported
-        and blocked so agents can only reply to and resolve review comment threads.
+        and blocked so actors can only reply to and resolve review comment threads.
+        When provided, `actor_policy` only narrows this client's bound policy.
 
         @param change_id Gerrit CL number or Change-Id.
         @param replies List of `GerritReplyInput` objects specifying `comment_id`, `patch_set`, and `message`.
         @param top_message Optional top-level CL review summary message.
+        @param actor_policy Optional `ActorPolicy` narrowing this client's bound policy.
         @return List of Gerrit ReviewResult response dictionaries.
         """
+        require_gerrit_review_action(
+            f"post review replies on ag/{change_id}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id), safe="")
         by_patchset: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
             lambda: defaultdict(list)
@@ -1736,4 +1795,3 @@ def _detect_git_remote(
     except Exception as exc:
         logging.getLogger(__name__).debug("Ignored error in _detect_git_remote: %s", exc)
     return f"https://googleplex-android.googlesource.com/{project_name}"
-

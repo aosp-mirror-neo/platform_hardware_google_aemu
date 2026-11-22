@@ -80,6 +80,7 @@ from commands.harness.review_swarm_status import (
     write_initial_swarm_status,
 )
 from commands.harness.review_targets import sanitize_target_id
+from core.actor_policy import ActorKind, ActorPolicy
 
 _UNICODE_TAG = "测试_🚀_é"
 _PS1_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -173,7 +174,12 @@ def _make_canonical_receipt(
 def _make_shared_services(
     viewer: str = "dev@google.com",
 ) -> tuple[GerritQueueService, GerritVoteSubmitService]:
-    ctx = GerritWorkspaceContext(default_viewer=viewer, auth_email=viewer)
+    ctx = GerritWorkspaceContext(
+        default_viewer=viewer,
+        auth_email=viewer,
+        actor_policy=ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT),
+    )
     queue_svc = GerritQueueService(context=ctx)
     vote_svc = GerritVoteSubmitService(context=ctx, queue_service=queue_svc)
     return queue_svc, vote_svc

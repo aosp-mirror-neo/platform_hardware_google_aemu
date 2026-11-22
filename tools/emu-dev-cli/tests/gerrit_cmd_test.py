@@ -26,7 +26,20 @@ import unittest
 from unittest import mock
 
 from commands import gerrit
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    ERROR_CODE_POLICY_DENIED,
+    ERROR_CODE_PUSH_OPTION_DENIED,
+    StateGateMode,
+)
+from core.context import ExecutionContext
+from core.errors import AuthError, ExecutionError
+from core.git import FakeGitService
+from core.process import ProcessResult
 from lib.gerrit_api import GerritCommentMessage, GerritCommentThread
+
+AUTONOMOUS_POLICY = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -175,8 +188,9 @@ class GerritCommandTest(unittest.TestCase):
                     "--stage-only",
                 ]
             )
+            ctx = ExecutionContext.for_testing(actor_policy=AUTONOMOUS_POLICY)
             with mock.patch("sys.stdout", io.StringIO()):
-                stage_args._command_instance.execute(stage_args)
+                stage_args._command_instance.execute(stage_args, ctx)
 
             updated = json.loads(q_file.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -189,7 +203,7 @@ class GerritCommandTest(unittest.TestCase):
                 ["gerrit", "reply", "--from-queue", str(q_file)]
             )
             with mock.patch("sys.stdout", io.StringIO()):
-                pub_args._command_instance.execute(pub_args)
+                pub_args._command_instance.execute(pub_args, ctx)
 
             mock_client.post_review_replies.assert_called_once()
             published_q = json.loads(q_file.read_text(encoding="utf-8"))
@@ -318,6 +332,144 @@ class GerritCommandTest(unittest.TestCase):
         self.assertFalse(default_ns.enforce_formal_state_gate)
         flagged_ns = parser.parse_args(["--enforce-formal-state-gate"])
         self.assertTrue(flagged_ns.enforce_formal_state_gate)
+
+    @mock.patch("commands.gerrit.cmd.GerritClient")
+    def test_gerrit_reply_allows_human_and_blocks_locked_or_ambiguous(
+        self, mock_client_cls: mock.MagicMock
+    ) -> None:
+        parser = _build_parser()
+        with tempfile.TemporaryDirectory() as tmp:
+            q_file = Path(tmp) / "queue.json"
+            initial_q = json.dumps({
+                "mode": "single",
+                "cls": [{
+                    "cl_number": "42659931",
+                    "unresolved_threads": [
+                        {"root_id": "c1", "leaf_id": "c1", "staged_reply": "", "published": False}
+                    ],
+                }],
+            })
+            q_file.write_text(initial_q, encoding="utf-8")
+            denied_policies = (
+                ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True),
+                ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS),
+                ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False
+                ),
+            )
+            for denied in denied_policies:
+                ctx = ExecutionContext.for_testing(tmp, actor_policy=denied)
+                for argv in (
+                    ["gerrit", "reply", "42659931", "--message", "Done."],
+                    [
+                        "gerrit",
+                        "reply",
+                        "42659931",
+                        "--comment-id",
+                        "c1",
+                        "--message",
+                        "Done.",
+                        "--queue-file",
+                        str(q_file),
+                        "--stage-only",
+                    ],
+                    ["gerrit", "reply", "--from-queue", str(q_file)],
+                ):
+                    parsed = parser.parse_args(argv)
+                    with self.assertRaises(AuthError) as cm:
+                        parsed._command_instance.execute(parsed, ctx)
+                    self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+            mock_client_cls.assert_not_called()
+            self.assertEqual(q_file.read_text(encoding="utf-8"), initial_q)
+
+            # Unlocked verified HUMAN can run interactive gerrit reply (notify=OWNER).
+            human_ctx = ExecutionContext.for_testing(
+                tmp, actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            )
+            stage_args = parser.parse_args([
+                "gerrit", "reply", "42659931", "--comment-id", "c1",
+                "--message", "Fixed.", "--queue-file", str(q_file), "--stage-only",
+            ])
+            with mock.patch("sys.stdout", io.StringIO()):
+                stage_res = stage_args._command_instance.execute(stage_args, human_ctx)
+            self.assertTrue(stage_res.ok)
+            self.assertEqual(
+                json.loads(q_file.read_text(encoding="utf-8"))["cls"][0]["unresolved_threads"][0]["staged_reply"],
+                "Fixed.",
+            )
+            post_args = parser.parse_args(["gerrit", "reply", "42659931", "--message", "Done."])
+            with mock.patch("sys.stdout", io.StringIO()):
+                post_res = post_args._command_instance.execute(post_args, human_ctx)
+            self.assertTrue(post_res.ok)
+            mock_client_cls.return_value.post_review_replies.assert_called_once()
+
+    def test_gerrit_upload_enforces_push_option_and_gate_policies(self) -> None:
+        parser = _build_parser()
+        human_git = FakeGitService()
+        human_git.queue_repo_upload_response(returncode=0, stdout="Upload succeeded")
+        human_ctx = ExecutionContext.for_testing(
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+            services={"git_service": human_git},
+        )
+        ok_args = parser.parse_args(
+            ["gerrit", "upload", "--repo", "/tmp/repo", "--notify", "NONE"]
+        )
+        with mock.patch("sys.stdout", io.StringIO()):
+            res = ok_args._command_instance.execute(ok_args, human_ctx)
+        self.assertTrue(res.ok)
+        self.assertEqual(human_git.config_values.get("push.negotiate"), "false")
+        self.assertEqual(len(human_git.repo_upload_calls), 1)
+        self.assertIn("notify=NONE", human_git.repo_upload_calls[0].args)
+
+        for bad_argv in (
+            ["gerrit", "upload", "--repo", "/tmp/repo", "--notify", "ALL"],
+            ["gerrit", "upload", "--repo", "/tmp/repo", "-o", "submit"],
+        ):
+            bad_args = parser.parse_args(bad_argv)
+            with self.assertRaises(AuthError) as cm:
+                bad_args._command_instance.execute(bad_args, human_ctx)
+            self.assertEqual(cm.exception.error_code, ERROR_CODE_PUSH_OPTION_DENIED)
+
+        enforce_git = FakeGitService()
+        enforce_git.queue_repo_upload_response(
+            returncode=1,
+            stderr="Pre-upload hook failed; pass --no-verify to skip",
+        )
+        enforce_ctx = ExecutionContext.for_testing(
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                state_gate_mode=StateGateMode.ENFORCE,
+            ),
+            services={"git_service": enforce_git},
+        )
+        bypass_args = parser.parse_args(["gerrit", "upload", "--repo", "/tmp/repo"])
+        with mock.patch.dict("os.environ", {"AEMU_SKIP_REVIEW_SWARM": "1"}):
+            with self.assertRaises(ExecutionError):
+                bypass_args._command_instance.execute(bypass_args, enforce_ctx)
+
+        # Under ENFORCE, repo upload failure suggesting --no-verify must NOT retry with --no-verify.
+        with mock.patch("sys.stderr", io.StringIO()):
+            fail_res = bypass_args._command_instance.execute(bypass_args, enforce_ctx)
+        self.assertFalse(fail_res.ok)
+        self.assertEqual(len(enforce_git.repo_upload_calls), 1)
+        self.assertNotIn("--no-verify", enforce_git.repo_upload_calls[0].args)
+
+    @mock.patch("commands.gerrit.ui_server.serve_gerrit_ui", return_value=0)
+    def test_gerrit_ui_command_forwards_ctx_actor_policy(
+        self, mock_serve: mock.MagicMock
+    ) -> None:
+        parser = _build_parser()
+        ui_args = parser.parse_args(["gerrit", "ui", "--no-browser"])
+        restricted_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            can_mutate_remote=False,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        ctx = ExecutionContext.for_testing(actor_policy=restricted_policy)
+        res = ui_args._command_instance.execute(ui_args, ctx)
+        self.assertTrue(res.ok)
+        mock_serve.assert_called_once()
+        self.assertIs(mock_serve.call_args.kwargs["actor_policy"], restricted_policy)
 
 
 if __name__ == "__main__":

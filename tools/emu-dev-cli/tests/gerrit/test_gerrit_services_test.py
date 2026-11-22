@@ -52,7 +52,19 @@ from commands.gerrit.services.vote_submit_service import (
     ReviewBatchConfig,
 )
 from commands.gerrit.ui_server import GerritUIService
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    ERROR_CODE_POLICY_DENIED,
+    HostUidClassification,
+    PrincipalResolution,
+    StateGateMode,
+)
+from core.errors import AuthError, FormalGateError
+from core.process import ProcessResult, SubprocessRunner
 from testlib.gerrit_fakes import make_fake_change
+
+AUTONOMOUS_POLICY = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
 
 
 class GerritDiffServiceTest(unittest.TestCase):
@@ -217,7 +229,10 @@ class GerritVoteSubmitServiceTest(unittest.TestCase):
             "_detect_auth_email",
             return_value="jansene@google.com",
         ):
-            svc = GerritVoteSubmitService(default_viewer="jansene@google.com")
+            svc = GerritVoteSubmitService(
+                default_viewer="jansene@google.com",
+                actor_policy=AUTONOMOUS_POLICY,
+            )
             with (
                 patch("shutil.which", return_value="/usr/bin/gob-curl"),
                 patch.object(
@@ -248,7 +263,10 @@ class GerritVoteSubmitServiceTest(unittest.TestCase):
             "_detect_auth_email",
             return_value="jansene@google.com",
         ):
-            svc = GerritVoteSubmitService(default_viewer="jansene@google.com")
+            svc = GerritVoteSubmitService(
+                default_viewer="jansene@google.com",
+                actor_policy=AUTONOMOUS_POLICY,
+            )
             with patch.object(
                 svc, "_post_review_payload", return_value={"comments": {}}
             ) as mock_post:
@@ -481,6 +499,304 @@ class GerritUIServiceFacadeAndHandlerTest(unittest.TestCase):
                 dummy, WebRequest.from_get("/api/gerrit/bug", "id=not-a-bug")
             )
             self.assertEqual(recorded["status"], 400)
+
+    def test_vote_submit_service_enforces_actor_policy_across_mutations(self):
+        from unittest.mock import MagicMock
+
+        with patch.object(GerritVoteSubmitService, "_detect_auth_email", return_value=""):
+            unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            locked_human = ActorPolicy.for_testing(
+                actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True
+            )
+            ambiguous = ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)
+            failed_role = ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False
+            )
+
+            # High-risk / autonomous-only remote mutations fail closed for unlocked HUMAN too.
+            for policy in (unlocked_human, locked_human, ambiguous, failed_role):
+                svc = GerritVoteSubmitService(actor_policy=policy)
+                mock_client = MagicMock()
+                svc.client = mock_client
+                for fn in (
+                    lambda: svc.rerun_presubmit_checks(43351736),
+                    lambda: svc.cast_batch_vote([43351736], code_review=1),
+                    lambda: svc.submit_changes([43351736]),
+                    lambda: svc.post_swarm_review(43351736),
+                    lambda: svc.send_reviewer_chat_dm(43351736, "jansene", "Hi"),
+                    lambda: svc.rebase_change(43351736),
+                    lambda: svc.abandon_change(43351736),
+                    lambda: svc.restore_change(43351736),
+                    lambda: svc.set_work_in_progress(43351736, True),
+                    lambda: svc.cherry_pick_change(43351736, "studio-main"),
+                    lambda: svc.revert_change(43351736),
+                    lambda: svc.create_follow_up_change(43351736, "studio-main", "feat: next"),
+                    lambda: svc.save_change_edit(43351736, "a.py", "x"),
+                    lambda: svc.save_commit_message(43351736, "feat: x"),
+                    lambda: svc.publish_change_edit(43351736),
+                    lambda: svc.discard_change_edit(43351736),
+                ):
+                    with self.assertRaises(AuthError) as cm:
+                        fn()
+                    self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+                mock_client._request_json.assert_not_called()
+                mock_client.save_change_edit_file.assert_not_called()
+                mock_client.set_commit_message.assert_not_called()
+                mock_client.publish_change_edit.assert_not_called()
+                mock_client.discard_change_edit.assert_not_called()
+
+            # Interactive notify=OWNER review mutations fail closed when locked/ambiguous/unverified.
+            for policy in (locked_human, ambiguous, failed_role):
+                svc = GerritVoteSubmitService(actor_policy=policy)
+                mock_client = MagicMock()
+                svc.client = mock_client
+                for fn in (
+                    lambda: svc.modify_reviewer(43351736, "add", "jansene"),
+                    lambda: svc.assign_second_human_reviewer(43351736, "jansene"),
+                    lambda: svc.modify_reviewers_batch([43351736], "add", "jansene"),
+                    lambda: svc.modify_attention_set(43351736, "remove", "jansene"),
+                    lambda: svc.modify_star(43351736, starred=True),
+                    lambda: svc.post_inline_comment(43351736, "a.py", 1, "Comment"),
+                    lambda: svc.reply_inline_comment(43351736, "c1", "a.py", "Done."),
+                    lambda: svc.set_topic(43351736, "topic"),
+                ):
+                    with self.assertRaises(AuthError) as cm:
+                        fn()
+                    self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+                mock_client._request_json.assert_not_called()
+
+            # Unlocked verified HUMAN can run notify=OWNER interactive review actions.
+            human_svc = GerritVoteSubmitService(actor_policy=unlocked_human)
+            h_client = MagicMock()
+            h_client._request_json.return_value = {}
+            human_svc.client = h_client
+            with patch.object(human_svc, "fetch_single_enriched_change", return_value=None):
+                self.assertEqual(human_svc.modify_reviewer(43351736, "add", "jansene")["status"], "ok")
+                self.assertEqual(human_svc.assign_second_human_reviewer(43351736, "jansene")["status"], "ok")
+                self.assertEqual(human_svc.modify_attention_set(43351736, "remove", "jansene")["status"], "ok")
+                self.assertEqual(human_svc.modify_star(43351736, starred=True)["status"], "ok")
+                self.assertEqual(human_svc.post_inline_comment(43351736, "a.py", 1, "Comment")["status"], "ok")
+                self.assertEqual(human_svc.reply_inline_comment(43351736, "c1", "a.py", "Done.")["status"], "ok")
+                self.assertEqual(human_svc.set_topic(43351736, "topic")["status"], "ok")
+            self.assertGreaterEqual(h_client._request_json.call_count, 7)
+
+            enforce_svc = GerritVoteSubmitService(
+                actor_policy=ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                    state_gate_mode=StateGateMode.ENFORCE,
+                )
+            )
+            with patch.object(
+                enforce_svc, "_resolve_change_patchset_and_project", return_value=(2, "platform/hardware/google/aemu")
+            ), patch.object(
+                enforce_svc, "cast_batch_vote", return_value={"status": "ok"}
+            ):
+                rerun_res = enforce_svc.rerun_presubmit_checks(43351736, targets=["linux"])
+                self.assertTrue(rerun_res["ok"])
+            with patch("shutil.which", return_value="/usr/bin/gob-curl"), patch.object(
+                enforce_svc, "_post_single_submit", return_value={"cl": "43351736", "ok": True}
+            ):
+                self.assertEqual(enforce_svc.submit_changes([43351736])["status"], "ok")
+            for fn in (
+                lambda: enforce_svc.save_change_edit(43351736, "a.py", "x"),
+                lambda: enforce_svc.save_commit_message(43351736, "feat: x"),
+                lambda: enforce_svc.publish_change_edit(43351736),
+                lambda: enforce_svc.discard_change_edit(43351736),
+            ):
+                with self.assertRaises(FormalGateError) as cm:
+                    fn()
+                self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+
+            advisory_svc = GerritVoteSubmitService(
+                actor_policy=ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                    state_gate_mode=StateGateMode.ADVISORY,
+                )
+            )
+            advisory_client = MagicMock()
+            advisory_client.save_change_edit_file.return_value = {"status": "ok"}
+            advisory_client.set_commit_message.return_value = {"status": "ok"}
+            advisory_client.publish_change_edit.return_value = {"status": "ok"}
+            advisory_client.discard_change_edit.return_value = {"status": "ok"}
+            advisory_svc.client = advisory_client
+            self.assertEqual(advisory_svc.save_change_edit(43351736, "a.py", "x")["status"], "ok")
+            self.assertEqual(advisory_svc.save_commit_message(43351736, "feat: x")["status"], "ok")
+            self.assertEqual(advisory_svc.publish_change_edit(43351736)["status"], "ok")
+            self.assertEqual(advisory_svc.discard_change_edit(43351736)["status"], "ok")
+
+            # Verify _resolve_chat_sender_email delegates to resolve_host_principal
+            human_principal = PrincipalResolution(
+                uid=1001,
+                kernel_username="alice",
+                classification=HostUidClassification.VERIFIED_UNPRIVILEGED_HUMAN,
+            )
+            role_principal = PrincipalResolution(
+                uid=2000,
+                kernel_username="groupagent-emu",
+                classification=HostUidClassification.VERIFIED_ROLE_AGENT,
+            )
+            with patch("clients.chat_service.resolve_host_principal", return_value=human_principal):
+                self.assertEqual(enforce_svc._resolve_chat_sender_email(), "alice@google.com")
+            with patch("clients.chat_service.resolve_host_principal", return_value=role_principal):
+                self.assertEqual(enforce_svc._resolve_chat_sender_email(), "")
+
+            # Exercise real ProdChatNotificationService (no class mock) up to SubprocessRunner.run
+            fake_gchat_out = json.dumps({
+                "space_name": "spaces/DM123",
+                "message_name": "spaces/DM123/messages/m1",
+            })
+            with patch(
+                "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
+                return_value="/usr/bin/gchat",
+            ), patch.object(
+                SubprocessRunner,
+                "run",
+                return_value=ProcessResult(args=("/usr/bin/gchat",), returncode=0, stdout=fake_gchat_out),
+            ) as mock_run:
+                dm_res = enforce_svc.send_reviewer_chat_dm(43351736, "jansene", "Hi")
+                self.assertEqual(dm_res["recipient"], "jansene@google.com")
+                self.assertEqual(dm_res["space_name"], "spaces/DM123")
+                mock_run.assert_called_once()
+
+    def test_vote_submit_service_init_does_not_mutate_injected_context_or_client(self):
+        from commands.gerrit.services.context import GerritWorkspaceContext
+        from lib.gerrit_api import GerritClient
+
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        unbound_client = GerritClient(host="https://android-review.googlesource.com")
+        bound_ctx = GerritWorkspaceContext(
+            host="https://android-review.googlesource.com",
+            client=unbound_client,
+            actor_policy=human_policy,
+        )
+        svc = GerritVoteSubmitService(
+            context=bound_ctx,
+            actor_policy=AUTONOMOUS_POLICY,
+        )
+        # Must not overwrite stricter policy on bound context or mutate client.actor_policy.
+        self.assertIs(bound_ctx.actor_policy, human_policy)
+        self.assertIsNone(unbound_client.actor_policy)
+        self.assertFalse(svc._actor_policy().can_mutate_remote)
+        with self.assertRaises(AuthError) as cm:
+            svc.abandon_change(43351736)
+        self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+
+    def test_gerrit_ui_service_injected_autonomous_context_fails_closed_under_human_policy(
+        self,
+    ):
+        from unittest.mock import MagicMock
+        from commands.gerrit.services.context import GerritWorkspaceContext
+
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True
+        )
+        mock_client = MagicMock()
+        mock_client.set_revision_file_reviewed.return_value = True
+        autonomous_ctx = GerritWorkspaceContext(
+            host="https://android-review.googlesource.com",
+            client=mock_client,
+            actor_policy=AUTONOMOUS_POLICY,
+        )
+        ui_svc = GerritUIService(context=autonomous_ctx, actor_policy=human_policy)
+        self.assertIs(autonomous_ctx.actor_policy, AUTONOMOUS_POLICY)
+        with self.assertRaises(AuthError) as vote_cm:
+            ui_svc.abandon_change(43351736)
+        self.assertEqual(vote_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+        self.assertTrue(ui_svc.set_file_reviewed(43351736, "a.py", reviewed=True))
+        mock_client.set_revision_file_reviewed.assert_called_once()
+        mock_client._request_json.assert_not_called()
+
+        # Locked human override fails closed for both file-reviewed toggles and abandon.
+        mock_client.reset_mock()
+        locked_ui = GerritUIService(context=autonomous_ctx, actor_policy=locked_human)
+        with self.assertRaises(AuthError) as diff_cm:
+            locked_ui.set_file_reviewed(43351736, "a.py", reviewed=True)
+        self.assertEqual(diff_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+        with self.assertRaises(AuthError) as batch_cm:
+            locked_ui.set_files_reviewed_batch(43351736, ["a.py"], reviewed=True)
+        self.assertEqual(batch_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+        with self.assertRaises(AuthError) as locked_vote_cm:
+            locked_ui.abandon_change(43351736)
+        self.assertEqual(locked_vote_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+        mock_client.set_revision_file_reviewed.assert_not_called()
+        mock_client._request_json.assert_not_called()
+
+    def test_ui_server_post_returns_403_for_human_actor_policy(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with patch.object(GerritUIService, "_detect_auth_email", return_value=""):
+            human_ui = GerritUIService(
+                default_viewer="alice@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+            )
+        handler_cls = make_gerrit_ui_handler(human_ui, ui_token="tok-123")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/gerrit/abandon",
+                data=json.dumps({"cl": "43351736"}).encode("utf-8"),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "tok-123"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as http_err:
+                urllib.request.urlopen(req, timeout=5)
+            self.assertEqual(http_err.exception.code, 403)
+            body = json.loads(http_err.exception.read().decode("utf-8"))
+            self.assertEqual(body["error_code"], ERROR_CODE_POLICY_DENIED)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_ui_server_post_returns_403_for_formal_gate_on_change_edit(self):
+        from http.server import ThreadingHTTPServer
+        import threading
+        import urllib.error
+        import urllib.request
+
+        with patch.object(GerritUIService, "_detect_auth_email", return_value=""):
+            enforce_ui = GerritUIService(
+                default_viewer="alice@google.com",
+                actor_policy=ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                    state_gate_mode=StateGateMode.ENFORCE,
+                ),
+            )
+        handler_cls = make_gerrit_ui_handler(enforce_ui, ui_token="tok-123")
+        server = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            for endpoint, payload in (
+                ("/api/gerrit/save-edit", {"cl": "43351736", "file_path": "a.py", "content": "x"}),
+                ("/api/gerrit/edit-commit-message", {"cl": "43351736", "message": "new msg"}),
+                ("/api/gerrit/publish-edit", {"cl": "43351736"}),
+                ("/api/gerrit/discard-edit", {"cl": "43351736"}),
+            ):
+                with self.subTest(endpoint=endpoint):
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{endpoint}",
+                        data=json.dumps(payload).encode("utf-8"),
+                        headers={"Content-Type": "application/json", "X-Sidecar-Token": "tok-123"},
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as http_err:
+                        urllib.request.urlopen(req, timeout=5)
+                    self.assertEqual(http_err.exception.code, 403)
+                    body = json.loads(http_err.exception.read().decode("utf-8"))
+                    self.assertEqual(body["error_code"], ERROR_CODE_POLICY_DENIED)
+                    self.assertIn("ENFORCE", body["error"])
+                    self.assertTrue(body["remediation"])
+        finally:
+            server.shutdown()
+            server.server_close()
 
 
 if __name__ == "__main__":

@@ -131,12 +131,14 @@ _EMU_GERRIT_NON_GROUP_VALUE_FLAGS: frozenset[str] = frozenset({
     "--port",
     "--project",
     "--prompt",
+    "--push-option",
     "--queue-file",
     "--recipient",
     "--sender",
     "--state",
     "--to",
     "--viewer",
+    "-o",
 })
 _TIER_EXPECTATIONS: Mapping[str, Mapping[str, bool]] = {
     "READONLY": {

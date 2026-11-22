@@ -75,6 +75,7 @@ from commands.harness.review_swarm_status import (
     write_initial_swarm_status,
 )
 from commands.harness.review_targets import sanitize_target_id
+from core.actor_policy import ActorKind, ActorPolicy
 from install.plugin_bundle_stamp import WATCHED_CLI_SRC_RELPATHS
 from testlib.node_runner import resolve_node_bin
 
@@ -121,7 +122,11 @@ def _make_ui_service(
 ) -> GerritUIService:
     with patch.object(
             GerritUIService, "_detect_auth_email", return_value=viewer):
-        svc = GerritUIService(default_viewer=viewer)
+        svc = GerritUIService(
+            default_viewer=viewer,
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT),
+        )
     if root is not None:
         cache_dir = root / "local_ai"
         shared_dir = root / "shared"
