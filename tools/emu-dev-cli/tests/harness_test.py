@@ -2058,15 +2058,18 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
 
     @staticmethod
     def _seed_clean_swarm_payload(
-        repo: Path, commit: str, cache: Path
+        repo: Path, commit: str, cache: Path, actor_policy: ActorPolicy
     ) -> None:
         from commands.harness.review_swarm import prepare_review_swarm_bundle
 
         bundle = prepare_review_swarm_bundle(
-            commit=commit, repo_dir=repo, cache_root=cache
+            commit=commit,
+            repo_dir=repo,
+            cache_root=cache,
+            actor_policy=actor_policy,
         )
         out_dir = Path(bundle["output_dir"])
-        (out_dir / "gerrit_review_payload.json").write_text(
+        (out_dir / bundle["verdict_filename"]).write_text(
             json.dumps({"notify": "OWNER", "comments": {}}), encoding="utf-8"
         )
 
@@ -2137,7 +2140,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         _, proj, _, c1, c2, human, cache = self._init_upload_e2e_workspace(
             "ws_multi_täst_中文_🚀"
         )
-        self._seed_clean_swarm_payload(proj, c2, cache)
+        self._seed_clean_swarm_payload(proj, c2, cache, human)
         v_partial = evaluate_upload_command(
             "git push goog HEAD~1:refs/for/main HEAD:refs/for/studio-main",
             default_cwd=proj,
@@ -2148,7 +2151,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         assert v_partial is not None
         self.assertFalse(v_partial[0])
 
-        self._seed_clean_swarm_payload(proj, c1, cache)
+        self._seed_clean_swarm_payload(proj, c1, cache, human)
         v_multi_ok = evaluate_upload_command(
             "git push goog HEAD~1:refs/for/main HEAD:refs/for/studio-main",
             default_cwd=proj,
@@ -2171,6 +2174,40 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         )
         self.assertTrue(v_zero_ok and v_zero_ok[0], msg=str(v_zero_ok))
 
+    def test_upload_audit_reads_actor_policy_verdict_file_e2e(self) -> None:
+        from commands.harness.upload_guardrails import evaluate_upload_command
+
+        _, proj, _, _, c2, human, cache = self._init_upload_e2e_workspace(
+            "ws_verdict_policy"
+        )
+        auto = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ADVISORY,
+        )
+
+        def evaluate(policy: ActorPolicy) -> tuple[bool, str]:
+            verdict = evaluate_upload_command(
+                "git push goog HEAD:refs/for/main",
+                default_cwd=proj,
+                review_swarm_cache_root=cache,
+                actor_policy=policy,
+            )
+            self.assertIsNotNone(verdict)
+            assert verdict is not None
+            return verdict
+
+        self._seed_clean_swarm_payload(proj, c2, cache, human)
+        v_human = evaluate(human)
+        self.assertTrue(v_human[0], msg=str(v_human))
+        # A local-only verdict never satisfies an autonomous upload.
+        v_auto_block = evaluate(auto)
+        self.assertFalse(v_auto_block[0])
+        self.assertIn("has not been audited", v_auto_block[1])
+
+        self._seed_clean_swarm_payload(proj, c2, cache, auto)
+        v_auto_ok = evaluate(auto)
+        self.assertTrue(v_auto_ok[0], msg=str(v_auto_ok))
+
     def test_upload_non_head_ahead_branch_repo_upload_e2e(self) -> None:
         from commands.harness.upload_guardrails import evaluate_upload_command
         from testlib.git_repo import TempGitRepo
@@ -2178,7 +2215,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         ws, proj, base_oid, _, c2, human, cache = (
             self._init_upload_e2e_workspace("ws_branch_täst_中文_🚀")
         )
-        self._seed_clean_swarm_payload(proj, c2, cache)
+        self._seed_clean_swarm_payload(proj, c2, cache, human)
         repo_obj = TempGitRepo(proj)
         repo_obj.create_branch(
             "täst_中文_🚀", start_point=base_oid, checkout=True
@@ -2198,7 +2235,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         self.assertIsNotNone(v_branch_deny)
         assert v_branch_deny is not None
         self.assertFalse(v_branch_deny[0])
-        self._seed_clean_swarm_payload(proj, c_topic, cache)
+        self._seed_clean_swarm_payload(proj, c_topic, cache, human)
         v_branch_ok = evaluate_upload_command(
             "repo --no-pager upload tools/täst_中文_🚀",
             default_cwd=ws,
@@ -2266,7 +2303,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
         self.assertFalse(v_block[0])
         self.assertIn(str(demo_git.resolve()), v_block[1])
 
-        self._seed_clean_swarm_payload(demo_git, c2, cache)
+        self._seed_clean_swarm_payload(demo_git, c2, cache, human)
         v_ok = evaluate_upload_command(
             f'git --git-dir="{demo_git}" push goog HEAD:refs/for/main',
             default_cwd=ws,
@@ -2307,7 +2344,7 @@ class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
             )
         finally:
             os.chdir(orig_cwd)
-        self._seed_clean_swarm_payload(wt_gd, wt_sha, cache)
+        self._seed_clean_swarm_payload(wt_gd, wt_sha, cache, human)
         v_wt_ok = evaluate_upload_command(
             f'git --git-dir="{wt_gd}" push goog HEAD:refs/for/main',
             default_cwd=ws,

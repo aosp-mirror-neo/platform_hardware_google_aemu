@@ -48,6 +48,7 @@ from lib.gerrit_api import (
     decode_gerrit_patch,
     extract_source_snippet,
     parse_cl_identifier,
+    render_comments_markdown,
     resolve_project_repo_path,
     strip_xssi_prefix,
     upload_cl,
@@ -934,7 +935,53 @@ class GerritApiTest(unittest.TestCase):
                 any("--no-verify" in call.args for call in bound_retry_runner.calls)
             )
 
+    def test_render_comments_markdown_local_only_suppresses_stage_only(
+            self) -> None:
+        thread = GerritCommentThread(
+            root_id="c1",
+            leaf_id="c1",
+            file_path="src/foo.py",
+            line=10,
+            start_line=10,
+            end_line=10,
+            patch_set=4,
+            commit_id="deadbeef",
+            unresolved=True,
+            is_ai=False,
+            author_name="Reviewer",
+            author_email="reviewer@google.com",
+            updated="2026-10-05 01:50:04",
+            messages=[
+                GerritCommentMessage(
+                    comment_id="c1",
+                    author_name="Reviewer",
+                    author_email="reviewer@google.com",
+                    patch_set=4,
+                    updated="2026-10-05 01:50:04",
+                    message="Please extract helper.",
+                    unresolved=True,
+                    is_ai=False,
+                )
+            ],
+        )
+        change = {
+            "_number": 42659931,
+            "subject": "feat: test",
+            "branch": "main"
+        }
+        default_md = render_comments_markdown(change, [thread],
+                                              queue_file="/tmp/q.json")
+        self.assertIn("Command to Record Reply", default_md)
+        self.assertIn("--stage-only", default_md)
+
+        local_md = render_comments_markdown(change, [thread],
+                                            queue_file="/tmp/q.json",
+                                            local_only=True)
+        self.assertNotIn("Command to Record Reply", local_md)
+        self.assertNotIn("--stage-only", local_md)
+        self.assertNotIn("emu-dev-cli gerrit reply", local_md)
+        self.assertIn("Please extract helper.", local_md)
+
 
 if __name__ == "__main__":
     unittest.main()
-

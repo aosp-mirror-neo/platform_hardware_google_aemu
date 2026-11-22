@@ -40,12 +40,18 @@ from commands.harness.formal_receipt_status import (
 from commands.harness.ledger import get_harness_base_dir
 from commands.harness.review_history import METRICS_REPORT_FILENAME
 from commands.harness.review_targets import atomic_write_text
+from core.actor_policy import (
+    ActorPolicy,
+    REVIEW_VERDICT_GERRIT_FILENAME,
+    REVIEW_VERDICT_LOCAL_FILENAME,
+    resolve_expected_review_verdict_filename,
+)
 from lib.formal.receipt_schema import sanitize_target_id
 from lib.path_utils import read_json_dict
 
 REVIEW_SWARM_SUBDIR: str = "review-swarm"
 SWARM_STATUS_FILENAME: str = "review_swarm_status.json"
-GERRIT_REVIEW_PAYLOAD_FILENAME: str = "gerrit_review_payload.json"
+GERRIT_REVIEW_PAYLOAD_FILENAME: str = REVIEW_VERDICT_GERRIT_FILENAME
 DIFF_MANIFEST_FILENAME: str = "diff_manifest.json"
 ACTIVE_SWARM_STALE_SEC: float = 600.0
 RECENT_PREP_PRESERVE_SEC: float = 180.0
@@ -84,19 +90,23 @@ def _preserve_recent_started_at(
     return str(existing["started_at"]) if age_sec <= max_age_sec else None
 
 
-def write_initial_swarm_status(
+def _write_running_swarm_status(
     output_dir: Path,
     target_manifest: dict[str, Any],
     specialists: list[dict[str, Any]],
-    phase: str = "queued",
-) -> Path:
-    """Writes `review_swarm_status.json` when a Review Swarm bundle is prepared."""
+    *,
+    phase: str,
+    agent_status: str,
+    preserve_window_sec: float,
+    preserve_phase: str | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Builds and atomically writes an active-phase `review_swarm_status.json`."""
     now = _utc_now()
     now_iso = now.isoformat()
     status_path = output_dir / SWARM_STATUS_FILENAME
-    preserved_start = _preserve_recent_started_at(status_path, now, RECENT_PREP_PRESERVE_SEC)
-    effective_phase = "preparing" if preserved_start else phase
-    status_doc = {
+    preserved_start = _preserve_recent_started_at(status_path, now, preserve_window_sec)
+    effective_phase = preserve_phase if preserved_start and preserve_phase else phase
+    status_doc: dict[str, Any] = {
         "state": "running",
         "phase": effective_phase,
         "target_type": str(target_manifest.get("target_type") or ""),
@@ -114,7 +124,7 @@ def write_initial_swarm_status(
                 "specialist": str(spec.get("name") or ""),
                 "role": str(spec.get("role") or ""),
                 "model": str(spec.get("model") or ""),
-                "status": "queued",
+                "status": agent_status,
                 "duration_sec": None,
                 "finding_count": None,
             }
@@ -122,6 +132,25 @@ def write_initial_swarm_status(
         ],
     }
     atomic_write_text(status_path, json.dumps(status_doc, indent=2, ensure_ascii=False) + "\n")
+    return status_path, status_doc
+
+
+def write_initial_swarm_status(
+    output_dir: Path,
+    target_manifest: dict[str, Any],
+    specialists: list[dict[str, Any]],
+    phase: str = "queued",
+) -> Path:
+    """Writes `review_swarm_status.json` when a Review Swarm bundle is prepared."""
+    status_path, _ = _write_running_swarm_status(
+        output_dir,
+        target_manifest,
+        specialists,
+        phase=phase,
+        agent_status="queued",
+        preserve_window_sec=RECENT_PREP_PRESERVE_SEC,
+        preserve_phase="preparing",
+    )
     return status_path
 
 
@@ -131,36 +160,14 @@ def write_auditing_swarm_status(
     specialists: list[dict[str, Any]],
 ) -> dict[str, Any]:
     """Marks all specialists as `running` when Wave 1 parallel execution begins."""
-    now = _utc_now()
-    now_iso = now.isoformat()
-    status_path = output_dir / SWARM_STATUS_FILENAME
-    preserved_start = _preserve_recent_started_at(status_path, now, ACTIVE_SWARM_STALE_SEC)
-    status_doc: dict[str, Any] = {
-        "state": "running",
-        "phase": "auditing",
-        "target_type": str(target_manifest.get("target_type") or ""),
-        "target_id": str(target_manifest.get("target_id") or ""),
-        "current_revision": str(target_manifest.get("current_revision") or ""),
-        "subject": str(target_manifest.get("subject") or ""),
-        "round_number": int(target_manifest.get("round_number") or 1),
-        "review_scope": str(target_manifest.get("review_scope") or "full"),
-        "total_specialists": len(specialists),
-        "completed_specialists": 0,
-        "started_at": preserved_start or now_iso,
-        "updated_at": now_iso,
-        "agents": [
-            {
-                "specialist": str(spec.get("name") or ""),
-                "role": str(spec.get("role") or ""),
-                "model": str(spec.get("model") or ""),
-                "status": "running",
-                "duration_sec": None,
-                "finding_count": None,
-            }
-            for spec in specialists
-        ],
-    }
-    atomic_write_text(status_path, json.dumps(status_doc, indent=2, ensure_ascii=False) + "\n")
+    _, status_doc = _write_running_swarm_status(
+        output_dir,
+        target_manifest,
+        specialists,
+        phase="auditing",
+        agent_status="running",
+        preserve_window_sec=ACTIVE_SWARM_STALE_SEC,
+    )
     return status_doc
 
 
@@ -342,11 +349,29 @@ def resolve_swarm_dir_for_cl(
     return max(matches, key=_latest_dir_mtime) if matches else None
 
 
+def _resolve_verdict_file(
+    swarm_dir: Path, actor_policy: ActorPolicy | None, allow_alternate: bool
+) -> tuple[str, bool]:
+    """Returns `(verdict_filename, exists)` for `actor_policy`, or the alternate verdict."""
+    expected = resolve_expected_review_verdict_filename(actor_policy)
+    has_expected = _has_required_file(swarm_dir, expected)
+    if has_expected or not allow_alternate:
+        return expected, has_expected
+    alternate = (
+        REVIEW_VERDICT_LOCAL_FILENAME
+        if expected == REVIEW_VERDICT_GERRIT_FILENAME
+        else REVIEW_VERDICT_GERRIT_FILENAME
+    )
+    if _has_required_file(swarm_dir, alternate):
+        return alternate, True
+    return expected, False
+
+
 def _build_completed_fallback(
-    swarm_dir: Path, cl_id: str, metrics: dict[str, Any]
+    swarm_dir: Path, cl_id: str, metrics: dict[str, Any], verdict_filename: str, has_payload: bool
 ) -> dict[str, Any]:
     """Reconstructs a normalized completed status dict from `review_swarm_metrics.json`."""
-    payload = read_json_dict(swarm_dir / GERRIT_REVIEW_PAYLOAD_FILENAME)
+    payload = read_json_dict(swarm_dir / verdict_filename) if has_payload else None
     findings = _extract_findings_from_gerrit_payload(payload)
     agents = [{**item, "status": "done"} for item in (metrics.get("agents") or [])]
     return {
@@ -363,7 +388,8 @@ def _build_completed_fallback(
         "total_findings": len(findings),
         "findings": findings,
         "agents": agents,
-        "has_review_payload": _has_required_file(swarm_dir, GERRIT_REVIEW_PAYLOAD_FILENAME),
+        "verdict_filename": verdict_filename,
+        "has_review_payload": has_payload,
     }
 
 
@@ -372,6 +398,9 @@ def read_cl_swarm_status(
     current_revision: str = "",
     cache_root: Path | None = None,
     now_dt: datetime | None = None,
+    *,
+    actor_policy: ActorPolicy | None = None,
+    allow_alternate: bool = False,
 ) -> dict[str, Any] | None:
     """Reads live or completed Review Swarm telemetry for `cl_number` from disk."""
     cl_id = str(cl_number).strip()
@@ -401,7 +430,8 @@ def read_cl_swarm_status(
     status_doc = raw_status if _doc_matches_cl_id(raw_status, cl_id) else None
     raw_metrics = read_json_dict(swarm_dir / METRICS_REPORT_FILENAME)
     metrics_doc = raw_metrics if _doc_matches_cl_id(raw_metrics, cl_id) else None
-    has_payload = _has_required_file(swarm_dir, GERRIT_REVIEW_PAYLOAD_FILENAME)
+    verdict_filename, has_payload = _resolve_verdict_file(swarm_dir, actor_policy, allow_alternate)
+    verdict = {"verdict_filename": verdict_filename, "has_review_payload": has_payload}
     formal_receipt = load_matching_formal_proof_receipt(
         swarm_dir, root, raw_rev, fallback_dir=sha_fallback
     )
@@ -411,19 +441,21 @@ def read_cl_swarm_status(
         elapsed_sec = round(max(0.0, (now - started_dt).total_seconds()), 1) if started_dt else 0.0
         if elapsed_sec <= ACTIVE_SWARM_STALE_SEC:
             return attach_formal_receipt_fields(
-                {**status_doc, "elapsed_sec": elapsed_sec, "has_review_payload": has_payload},
+                {**status_doc, "elapsed_sec": elapsed_sec, **verdict},
                 formal_receipt,
             )
     if status_doc and status_doc.get("state") == "completed":
         return attach_formal_receipt_fields(
-            {**status_doc, "has_review_payload": has_payload}, formal_receipt
+            {**status_doc, **verdict}, formal_receipt
         )
     if metrics_doc is not None:
         return attach_formal_receipt_fields(
-            _build_completed_fallback(swarm_dir, cl_id, metrics_doc), formal_receipt
+            _build_completed_fallback(swarm_dir, cl_id, metrics_doc, verdict_filename, has_payload),
+            formal_receipt,
         )
     if formal_receipt is not None:
-        return build_receipt_only_swarm_status(
+        receipt_only = build_receipt_only_swarm_status(
             cl_id, raw_rev, formal_receipt, has_review_payload=has_payload
         )
+        return {**receipt_only, "verdict_filename": verdict_filename}
     return None

@@ -213,8 +213,8 @@
         <button onclick="dispatchPrompt('Run `emu-dev-cli harness review-swarm` to launch the 8-Specialist Single-Wave Parallel Code-Review Swarm on my current commit/CL.')">
           🐝 8-Agent Review Swarm
         </button>
-        <button onclick="dispatchPrompt('Run `emu-dev-cli workflow address-review init` to fetch and resolve open Gerrit review comments on my CL.')">
-          💬 Address Gerrit Review
+        <button id="btn-address-review" onclick="launchAddressReview()">
+          __ADDRESS_REVIEW_LABEL__
         </button>
         <button onclick="dispatchPrompt('Invoke `aemu-flake-hunter` to inspect recent flake history and reproduce the flaky test locally with 50x TSAN/ASAN stress runs.')">
           🧪 Hunt & Repro Flake
@@ -330,10 +330,21 @@
       dispatchPrompt("Commit the current staged changes using this exact verified commit message:\n\n```\n" + msg + "\n```");
     }
 
+    let actorPolicy = __ACTOR_POLICY_JSON__;
+
+    function launchAddressReview() {
+      const wf = actorPolicy.address_review_workflow || "address-review-local";
+      const action = actorPolicy.can_review_gerrit
+        ? "to fetch and resolve open Gerrit review comments on my CL."
+        : "to fetch Gerrit review comments locally, apply fixes, and amend HEAD.";
+      dispatchPrompt(`Run \`emu-dev-cli workflow ${wf} init\` ${action}`);
+    }
+
     function launchReviewSwarm(mode) {
       const target = (document.getElementById("swarm-target").value || "HEAD").trim();
+      const verdict = actorPolicy.verdict_filename || "__VERDICT_FILENAME__";
       dispatchPrompt(
-        `Run \`emu-dev-cli harness review-swarm --target "${target}" --mode ${mode}\` to prepare the 8-Specialist Single-Wave Parallel Code-Review Swarm, then execute the generated workflow script via \`run_workflow\` and present the diff-bounded Markdown report and Gerrit JSON payload.`
+        `Run \`emu-dev-cli harness review-swarm --target "${target}" --mode ${mode}\` to prepare the 8-Specialist Single-Wave Parallel Code-Review Swarm, then execute the generated workflow script via \`run_workflow\` and present the diff-bounded Markdown report and \`${verdict}\` verdict payload.`
       );
     }
 
@@ -371,6 +382,13 @@
         );
         if (!res.ok) return;
         const data = await res.json();
+        if (data.actor_policy) {
+          actorPolicy = data.actor_policy;
+          const btn = document.getElementById("btn-address-review");
+          if (btn && actorPolicy.address_review_label) {
+            btn.textContent = actorPolicy.address_review_label;
+          }
+        }
         const ledger = data.ledger || {};
         const stats = ledger.stats || {};
         const activeEmus = ledger.active_emulators || [];

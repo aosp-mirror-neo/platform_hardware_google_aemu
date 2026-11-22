@@ -59,8 +59,8 @@ from commands.harness.review_history import (
     build_wave_metrics,
     persist_iteration_and_metrics,
 )
+from commands.harness.review_swarm_artifacts import write_review_swarm_verdict_artifacts
 from commands.harness.review_swarm_status import (
-    GERRIT_REVIEW_PAYLOAD_FILENAME,
     REVIEW_SWARM_SUBDIR,
     write_completed_swarm_status,
     write_initial_swarm_status,
@@ -77,6 +77,7 @@ from commands.harness.review_targets import (
     COMMIT_MSG_FILE,
     DEFAULT_GERRIT_HOST,
     atomic_write_text,
+    build_swarm_target_dir_name,
     extract_bug_ids_from_commit_msg,
     fetch_gerrit_cl_target,
     fetch_git_commit_target,
@@ -84,6 +85,11 @@ from commands.harness.review_targets import (
     parse_unified_diff_changed_lines,
     resolve_git_repo_dir,
     serialize_changed_lines,
+)
+from core.actor_policy import (
+    ActorPolicy,
+    resolve_actor_policy,
+    resolve_expected_review_verdict_filename,
 )
 from lib.commit_dialect_inputs import (
     expand_repo_path,
@@ -313,15 +319,22 @@ def generate_run_workflow_script(
     manifest_path: Path,
     output_dir: Path,
     cache_root: Optional[Path] = None,
+    verdict_filename: Optional[str] = None,
 ) -> str:
     """Generates a single-wave 8-agent `run_workflow` Python script with atomic output writes."""
     repo_src_dir = Path(__file__).resolve().parents[2]
     resolved_cache = cache_root if cache_root is not None else output_dir.parent
+    resolved_verdict = (
+        verdict_filename
+        if verdict_filename is not None
+        else resolve_expected_review_verdict_filename()
+    )
     return WORKFLOW_SCRIPT_TEMPLATE.format(
         repo_src_dir=repr(str(repo_src_dir)),
         manifest_path=repr(str(manifest_path)),
         output_dir=repr(str(output_dir)),
         cache_root=repr(str(resolved_cache)),
+        verdict_filename_expr=repr(resolved_verdict),
     )
 
 
@@ -357,6 +370,8 @@ def _write_bundle_artifacts(
     effective_root: Path,
     target_manifest: Dict[str, Any],
     specialists: List[Dict[str, Any]],
+    *,
+    verdict_filename: Optional[str] = None,
 ) -> Dict[str, str]:
     """Atomically writes `diff_manifest.json`, `run_review_swarm_workflow.py`, and `swarm_workers.json`."""
     manifest_path = base_out / "diff_manifest.json"
@@ -369,7 +384,12 @@ def _write_bundle_artifacts(
     )
     atomic_write_text(
         workflow_script_path,
-        generate_run_workflow_script(manifest_path, base_out, cache_root=effective_root),
+        generate_run_workflow_script(
+            manifest_path,
+            base_out,
+            cache_root=effective_root,
+            verdict_filename=verdict_filename,
+        ),
     )
     swarm_workers = [
         {
@@ -405,8 +425,12 @@ def prepare_review_swarm_bundle(
     branch_hint: Optional[str] = None,
     target: Optional[str] = None,
     force_full: bool = False,
+    actor_policy: Optional[ActorPolicy] = None,
 ) -> Dict[str, Any]:
     """Prepares the diff manifest, specialist prompts, and `run_workflow` script."""
+    policy = actor_policy if actor_policy is not None else resolve_actor_policy()
+    policy.validate_no_gate_bypass()
+    verdict_filename = resolve_expected_review_verdict_filename(policy)
     explicit_repo = optional_repo_path(repo_dir)
     manifest_repo_arg = (
         expand_repo_path(explicit_repo, resolve=False)
@@ -422,11 +446,10 @@ def prepare_review_swarm_bundle(
         branch_hint=branch_hint,
     )
     target_id = str(raw_manifest.get("target_id") or "HEAD")
-    rev_id = str(raw_manifest.get("current_revision") or "").strip()
-    safe_id = (
-        f"{sanitize_target_id(target_id)}_{sanitize_target_id(rev_id)}"
-        if raw_manifest.get("target_type") == "gerrit_cl" and rev_id
-        else sanitize_target_id(target_id)
+    safe_id = build_swarm_target_dir_name(
+        target_id,
+        target_type=raw_manifest.get("target_type"),
+        current_revision=raw_manifest.get("current_revision"),
     )
     effective_root = cache_root if cache_root is not None else (get_harness_base_dir() / REVIEW_SWARM_SUBDIR)
     target_manifest = apply_incremental_history(raw_manifest, effective_root, force_full=force_full)
@@ -456,10 +479,16 @@ def prepare_review_swarm_bundle(
     base_out.mkdir(parents=True, exist_ok=True)
 
     specialists = build_specialist_prompts(target_manifest, repo_dir=stage_repo_dir)
-    paths = _write_bundle_artifacts(base_out, effective_root, target_manifest, specialists)
+    paths = _write_bundle_artifacts(
+        base_out,
+        effective_root,
+        target_manifest,
+        specialists,
+        verdict_filename=verdict_filename,
+    )
     if (
         tier_info["risk_tier"] in ("stage0_only", "stage0_blocked")
-        and not (base_out / GERRIT_REVIEW_PAYLOAD_FILENAME).is_file()
+        and not (base_out / verdict_filename).is_file()
     ):
         stage0_outputs = tier_info["stage0_outputs"]
         stage0_metrics = build_wave_metrics(target_manifest, stage0_outputs, 0.01)
@@ -469,10 +498,10 @@ def prepare_review_swarm_bundle(
             metrics=stage0_metrics,
             removed_lines_by_file=resolve_manifest_removed_lines(target_manifest),
         )
-        atomic_write_text(base_out / "review_swarm_report.md", aggregated["markdown_report"])
-        atomic_write_text(
-            base_out / GERRIT_REVIEW_PAYLOAD_FILENAME,
-            json.dumps(aggregated["gerrit_review_payload"], indent=2, ensure_ascii=False) + "\n",
+        write_review_swarm_verdict_artifacts(
+            base_out,
+            aggregated,
+            verdict_filename=verdict_filename,
         )
         if target_manifest.get("review_scope") != "incremental":
             persist_iteration_and_metrics(
@@ -494,6 +523,7 @@ def prepare_review_swarm_bundle(
         "changed_lines_by_file": target_manifest.get("changed_lines_by_file") or {},
         "removed_lines_by_file": target_manifest.get("removed_lines_by_file") or {},
         "specialist_count": len(specialists), "specialists": spec_meta,
+        "verdict_filename": verdict_filename,
         **paths, "output_dir": str(base_out),
     }
 

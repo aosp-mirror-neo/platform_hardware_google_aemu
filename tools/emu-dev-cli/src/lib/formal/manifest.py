@@ -144,6 +144,7 @@ VERIFIER_SELF_MODIFICATION_GLOBS: Final[tuple[str, ...]] = (
     "workflows/amend_commit/**",
     "workflows/repo_upload/**",
     "workflows/address_review/**",
+    "workflows/address_review_local/**",
     "workflows/review_swarm/**",
     "workflows/review_duplication/**",
     "workflows/review_modularity/**",

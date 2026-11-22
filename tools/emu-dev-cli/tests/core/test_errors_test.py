@@ -61,6 +61,7 @@ class ErrorsTest(unittest.TestCase):
         usage_err = UsageError("Invalid flag '--foo'")
         self.assertEqual(usage_err.exit_code, 4)
         self.assertEqual(usage_err.error_code, ERROR_CODE_USAGE)
+        self.assertEqual(str(usage_err), "Invalid flag '--foo'")
 
         exec_err = ExecutionError("Build failed")
         self.assertEqual(exec_err.exit_code, 1)
@@ -83,6 +84,10 @@ class ErrorsTest(unittest.TestCase):
             cause=root_cause,
         )
         self.assertIs(err.__cause__, root_cause)
+        self.assertEqual(
+            str(err),
+            "Failed to stage artifact '/tmp/测试_🚀_é/emulator.zip'.",
+        )
         formatted = err.format_human()
         self.assertIn("[EXECUTION_ERROR]", formatted)
         self.assertIn("/tmp/测试_🚀_é/emulator.zip", formatted)

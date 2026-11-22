@@ -817,7 +817,9 @@ setImmediate(() => {
                     ],
                 },
             )
-            done_read = read_cl_swarm_status(43129850, cache_root=cache_root)
+            done_read = read_cl_swarm_status(43129850,
+                                             cache_root=cache_root,
+                                             allow_alternate=True)
             assert done_read is not None
             self.assertEqual(done_read["state"], "completed")
             self.assertEqual(done_read["total_findings"], 1)
@@ -838,7 +840,9 @@ setImmediate(() => {
                 }),
                 encoding="utf-8",
             )
-            fallback_read = read_cl_swarm_status(43129850, cache_root=cache_root)
+            fallback_read = read_cl_swarm_status(43129850,
+                                                 cache_root=cache_root,
+                                                 allow_alternate=True)
             assert fallback_read is not None
             self.assertEqual(fallback_read["state"], "completed")
             self.assertEqual(fallback_read["total_findings"], 1)
@@ -866,6 +870,63 @@ setImmediate(() => {
             self.assertEqual(post_res["status"], "ok")
             sent_payload = json.loads(posted_cmds[0][posted_cmds[0].index("-d") + 1])
             self.assertEqual(sent_payload["notify"], "OWNER")
+
+            # Verify get_swarm_statuses and run_harness_action forward self._actor_policy()
+            # when both verdict files exist on disk.
+            from core.process import ProcessResult, SubprocessRunner
+            (out_dir / "local_review_verdict.json").write_text(
+                json.dumps({"message": "0 findings", "notify": "OWNER", "comments": {}}),
+                encoding="utf-8",
+            )
+            human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
+            with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
+                human_svc = GerritUIService(
+                    default_viewer="joshuaduong@google.com",
+                    actor_policy=human_policy,
+                )
+                auto_svc = GerritUIService(
+                    default_viewer="joshuaduong@google.com",
+                    actor_policy=auto_policy,
+                )
+            with (
+                patch("commands.harness.review_swarm_status.get_harness_base_dir", return_value=Path(tmp)),
+                patch("core.actor_policy.resolve_actor_policy", return_value=auto_policy),
+                patch.object(
+                    SubprocessRunner,
+                    "run",
+                    return_value=ProcessResult(args=("emu-dev-cli",), returncode=0, stdout='{"status": "ok"}'),
+                ),
+            ):
+                human_statuses = human_svc.get_swarm_statuses([43129850])
+                self.assertEqual(
+                    human_statuses["43129850"]["verdict_filename"],
+                    "local_review_verdict.json",
+                )
+                human_action = human_svc.run_harness_action(43129850, "review-swarm")
+                self.assertEqual(
+                    human_action["swarm_status"]["verdict_filename"],
+                    "local_review_verdict.json",
+                )
+            with (
+                patch("commands.harness.review_swarm_status.get_harness_base_dir", return_value=Path(tmp)),
+                patch("core.actor_policy.resolve_actor_policy", return_value=human_policy),
+                patch.object(
+                    SubprocessRunner,
+                    "run",
+                    return_value=ProcessResult(args=("emu-dev-cli",), returncode=0, stdout='{"status": "ok"}'),
+                ),
+            ):
+                auto_statuses = auto_svc.get_swarm_statuses([43129850])
+                self.assertEqual(
+                    auto_statuses["43129850"]["verdict_filename"],
+                    "gerrit_review_payload.json",
+                )
+                auto_action = auto_svc.run_harness_action(43129850, "review-swarm")
+                self.assertEqual(
+                    auto_action["swarm_status"]["verdict_filename"],
+                    "gerrit_review_payload.json",
+                )
 
     def test_commit_type_classification_and_bug_metadata_enrichment(self) -> None:
         from pathlib import Path

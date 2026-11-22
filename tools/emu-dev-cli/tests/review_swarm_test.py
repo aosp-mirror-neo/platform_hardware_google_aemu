@@ -24,7 +24,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
-from typing import Any
+from typing import Any, Optional
 import unittest
 from unittest import mock
 
@@ -56,6 +56,12 @@ from commands.harness.review_swarm import (
 )
 from commands.harness.review_targets import _decode_gerrit_patch
 from commands.harness.upload_guardrails import evaluate_upload_command
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    StateGateMode,
+    resolve_expected_review_verdict_filename,
+)
 from lib.gerrit_api import parse_cl_identifier as gerrit_parse_cl_identifier
 from lib.output import ensure_utf8_stdio
 from testlib.commit_fixtures import (
@@ -244,13 +250,28 @@ class ReviewSwarmTest(unittest.TestCase):
         verdict = evaluate_upload_command(win_cmd, review_swarm_cache_root=cache_root)
         self.assertFalse(verdict[0])  # type: ignore[index]
         head_out_dir = next(cache_root.iterdir())
-        (head_out_dir / "gerrit_review_payload.json").write_text(
-            json.dumps({"message": "1 finding", "notify": "OWNER", "comments": {"a.py": [{"line": 1, "message": "m", "unresolved": True}]}}),
+        expected_verdict = resolve_expected_review_verdict_filename()
+        (head_out_dir / expected_verdict).write_text(
+            json.dumps({
+                "message": "1 finding",
+                "notify": "OWNER",
+                "comments": {
+                    "a.py": [{
+                        "line": 1,
+                        "message": "m",
+                        "unresolved": True
+                    }]
+                }
+            }),
             encoding="utf-8",
         )
         self.assertFalse(evaluate_upload_command(win_cmd, review_swarm_cache_root=cache_root)[0])  # type: ignore[index]
-        (head_out_dir / "gerrit_review_payload.json").write_text(
-            json.dumps({"message": "0 findings", "notify": "OWNER", "comments": {}}),
+        (head_out_dir / expected_verdict).write_text(
+            json.dumps({
+                "message": "0 findings",
+                "notify": "OWNER",
+                "comments": {}
+            }),
             encoding="utf-8",
         )
         self.assertTrue(evaluate_upload_command(win_cmd, review_swarm_cache_root=cache_root)[0])  # type: ignore[index]
@@ -282,7 +303,8 @@ class ReviewSwarmTest(unittest.TestCase):
         )
         self.assertFalse(first_verdict[0])  # type: ignore[index]
         head_out_dir = next(cache_root.iterdir())
-        (head_out_dir / "gerrit_review_payload.json").write_text("{truncated", encoding="utf-8")
+        (head_out_dir / resolve_expected_review_verdict_filename()).write_text(
+            "{truncated", encoding="utf-8")
         corrupt_verdict = evaluate_upload_command(
             f'cd "{dirty_proj}" && repo upload --cbr -y .',
             review_swarm_cache_root=cache_root,
@@ -456,24 +478,37 @@ class ReviewSwarmTest(unittest.TestCase):
             )
         self.assertEqual(res.get("status"), "success")
         self.assertTrue((custom_out / "review_swarm_report.md").is_file())
-        self.assertTrue((custom_out / "gerrit_review_payload.json").is_file())
+        self.assertTrue((custom_out /
+                         resolve_expected_review_verdict_filename()).is_file())
         self.assertTrue((custom_out / "review_swarm_metrics.json").is_file())
         allowed = evaluate_upload_command("mise presubmit", default_cwd=repo_dir)
         self.assertIsNotNone(allowed)
         self.assertTrue(allowed[0], msg=allowed[1])  # type: ignore[index]
 
-    def _seed_clean_head_review_cache(self, repo_dir: Path, cache_root: Path) -> None:
+    def _seed_clean_head_review_cache(
+        self,
+        repo_dir: Path,
+        cache_root: Path,
+        *,
+        actor_policy: Optional[ActorPolicy] = None,
+    ) -> None:
         first_verdict = evaluate_upload_command(
             f'cd "{repo_dir}" && repo upload --cbr -y .',
             review_swarm_cache_root=cache_root,
+            actor_policy=actor_policy,
         )
         self.assertIsNotNone(first_verdict)
         self.assertFalse(first_verdict[0])  # type: ignore[index]
         head_out_dir = next(cache_root.iterdir())
-        (head_out_dir / "gerrit_review_payload.json").write_text(
-            json.dumps({"message": "0 findings", "notify": "OWNER", "comments": {}}),
-            encoding="utf-8",
-        )
+        (head_out_dir /
+         resolve_expected_review_verdict_filename(actor_policy)).write_text(
+             json.dumps({
+                 "message": "0 findings",
+                 "notify": "OWNER",
+                 "comments": {}
+             }),
+             encoding="utf-8",
+         )
 
     def test_chained_head_mutation_before_upload_blocks_pre_tool_gate(self) -> None:
         _, repo_dir = self._create_multi_project_repo_fixture()
@@ -585,7 +620,7 @@ class ReviewSwarmTest(unittest.TestCase):
         self.assertFalse(
             agg_warn["gerrit_review_payload"]["comments"]["DeviceHub_测试_🚀_é.kt"][0]["unresolved"]
         )
-        (head_out_dir / "gerrit_review_payload.json").write_text(
+        (head_out_dir / resolve_expected_review_verdict_filename()).write_text(
             json.dumps(agg_warn["gerrit_review_payload"]),
             encoding="utf-8",
         )
@@ -836,12 +871,13 @@ class ReviewSwarmTest(unittest.TestCase):
 
         _, repo_dir = self._create_multi_project_repo_fixture()
         cache_root = self.base_path / "sibling_policy_cache"
-        self._seed_clean_head_review_cache(repo_dir, cache_root)
         human = ActorPolicy.for_testing(
             actor_kind=ActorKind.HUMAN,
             can_mutate_remote=False,
             state_gate_mode=StateGateMode.ADVISORY,
         )
+        self._seed_clean_head_review_cache(
+            repo_dir, cache_root, actor_policy=human)
         hoisted = (
             f'f() {{ git -C "{repo_dir}" push goog HEAD:refs/for/studio-main; }}; '
             f'git -C "{repo_dir}" commit --amend --no-edit && f'
@@ -882,12 +918,13 @@ class ReviewSwarmTest(unittest.TestCase):
             capture_output=True,
         )
         cache_root = self.base_path / "bypass_regressions_cache"
-        self._seed_clean_head_review_cache(audited_proj, cache_root)
         human = ActorPolicy.for_testing(
             actor_kind=ActorKind.HUMAN,
             can_mutate_remote=False,
             state_gate_mode=StateGateMode.ADVISORY,
         )
+        self._seed_clean_head_review_cache(
+            audited_proj, cache_root, actor_policy=human)
         auto_enf = ActorPolicy.for_testing(
             actor_kind=ActorKind.AUTONOMOUS_AGENT,
             can_mutate_remote=True,
@@ -1956,6 +1993,249 @@ class ReviewSwarmTest(unittest.TestCase):
         dup_prompt = by_name["duplication-and-reuse-auditor"]["prompt"]
         self.assertIn("qemu-virtio-qom-base-reuse", dup_prompt)
         self.assertIn("TYPE_VIRTIO_INPUT_HID", dup_prompt)
+
+    def test_review_verdict_filename_routing_by_actor_policy(self) -> None:
+        _, repo_dir = self._create_multi_project_repo_fixture()
+        for label, policy, expected_file, stale_file in (
+            (
+                "human_advisory",
+                ActorPolicy.for_testing(
+                    actor_kind=ActorKind.HUMAN,
+                    state_gate_mode=StateGateMode.ADVISORY,
+                ),
+                "local_review_verdict.json",
+                "gerrit_review_payload.json",
+            ),
+            (
+                "human_enforce",
+                ActorPolicy.for_testing(
+                    actor_kind=ActorKind.HUMAN,
+                    state_gate_mode=StateGateMode.ENFORCE,
+                ),
+                "local_review_verdict.json",
+                "gerrit_review_payload.json",
+            ),
+            (
+                "auto_enforce",
+                ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                    state_gate_mode=StateGateMode.ENFORCE,
+                ),
+                "gerrit_review_payload.json",
+                "local_review_verdict.json",
+            ),
+        ):
+            with self.subTest(label=label):
+                cache_root = self.base_path / f"verdict_cache_{label}"
+                out_dir = self.base_path / f"verdict_out_{label}"
+                raw_file = self.base_path / f"raw_{label}.json"
+                raw_file.write_text("[]", encoding="utf-8")
+                res = run_harness_review_swarm(
+                    argparse.Namespace(
+                        target=None,
+                        cl=None,
+                        commit="HEAD",
+                        mode="workflow",
+                        repo=str(repo_dir),
+                        output_dir=str(out_dir),
+                        aggregate_from=str(raw_file),
+                        full=True,
+                        json=True,
+                    ),
+                    render_output=False,
+                    actor_policy=policy,
+                )
+                self.assertEqual(res.get("verdict_filename"), expected_file)
+                self.assertTrue((out_dir / expected_file).is_file())
+                self.assertFalse((out_dir / stale_file).is_file())
+
+                # Upload gate accepts only the ActorPolicy-matched verdict file.
+                first = evaluate_upload_command(
+                    f'cd "{repo_dir}" && repo upload --cbr -y .',
+                    review_swarm_cache_root=cache_root,
+                    actor_policy=policy,
+                )
+                self.assertFalse(first[0])  # type: ignore[index]
+                head_dir = next(cache_root.iterdir())
+                (head_dir / stale_file).write_text(
+                    json.dumps({
+                        "notify": "OWNER",
+                        "comments": {}
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertFalse(
+                    evaluate_upload_command(
+                        f'cd "{repo_dir}" && repo upload --cbr -y .',
+                        review_swarm_cache_root=cache_root,
+                        actor_policy=policy,
+                    )[0]  # type: ignore[index]
+                )
+                (head_dir / expected_file).write_text(
+                    json.dumps({
+                        "notify": "OWNER",
+                        "comments": {}
+                    }),
+                    encoding="utf-8",
+                )
+                self.assertTrue(
+                    evaluate_upload_command(
+                        f'cd "{repo_dir}" && repo upload --cbr -y .',
+                        review_swarm_cache_root=cache_root,
+                        actor_policy=policy,
+                    )[0]  # type: ignore[index]
+                )
+
+        # Stage-0 fast path (zero code lines) under HUMAN emits zero gerrit_review_payload.json.
+        stage0_out = self.base_path / "stage0_human_out"
+        docs_manifest = {
+            "target_type":
+            "git_commit",
+            "target_id":
+            "abc1234",
+            "subject":
+            "docs: Update README",
+            "files": ["README.md"],
+            "changed_lines_by_file": {
+                "README.md": [1]
+            },
+            "diff_text":
+            "--- a/README.md\n+++ b/README.md\n@@ -1 +1 @@\n+doc\n",
+            "bug_ids": [],
+            "commit_msg_text":
+            "docs: Update README\n\nBody.\n\nBug: N/A\nTest: unit\n",
+        }
+        prepare_review_swarm_bundle(
+            preloaded_target=docs_manifest,
+            output_dir=stage0_out,
+            cache_root=self.base_path / "stage0_human_cache",
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.HUMAN,
+                state_gate_mode=StateGateMode.ENFORCE,
+            ),
+        )
+        self.assertTrue((stage0_out / "local_review_verdict.json").is_file())
+        self.assertFalse((stage0_out / "gerrit_review_payload.json").is_file())
+
+    def test_generated_workflow_script_honors_explicit_actor_policy_verdict_filename(
+        self, ) -> None:
+        _, repo_dir = self._create_multi_project_repo_fixture()
+        for kind, expected_verdict in (
+            (ActorKind.AUTONOMOUS_AGENT, "gerrit_review_payload.json"),
+            (ActorKind.HUMAN, "local_review_verdict.json"),
+        ):
+            with self.subTest(kind=kind.value):
+                out_dir = self.base_path / f"wf_script_{kind.value}"
+                bundle = prepare_review_swarm_bundle(
+                    commit="HEAD",
+                    repo_dir=repo_dir,
+                    output_dir=out_dir,
+                    cache_root=self.base_path / f"wf_cache_{kind.value}",
+                    actor_policy=ActorPolicy.for_testing(actor_kind=kind),
+                )
+                script_text = Path(
+                    bundle["workflow_script_path"]).read_text(encoding="utf-8")
+                self.assertEqual(bundle["verdict_filename"], expected_verdict)
+                self.assertIn(f"verdict_filename={expected_verdict!r}",
+                              script_text)
+
+        default_out = self.base_path / "wf_script_default"
+        default_bundle = prepare_review_swarm_bundle(
+            commit="HEAD",
+            repo_dir=repo_dir,
+            output_dir=default_out,
+            cache_root=self.base_path / "wf_cache_default",
+        )
+        default_script = Path(
+            default_bundle["workflow_script_path"]).read_text(encoding="utf-8")
+        self.assertIn(
+            f"verdict_filename={resolve_expected_review_verdict_filename()!r}",
+            default_script,
+        )
+        self.assertNotIn("resolve_expected_review_verdict_filename",
+                         default_script)
+
+    def test_prepare_review_swarm_bundle_blocks_gate_bypasses_under_enforce(
+            self) -> None:
+        from core.errors import ExecutionError
+
+        _, repo_dir = self._create_multi_project_repo_fixture()
+        cache_root = self.base_path / "bypass_enforce_cache"
+        out_dir = self.base_path / "bypass_enforce_out"
+        enforce_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            can_mutate_remote=True,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        with mock.patch.dict(
+                os.environ, {"AEMU_STAGE0_ONLY_MAX_CODE_LINES": "9999"}):
+            with self.assertRaises(ExecutionError) as err_ctx:
+                prepare_review_swarm_bundle(
+                    commit="HEAD",
+                    repo_dir=repo_dir,
+                    output_dir=out_dir,
+                    cache_root=cache_root,
+                    actor_policy=enforce_policy,
+                )
+            self.assertEqual(err_ctx.exception.error_code,
+                             "FORMAL_GATE_BYPASS_BLOCKED")
+            err_res = run_harness_review_swarm(
+                argparse.Namespace(
+                    target="HEAD",
+                    cl=None,
+                    commit="HEAD",
+                    mode="workflow",
+                    repo=str(repo_dir),
+                    output_dir=str(out_dir),
+                    aggregate_from=None,
+                    full=False,
+                    json=True,
+                ),
+                render_output=False,
+                actor_policy=enforce_policy,
+            )
+            self.assertEqual(err_res["status"], "error")
+            self.assertIn("AEMU_STAGE0_ONLY_MAX_CODE_LINES=9999",
+                          err_res["summary"])
+        self.assertFalse((out_dir / "gerrit_review_payload.json").exists())
+        self.assertFalse((out_dir / "local_review_verdict.json").exists())
+        blocked = evaluate_upload_command(
+            f'cd "{repo_dir}" && repo upload --cbr -y .',
+            review_swarm_cache_root=cache_root,
+            actor_policy=enforce_policy,
+        )
+        self.assertIsNotNone(blocked)
+        self.assertFalse(blocked[0])  # type: ignore[index]
+
+    def test_seed_clean_head_review_cache_respects_explicit_actor_policy(
+            self) -> None:
+        _, repo_dir = self._create_multi_project_repo_fixture()
+        auto_host = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            can_mutate_remote=True,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN,
+            can_mutate_remote=False,
+            state_gate_mode=StateGateMode.ADVISORY,
+        )
+        cache_root = self.base_path / "seeded_human_cache"
+        with mock.patch("core.actor_policy.resolve_actor_policy",
+                        return_value=auto_host):
+            self._seed_clean_head_review_cache(
+                repo_dir, cache_root, actor_policy=human)
+        head_out_dir = next(cache_root.iterdir())
+        self.assertTrue((head_out_dir / "local_review_verdict.json").is_file())
+        self.assertFalse(
+            (head_out_dir / "gerrit_review_payload.json").exists())
+        verdict = evaluate_upload_command(
+            f'cd "{repo_dir}" && repo upload --cbr -y .',
+            review_swarm_cache_root=cache_root,
+            actor_policy=human,
+        )
+        self.assertIsNotNone(verdict)
+        self.assertTrue(verdict[0], msg=str(verdict))  # type: ignore[index]
 
 
 if __name__ == "__main__":

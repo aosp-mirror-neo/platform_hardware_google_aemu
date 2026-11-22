@@ -20,6 +20,10 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from commands.harness.upload_segment_checks import PRE_UPLOAD_GATE_PREFIX
+from core.actor_policy import (
+    ActorPolicy,
+    resolve_expected_review_verdict_filename,
+)
 
 
 def read_review_payload_finding_count(
@@ -78,10 +82,12 @@ def verify_cached_review_payload(
     repo_dir: Path,
     *,
     allow_findings: bool,
+    actor_policy: Optional[ActorPolicy] = None,
 ) -> Tuple[bool, str]:
     """Evaluates review-swarm payload status for a prepared commit bundle."""
     out_dir = Path(bundle["output_dir"])
-    payload_path = out_dir / "gerrit_review_payload.json"
+    verdict_filename = resolve_expected_review_verdict_filename(actor_policy)
+    payload_path = out_dir / verdict_filename
     script_path = bundle["workflow_script_path"]
     target_id = bundle["target_id"]
     subject = bundle.get("subject") or ""

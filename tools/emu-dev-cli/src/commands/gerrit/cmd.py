@@ -17,7 +17,6 @@
 
 from __future__ import annotations
 
-import logging
 import argparse
 from datetime import timedelta
 import json
@@ -35,6 +34,7 @@ from commands.gerrit.reply_queue import (
     publish_replies_from_queue,
     stage_reply_in_queue,
 )
+from commands.gerrit.resume_sessions import resolve_resume_session_target
 from commands.gerrit.stack import GerritStackCommand
 from core.actor_policy import ActorPolicy
 from core.command import (
@@ -62,11 +62,7 @@ from lib.gerrit_policy import (
     resolve_effective_actor_policy,
 )
 from lib.output import format_markdown_table
-from workflows.core import get_state_base_dir, resume_workflow_session
-try:
-    import yaml
-except ImportError:
-    yaml = None
+from workflows.core import resume_workflow_session
 
 
 def _print_json(data: dict[str, Any]) -> None:
@@ -94,69 +90,6 @@ def _resolve_cl_or_exit(
 ) -> str:
     """Resolves a CL identifier from CLI argument or local HEAD commit."""
     return parse_cl_identifier(cl_arg, cwd=repo_dir)
-
-
-def find_sessions_for_cl(
-    cl_identifier: str,
-    workflow_name: str = "address-review",
-) -> list[dict[str, Any]]:
-    """Finds cached workflow sessions matching a CL number or Change-Id."""
-    normalized = parse_cl_identifier(cl_identifier)
-    wf_dir = Path(get_state_base_dir()) / workflow_name
-    if yaml is None or not wf_dir.is_dir():
-        return []
-
-    matches: list[dict[str, Any]] = []
-    state_files = sorted(
-        list(wf_dir.glob("STATE-*.yaml")) + list(wf_dir.glob("*/STATE-*.yaml")),
-        key=lambda p: p.stat().st_mtime,
-        reverse=True,
-    )
-    for state_file in state_files:
-        try:
-            data = yaml.safe_load(state_file.read_text(encoding="utf-8")) or {}
-        except Exception as exc:
-            logging.getLogger(__name__).debug("Ignored error in find_sessions_for_cl: %s", exc)
-            continue
-        state_id = data.get("state_id") or state_file.stem.replace("STATE-", "")
-        meta = data.get("metadata") or {}
-        args = meta.get("args") or meta
-        matched = False
-        if str(args.get("cl", "")) == normalized:
-            matched = True
-        if not matched:
-            q_path_str = (
-                args.get("queue-file")
-                or args.get("queue_file")
-                or str(state_file.parent / f"queue-{state_id}.json")
-            )
-            q_path = Path(q_path_str)
-            if q_path.is_file():
-                try:
-                    q_data = json.loads(q_path.read_text(encoding="utf-8"))
-                    for entry in q_data.get("cls") or []:
-                        if (
-                            str(entry.get("cl_number", "")) == normalized
-                            or str(entry.get("change_id", "")) == normalized
-                        ):
-                            matched = True
-                            break
-                except Exception as exc:
-                    logging.getLogger(__name__).debug("Ignored error in find_sessions_for_cl: %s", exc)
-        if matched:
-            matches.append(
-                {
-                    "state_id": state_id,
-                    "workflow_name": data.get("workflow_name", workflow_name),
-                    "status": data.get("state", data.get("status", "UNKNOWN")),
-                    "current_step_index": data.get(
-                        "step", data.get("current_step_index", 0)
-                    ),
-                    "conversation_id": meta.get("conversation_id", ""),
-                    "state_file": str(state_file),
-                }
-            )
-    return matches
 
 
 def handle_gerrit_list(args: argparse.Namespace) -> CommandResult:
@@ -477,31 +410,25 @@ def handle_gerrit_wait(args: argparse.Namespace) -> CommandResult:
     )
 
 
-def handle_gerrit_resume(args: argparse.Namespace) -> CommandResult:
-    """Resumes an `address-review` workflow session and wakes its Jetski conversation."""
+def handle_gerrit_resume(
+    args: argparse.Namespace,
+    *,
+    ctx: ExecutionContext | None = None,
+    actor_policy: ActorPolicy | None = None,
+) -> CommandResult:
+    """Resumes an `address-review` or `address-review-local` workflow session."""
     json_mode = getattr(args, "json", False)
-    state_id = args.state
-    workflow_name = "address-review"
-    ident = ""
-    if not state_id:
-        try:
-            ident = _resolve_cl_or_exit(args.cl, args.repo, json_mode=json_mode)
-        except ValueError as exc:
-            return _fail(str(exc), json_mode=json_mode)
-        sessions = find_sessions_for_cl(ident, workflow_name=workflow_name)
-        if not sessions:
-            msg = (
-                f"No existing address-review workflow session found for CL {ident}. "
-                f"Start one with: emu-dev-cli workflow address-review init --cl {ident}"
-            )
-            return _fail(msg, json_mode=json_mode)
-        state_id = sessions[0]["state_id"]
-        workflow_name = sessions[0].get("workflow_name", workflow_name)
-
-    prompt = args.prompt or (
-        f"New Gerrit review feedback has arrived on CL {ident or state_id}. "
-        f"Please resume the address-review workflow (state={state_id}) at Step 0."
-    )
+    policy = resolve_effective_actor_policy(actor_policy, ctx=ctx)
+    ok_res, err_msg, state_id, workflow_name, prompt = (
+        resolve_resume_session_target(
+            state_id=args.state,
+            cl_arg=args.cl,
+            repo_arg=args.repo,
+            prompt_arg=args.prompt,
+            policy=policy,
+        ))
+    if not ok_res:
+        return _fail(err_msg, json_mode=json_mode)
     ok, msg, info = resume_workflow_session(
         state_id=state_id,
         workflow_name=workflow_name,
@@ -806,7 +733,7 @@ class GerritResumeCommand(Command[argparse.Namespace, Any]):
     def execute(
         self, args: argparse.Namespace, ctx: ExecutionContext | None = None
     ) -> CommandResult:
-        return handle_gerrit_resume(args)
+        return handle_gerrit_resume(args, ctx=ctx)
 
 
 class GerritUiCommand(Command[argparse.Namespace, Any]):

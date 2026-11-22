@@ -105,6 +105,7 @@ def _audit_upload_targets(
     branch_hint: Optional[str],
     eff_cwd: str,
     allow_findings: bool,
+    policy: ActorPolicy,
 ) -> Tuple[bool, str]:
     """Prepares & verifies review-swarm bundles sequentially per target."""
     last_ok = ""
@@ -115,6 +116,7 @@ def _audit_upload_targets(
                 repo_dir=repo_dir,
                 cache_root=cache_root,
                 branch_hint=branch_hint,
+                actor_policy=policy,
             )
         except Exception as exc:
             return (
@@ -127,7 +129,10 @@ def _audit_upload_targets(
                 "`run_workflow(ScriptPath=...)` before uploading.",
             )
         allowed, msg = verify_cached_review_payload(
-            bundle, repo_dir, allow_findings=allow_findings)
+            bundle,
+            repo_dir,
+            allow_findings=allow_findings,
+            actor_policy=policy)
         if not allowed:
             return (False, msg)
         last_ok = msg
@@ -299,7 +304,7 @@ def _evaluate_single_upload_segment(
     if early is not None:
         return early
     return _audit_upload_targets(targets, cache_root, hint, eff_cwd,
-                                 allow_findings)
+                                 allow_findings, policy)
 
 
 def evaluate_upload_command(

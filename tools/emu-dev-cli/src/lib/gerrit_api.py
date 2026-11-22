@@ -1612,6 +1612,8 @@ def render_comments_markdown(
     repo_path: Path | None = None,
     queue_file: Path | str | None = None,
     context_lines: int = 4,
+    *,
+    local_only: bool = False,
 ) -> str:
     """Renders a compact, token-efficient Markdown dossier for a CL's comment threads."""
     cl_num = change_detail.get("_number", "?")
@@ -1678,16 +1680,14 @@ def render_comments_markdown(
             for mline in m.message.splitlines():
                 lines.append(f"    > {mline}")
 
-        if t.unresolved:
+        if t.unresolved and not local_only:
             q_arg = f' --queue-file "{queue_file}" --stage-only' if queue_file else ""
-            lines.extend(
-                [
-                    "- **Command to Record Reply:**",
-                    "  ```bash",
-                    f'  emu-dev-cli gerrit reply {cl_num} --comment-id "{t.leaf_id}" --message "Done: <concise explanation>" --resolve{q_arg}',
-                    "  ```",
-                ]
-            )
+            lines.extend([
+                "- **Command to Record Reply:**",
+                "  ```bash",
+                f'  emu-dev-cli gerrit reply {cl_num} --comment-id "{t.leaf_id}" --message "Done: <concise explanation>" --resolve{q_arg}',
+                "  ```",
+            ])
         lines.append("")
 
     return "\n".join(lines)

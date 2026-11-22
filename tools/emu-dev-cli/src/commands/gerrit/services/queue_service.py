@@ -1827,7 +1827,7 @@ def enrich_change_for_ui(
         "ccs_detail": ccs_detail,
         "is_orphaned": is_orphaned,
         "chat_ping": chat_ping,
-        "swarm_status": read_cl_swarm_status(num, current_revision=cur_rev, now_dt=now),
+        "swarm_status": read_cl_swarm_status(num, current_revision=cur_rev, now_dt=now, allow_alternate=True),
         "url": f"https://googleplex-android-review.git.corp.google.com/c/{project}/+/{num}",
         "aemu_map_url": build_aemu_map_commit_url(num, files_list),
         "code_search_base_url": resolve_code_search_base_url(project, change.get("branch", "")),
@@ -2791,7 +2791,7 @@ class GerritQueueService(GerritServiceBase):
         self, cl_numbers: list[str | int], revisions: dict[str, str] | None = None
     ) -> dict[str, dict[str, Any]]:
         """Reads live or completed Review Swarm status objects from disk for `cl_numbers`."""
-        now_dt = datetime.now(timezone.utc)
+        now_dt, policy = datetime.now(timezone.utc), self._actor_policy()
         statuses: dict[str, dict[str, Any]] = {}
         rev_map = revisions or {}
         for raw_cl in cl_numbers:
@@ -2799,7 +2799,7 @@ class GerritQueueService(GerritServiceBase):
             if not cleaned:
                 continue
             cur_rev = str(rev_map.get(cleaned) or self._get_known_revision(cleaned)[0] or "").strip()
-            status_obj = read_cl_swarm_status(cleaned, current_revision=cur_rev, now_dt=now_dt)
+            status_obj = read_cl_swarm_status(cleaned, current_revision=cur_rev, now_dt=now_dt, actor_policy=policy, allow_alternate=True)
             if status_obj is not None:
                 statuses[cleaned] = status_obj
         return statuses
@@ -2834,7 +2834,7 @@ class GerritQueueService(GerritServiceBase):
             "cl": cl_id,
             "exit_code": res.returncode,
             "result": parsed,
-            "swarm_status": read_cl_swarm_status(cl_id, current_revision=self._get_known_revision(cl_id)[0]),
+            "swarm_status": self.get_swarm_statuses([cl_id]).get(cl_id),
             "stderr": (res.stderr or "").strip(),
         }
 

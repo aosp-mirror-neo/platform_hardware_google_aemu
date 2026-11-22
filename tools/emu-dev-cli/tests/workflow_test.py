@@ -709,6 +709,13 @@ steps:
             self.assertEqual(catalog["bad-utf8-readme-wf"]["description"], _DEFAULT_WORKFLOW_DESC)
             self.assertEqual(catalog["flujo-café-🚀"]["description"], "Resumen 中文")
 
+    def test_list_available_workflows_includes_address_review_local(self):
+        from commands.workflow import list_available_workflows
+
+        available = list_available_workflows()
+        self.assertIn("address-review", available)
+        self.assertIn("address-review-local", available)
+
 
 class FormalWorkflowSpecsTest(unittest.TestCase):
     """Validates declarative formal workflow YAMLs and test-driven-bug-fixer schema."""

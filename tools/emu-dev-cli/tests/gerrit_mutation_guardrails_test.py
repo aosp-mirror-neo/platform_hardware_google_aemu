@@ -1342,11 +1342,13 @@ class UploadGuardrailsAndSiblingPolicyTest(unittest.TestCase):
         self.assertIsNotNone(first)
         self.assertFalse(first[0])  # type: ignore[index]
         out_dir = next(self.cache_root.iterdir())
-        (out_dir / "gerrit_review_payload.json").write_text(json.dumps({
-            "notify": "OWNER",
-            "comments": {}
-        }),
-                                                            encoding="utf-8")
+        (out_dir / "local_review_verdict.json").write_text(
+            json.dumps({
+                "notify": "OWNER",
+                "comments": {}
+            }),
+            encoding="utf-8",
+        )
 
     def test_prohibited_remote_plumbing_blocked_without_upload(self) -> None:
         for cmd in (
@@ -2077,11 +2079,17 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
                                                      actor_policy=_HUMAN)
                     self.assertIsNotNone(res_ng)
                     self.assertFalse(res_ng[0])
-            self.assertIsNone(evaluate_upload_command("", default_cwd=tpath))
-            self.assertIsNone(evaluate_upload_command("   ", default_cwd=tpath))
+            self.assertIsNone(
+                evaluate_upload_command("",
+                                        default_cwd=tpath,
+                                        actor_policy=_HUMAN))
+            self.assertIsNone(
+                evaluate_upload_command("   ",
+                                        default_cwd=tpath,
+                                        actor_policy=_HUMAN))
             cache_dir = tpath / "cache"
             cache_dir.mkdir()
-            payload_file = cache_dir / "gerrit_review_payload.json"
+            payload_file = cache_dir / "local_review_verdict.json"
             payload_cases = (
                 ("invalid_json", "{not-json", False),
                 ("non_dict", "[]", False),
@@ -2280,7 +2288,7 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
             self.assertFalse(first[0])
             self.assertIn(str(repo.resolve()), first[1])
             out_dir = next(cache.iterdir())
-            (out_dir / "gerrit_review_payload.json").write_text(
+            (out_dir / "local_review_verdict.json").write_text(
                 json.dumps({
                     "notify": "OWNER",
                     "comments": {}
@@ -2606,8 +2614,11 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
             )
             self.assertFalse(seed[0])  # type: ignore[index]
             out_dir = next(cache.iterdir())
-            (out_dir / "gerrit_review_payload.json").write_text(
-                json.dumps({"notify": "OWNER", "comments": {}}),
+            (out_dir / "local_review_verdict.json").write_text(
+                json.dumps({
+                    "notify": "OWNER",
+                    "comments": {}
+                }),
                 encoding="utf-8",
             )
 

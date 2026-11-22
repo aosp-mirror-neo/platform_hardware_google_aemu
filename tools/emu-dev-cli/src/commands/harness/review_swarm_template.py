@@ -313,6 +313,7 @@ report_md_path, _, metrics_path, _ = finalize_swarm_wave(
     aggregated,
     stage2_counts,
     wall_clock_sec,
+    verdict_filename={verdict_filename_expr},
 )
 
 log(aggregated["reuse_audit_line"])
