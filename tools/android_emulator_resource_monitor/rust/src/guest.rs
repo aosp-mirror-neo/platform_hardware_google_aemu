@@ -10,17 +10,17 @@ const KB_PER_GB: f32 = 1_048_576.0;
 
 /// Parsed sections of the single-command `adb shell` guest stats batch.
 #[derive(Debug, Clone, PartialEq)]
-pub struct BatchOutput<'a> {
-    pub ram: String,
-    pub is_booting: Option<bool>,
-    pub data_space: Option<String>,
-    pub err_count: u32,
-    pub data_pct: Option<f32>,
-    pub top_output: &'a str,
-    pub swap: Option<String>,
+pub(crate) struct BatchOutput<'a> {
+    pub(crate) ram: String,
+    pub(crate) is_booting: Option<bool>,
+    pub(crate) data_space: Option<String>,
+    pub(crate) err_count: u32,
+    pub(crate) data_pct: Option<f32>,
+    pub(crate) top_output: &'a str,
+    pub(crate) swap: Option<String>,
 }
 
-pub fn parse_model_info(stdout: &str) -> Option<(String, bool)> {
+pub(crate) fn parse_model_info(stdout: &str) -> Option<(String, bool)> {
     let parts: Vec<&str> = stdout.split("|!|").collect();
     if parts.len() >= 6 {
         let model = parts[0].trim().to_string();
@@ -49,7 +49,7 @@ pub fn parse_model_info(stdout: &str) -> Option<(String, bool)> {
 }
 
 /// Whether the cached model banner is missing or incomplete and should be re-queried.
-pub fn should_retry_model(model: &str, is_booting: bool) -> bool {
+pub(crate) fn should_retry_model(model: &str, is_booting: bool) -> bool {
     let model_lower = model.to_lowercase();
     model.is_empty()
         || !model_lower.contains("android")
@@ -140,7 +140,7 @@ fn parse_df_data_section(section: &str) -> (Option<String>, Option<f32>) {
     first_row.unwrap_or((None, None))
 }
 
-pub fn parse_batch_output(stdout: &str) -> BatchOutput<'_> {
+pub(crate) fn parse_batch_output(stdout: &str) -> BatchOutput<'_> {
     let parts: Vec<&str> = stdout.split(BATCH_SEPARATOR).collect();
     let (ram, swap) =
         parts.first().map(|s| parse_meminfo(s)).unwrap_or_else(|| ("N/A".to_string(), None));
@@ -157,7 +157,7 @@ pub fn parse_batch_output(stdout: &str) -> BatchOutput<'_> {
     BatchOutput { ram, is_booting, data_space, err_count, data_pct, top_output, swap }
 }
 
-pub fn parse_top_output(stdout: &str) -> (String, String) {
+pub(crate) fn parse_top_output(stdout: &str) -> (String, String) {
     let mut cpu_total = "N/A".to_string();
     let mut cpu_adjusted = "N/A".to_string();
 
@@ -225,7 +225,7 @@ pub fn parse_top_output(stdout: &str) -> (String, String) {
     (cpu_total, cpu_adjusted)
 }
 
-pub fn parse_adb_devices(stdout: &str) -> HashMap<String, String> {
+pub(crate) fn parse_adb_devices(stdout: &str) -> HashMap<String, String> {
     const VALID_STATES: &[&str] = &[
         "device",
         "offline",
@@ -377,7 +377,7 @@ fn resolve_effective_uid_from(
 /// passwordless `sudo -n -u <SUDO_USER> adb` requires `euid == 0` (`os.geteuid() == 0` in Python).
 /// Never stats `/proc/self`, whose owner Linux resets to `0` under `PR_SET_DUMPABLE=0`.
 #[cfg(unix)]
-fn effective_uid() -> Option<u32> {
+pub(crate) fn effective_uid() -> Option<u32> {
     static EUID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
     *EUID.get_or_init(|| {
         resolve_effective_uid_from(
@@ -422,7 +422,7 @@ fn lookup_unix_user_home(username: &str) -> Option<String> {
     None
 }
 
-fn active_sudo_user() -> Option<&'static str> {
+pub(crate) fn active_sudo_user() -> Option<&'static str> {
     #[cfg(unix)]
     {
         static SUDO_TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
@@ -450,21 +450,27 @@ fn active_sudo_home() -> Option<String> {
     }
 }
 
-pub(crate) fn adb_invocation<'a>(
-    adb_bin: &'a str,
+pub(crate) fn adb_invocation(
+    adb_bin: &std::ffi::OsStr,
     sudo_user: Option<&str>,
-) -> (&'a str, Vec<String>) {
+) -> (std::ffi::OsString, Vec<std::ffi::OsString>) {
     if let Some(valid_user) = validate_sudo_user(sudo_user) {
         (
-            "sudo",
-            vec!["-n".to_string(), "-u".to_string(), valid_user.to_string(), adb_bin.to_string()],
+            std::ffi::OsString::from("sudo"),
+            vec![
+                std::ffi::OsString::from("-n"),
+                std::ffi::OsString::from("-u"),
+                std::ffi::OsString::from(valid_user),
+                std::ffi::OsString::from("--"),
+                adb_bin.to_os_string(),
+            ],
         )
     } else {
-        (adb_bin, Vec::new())
+        (adb_bin.to_os_string(), Vec::new())
     }
 }
 
-fn adb_command(program: &str) -> Command {
+fn adb_command(program: &std::ffi::OsStr) -> Command {
     let (exe, prefix_args) = adb_invocation(program, active_sudo_user());
     let mut cmd = Command::new(exe);
     cmd.args(prefix_args).stdin(std::process::Stdio::null()).kill_on_drop(true);
@@ -476,7 +482,7 @@ fn adb_command(program: &str) -> Command {
     cmd
 }
 
-async fn run_adb_shell(adb_bin: &str, serial: &str, script: &str) -> Option<String> {
+async fn run_adb_shell(adb_bin: &std::ffi::OsStr, serial: &str, script: &str) -> Option<String> {
     let output = tokio::time::timeout(
         ADB_COMMAND_TIMEOUT,
         adb_command(adb_bin).args(["-s", serial, "shell", script]).output(),
@@ -517,6 +523,7 @@ pub(crate) fn build_online_guest_stats(
     if let Some(b) = parsed.is_booting {
         observed_booting = Some(b);
     }
+    let batch_truncated = parsed.is_booting.is_none();
     let (cpu_total, cpu_adjusted) = parse_top_output(parsed.top_output);
     GuestStats {
         model,
@@ -529,14 +536,31 @@ pub(crate) fn build_online_guest_stats(
         swap: parsed.swap,
         err_count: parsed.err_count,
         data_pct: parsed.data_pct,
+        shell_failed: batch_truncated,
     }
 }
 
-pub struct RealGuestProvider;
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RealGuestProvider {
+    adb_bin: Option<std::path::PathBuf>,
+}
+
+impl RealGuestProvider {
+    pub(crate) fn with_adb_path(adb_bin: Option<std::path::PathBuf>) -> Self {
+        Self { adb_bin }
+    }
+
+    fn effective_adb(&self) -> &std::ffi::OsStr {
+        self.adb_bin
+            .as_deref()
+            .map(std::path::Path::as_os_str)
+            .unwrap_or_else(|| std::ffi::OsStr::new(find_adb()))
+    }
+}
 
 impl crate::provider::GuestProvider for RealGuestProvider {
     async fn get_devices(&self) -> HashMap<String, String> {
-        let adb_bin = find_adb();
+        let adb_bin = self.effective_adb();
         let output =
             tokio::time::timeout(ADB_COMMAND_TIMEOUT, adb_command(adb_bin).arg("devices").output())
                 .await;
@@ -560,7 +584,7 @@ impl crate::provider::GuestProvider for RealGuestProvider {
             return GuestStats::unavailable(known_model, is_booting, status);
         }
 
-        let adb_bin = find_adb();
+        let adb_bin = self.effective_adb();
         let model_stdout = if should_retry_model(known_model, is_booting) {
             run_adb_shell(adb_bin, serial, MODEL_INFO_SCRIPT).await
         } else {
@@ -592,7 +616,7 @@ fn adb_bin_candidates(prefer_exe: bool) -> [&'static str; 2] {
     if prefer_exe { ["adb.exe", "adb"] } else { ["adb", "adb.exe"] }
 }
 
-pub fn resolve_adb_path(
+pub(crate) fn resolve_adb_path(
     android_home: Option<&str>,
     android_sdk_root: Option<&str>,
     home_dir: Option<&str>,
@@ -642,28 +666,52 @@ pub(crate) fn resolve_adb_path_with_sudo(
     })
 }
 
+#[cfg(unix)]
+pub(crate) fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.is_file() && (meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn is_executable_metadata(meta: &std::fs::Metadata) -> bool {
+    meta.is_file()
+}
+
+pub(crate) fn is_executable_file(path: &std::path::Path) -> bool {
+    std::fs::metadata(path).is_ok_and(|meta| is_executable_metadata(&meta))
+}
+
+/// Discovers an executable `adb` binary from `PATH` or standard Android SDK
+/// locations (including `SUDO_USER`'s home when running under sudo on Unix).
+/// Unlike `find_adb`, returns `None` when no executable `adb` exists.
+pub(crate) fn discover_adb_path() -> Option<std::path::PathBuf> {
+    let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
+    // HOME is usually unset on Windows outside MSYS shells.
+    let home = env("HOME").or_else(|| env("USERPROFILE"));
+    let sudo_home = active_sudo_home();
+    let is_exec = |p: &str| is_executable_file(std::path::Path::new(p));
+    find_adb_on_path(std::env::var_os("PATH").as_deref(), &is_exec)
+        .or_else(|| {
+            resolve_adb_path_with_sudo(
+                env("ANDROID_HOME").as_deref(),
+                env("ANDROID_SDK_ROOT").as_deref(),
+                home.as_deref(),
+                sudo_home.as_deref(),
+                &is_exec,
+            )
+        })
+        .map(std::path::PathBuf::from)
+}
+
 /// Returns the adb binary to run: the first `adb` on PATH (like Python's
 /// `shutil.which`), else the SDK copy (ANDROID_HOME, ANDROID_SDK_ROOT or the
 /// default SDK location, including `SUDO_USER`'s home when running under sudo
 /// on Unix), else plain `adb`. Resolved once per process.
-pub fn find_adb() -> &'static str {
+pub(crate) fn find_adb() -> &'static str {
     static ADB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     ADB.get_or_init(|| {
-        let env = |key: &str| std::env::var(key).ok().filter(|v| !v.is_empty());
-        // HOME is usually unset on Windows outside MSYS shells.
-        let home = env("HOME").or_else(|| env("USERPROFILE"));
-        let sudo_home = active_sudo_home();
-        let is_file = |p: &str| std::path::Path::new(p).is_file();
-        find_adb_on_path(std::env::var_os("PATH").as_deref(), &is_file)
-            .or_else(|| {
-                resolve_adb_path_with_sudo(
-                    env("ANDROID_HOME").as_deref(),
-                    env("ANDROID_SDK_ROOT").as_deref(),
-                    home.as_deref(),
-                    sudo_home.as_deref(),
-                    &is_file,
-                )
-            })
+        discover_adb_path()
+            .and_then(|p| p.into_os_string().into_string().ok())
             .unwrap_or_else(|| "adb".to_string())
     })
 }

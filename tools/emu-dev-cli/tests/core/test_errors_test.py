@@ -25,16 +25,19 @@ SRC_DIR = os.path.join(
 if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
+import core
 from core.errors import (
     AuthError,
     ERROR_CODE_AUTH,
     ERROR_CODE_EXECUTION,
+    ERROR_CODE_FORMAL_GATE,
     ERROR_CODE_RETRYABLE,
     ERROR_CODE_SUBPROCESS,
     ERROR_CODE_USAGE,
     EmuCliError,
     ExecutionError,
     ExitCode,
+    FormalGateError,
     REDACTED_PLACEHOLDER,
     RetryableError,
     SubprocessError,
@@ -147,6 +150,40 @@ class ErrorsTest(unittest.TestCase):
         self.assertNotIn("xyz987", sub_err.stderr)
         self.assertEqual(sub_err.details["returncode"], 128)
         self.assertFalse(sub_err.details["timed_out"])
+
+    def test_formal_gate_error_defaults_overrides_and_exports(self) -> None:
+        self.assertIs(core.FormalGateError, FormalGateError)
+        self.assertEqual(core.ERROR_CODE_FORMAL_GATE, ERROR_CODE_FORMAL_GATE)
+
+        root = ValueError("shallow clone")
+        err = FormalGateError(
+            "Shallow graft lacks parent commit for --token=secret_abc",
+            remediation="Run git fetch --unshallow and retry.",
+            details={
+                "commit": "abc123",
+                "token": "hide_me"
+            },
+            cause=root,
+        )
+        self.assertIsInstance(err, EmuCliError)
+        self.assertEqual(err.error_code, ERROR_CODE_FORMAL_GATE)
+        self.assertEqual(err.exit_code, int(ExitCode.FAILURE))
+        self.assertNotIn("secret_abc", err.message)
+        self.assertEqual(err.details["token"], REDACTED_PLACEHOLDER)
+        self.assertIs(err.__cause__, root)
+        self.assertIn("[FORMAL_GATE_ERROR]", err.format_human())
+        self.assertIn("git fetch --unshallow", err.format_human())
+        payload = err.to_dict(action="formal-gate")
+        self.assertEqual(payload["error_code"], ERROR_CODE_FORMAL_GATE)
+        self.assertEqual(payload["action"], "formal-gate")
+
+        custom = FormalGateError(
+            "Merge commit rejected",
+            error_code="FORMAL_MERGE_REJECTED",
+            exit_code=int(ExitCode.USAGE_ERROR),
+        )
+        self.assertEqual(custom.error_code, "FORMAL_MERGE_REJECTED")
+        self.assertEqual(custom.exit_code, int(ExitCode.USAGE_ERROR))
 
 
 if __name__ == "__main__":

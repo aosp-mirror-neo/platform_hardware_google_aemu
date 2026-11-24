@@ -4,10 +4,10 @@ use std::time::Duration;
 use super::*;
 
 #[derive(Debug, Clone)]
-pub struct LoopbackGrpcConn {
-    pub serial: String,
-    pub pid: u32,
-    pub peer_port: u16,
+pub(crate) struct LoopbackGrpcConn {
+    pub(crate) serial: String,
+    pub(crate) pid: u32,
+    pub(crate) peer_port: u16,
 }
 
 /// Upper bound for one `lsof` / `netstat` run on the sampling path.
@@ -21,7 +21,7 @@ pub(super) fn default_socket_cli_runner(program: &str, args: &[&str]) -> Option<
 /// each call runs `lsof` or `netstat` (bounded by `SOCKET_CLI_TIMEOUT`), since
 /// sysinfo cannot list sockets.
 #[cfg(all(test, target_os = "linux"))]
-pub fn collect_loopback_grpc_sockets(
+pub(crate) fn collect_loopback_grpc_sockets(
     target_ports: &HashSet<u16>,
     emu_groups: &HashMap<String, EmuGroupNetsimInfo>,
     daemon_pids: &HashSet<u32>,
@@ -210,7 +210,7 @@ fn netstat_loopback_rows(netstat_out: &str) -> Vec<(u32, u16, u16)> {
         .collect()
 }
 
-pub fn parse_lsof_established_loopback(
+pub(crate) fn parse_lsof_established_loopback(
     lsof_out: &str,
     target_ports: &HashSet<u16>,
     pid_to_serial: &HashMap<u32, String>,
@@ -218,7 +218,7 @@ pub fn parse_lsof_established_loopback(
     group_loopback_conns(lsof_loopback_rows(lsof_out), target_ports, pid_to_serial)
 }
 
-pub fn parse_netstat_established_loopback(
+pub(crate) fn parse_netstat_established_loopback(
     netstat_out: &str,
     target_ports: &HashSet<u16>,
     pid_to_serial: &HashMap<u32, String>,

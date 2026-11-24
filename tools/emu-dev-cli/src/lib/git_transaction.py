@@ -48,6 +48,10 @@ def resolve_git_repo_for_target(
         goldfish_dir = root / "hardware" / "generic" / "goldfish"
         if (goldfish_dir / ".git").exists():
             return goldfish_dir
+    if target.startswith("@aemu//"):
+        aemu_dir = root / "hardware" / "google" / "aemu"
+        if (aemu_dir / ".git").exists():
+            return aemu_dir
 
     # Check if root itself is inside a git repo
     top = git.top_level(cwd=root)

@@ -15,18 +15,25 @@
 """CLI command coordinator for emu-dev-cli tidy fix."""
 
 import argparse
-import json
 import logging
 import os
 from pathlib import Path
 import sys
+from typing import Optional
 
 from commands.source_directory import get_source_directory
+from commands.tidy.tx_helpers import (
+    find_active_transaction_repo,
+    handle_abort_transaction,
+    render_status_result,
+    resolve_tidy_repo_dir,
+)
 from core.command import CommandResult, META_KEY_ALREADY_RENDERED
+from core.context import ExecutionContext
 from lib.agent_dispatcher import AgentDispatcher
 from lib.bazel import BazelRunner
 from lib.compiler_oracle import CompilerOracle
-from lib.git_transaction import GitTransactionContext, resolve_git_repo_for_target
+from lib.git_transaction import GitTransactionContext
 from lib.level1_engine import Level1RefactoringEngine
 from lib.output import print_result, print_status
 from lib.target_resolver import resolve_dependent_targets, resolve_report_targets
@@ -43,7 +50,10 @@ logger = logging.getLogger(__name__)
 
 
 def _run_tidy_fix_single_level(
-    args: argparse.Namespace | RefactoringConfig, emit_json_result: bool = True
+    args: argparse.Namespace | RefactoringConfig,
+    emit_json_result: bool = True,
+    *,
+    ctx: Optional[ExecutionContext] = None,
 ) -> CommandResult:
     """Runs closed-loop automated remediation supporting Level 1 and Levels 2-4 transactions."""
     cfg = RefactoringConfig.from_namespace(args, emit_json_result=emit_json_result)
@@ -52,55 +62,25 @@ def _run_tidy_fix_single_level(
     target = cfg.target or None
     level = normalize_tidy_level(cfg.level)
     continue_tx = cfg.continue_tx
+    git_service = ctx.git_service if ctx is not None else None
+    actor_policy = ctx.actor_policy if ctx is not None else None
+    process_runner = ctx.process_runner if ctx is not None else None
 
     # 1. Handle --abort
     if getattr(args, "abort", False):
-        tx = GitTransactionContext(workspace_root=Path(source_dir), target=target)
-        active = tx.get_active_transaction(workspace_root=Path(source_dir))
-        if not active:
-            if json_mode:
-                return print_result(
-                    {
-                        "status": "success",
-                        "action": "tidy fix --abort",
-                        "aborted": False,
-                        "message": "No active transaction found to abort.",
-                    },
-                    json_mode=True,
-                )
-            print("No active transaction found to abort.")
-            return CommandResult.success(
-                action="tidy fix --abort",
-                metadata={META_KEY_ALREADY_RENDERED: True},
-            )
-        print_status(
-            f"Aborting transaction for {active.target} and rolling back to anchor {active.anchor_commit[:8]}...",
+        return handle_abort_transaction(
+            source_dir,
+            target,
+            ctx,
             json_mode=json_mode,
-        )
-        tx.abort_transaction(anchor_commit=active.anchor_commit)
-        if json_mode:
-            return print_result(
-                {
-                    "status": "success",
-                    "action": "tidy fix --abort",
-                    "aborted": True,
-                    "target": active.target,
-                    "anchor_commit": active.anchor_commit,
-                },
-                json_mode=True,
-            )
-        print(
-            "✅ Successfully aborted transaction. Working tree restored to clean baseline."
-        )
-        return CommandResult.success(
-            action="tidy fix --abort",
-            metadata={META_KEY_ALREADY_RENDERED: True},
+            tx_cls=GitTransactionContext,
         )
 
     # 2. Handle --continue
     if continue_tx:
-        tx = GitTransactionContext(workspace_root=Path(source_dir), target=target)
-        active = tx.get_active_transaction(workspace_root=Path(source_dir))
+        repo_dir, tx, active = find_active_transaction_repo(
+            source_dir, target, ctx, tx_cls=GitTransactionContext
+        )
         if not active:
             if json_mode:
                 return print_result(
@@ -126,6 +106,9 @@ def _run_tidy_fix_single_level(
             json_mode=json_mode,
         )
         target = active.target
+        if not (repo_dir / ".git").exists():
+            repo_dir = resolve_tidy_repo_dir(source_dir, target, ctx)
+            tx.workspace_root = repo_dir
         level = active.level
         tx._anchor_commit = active.anchor_commit
         tx._target = target
@@ -151,7 +134,10 @@ def _run_tidy_fix_single_level(
                 action="tidy fix",
                 metadata={META_KEY_ALREADY_RENDERED: True},
             )
-        tx = GitTransactionContext(workspace_root=Path(source_dir), target=target)
+        repo_dir = resolve_tidy_repo_dir(source_dir, target, ctx)
+        tx = GitTransactionContext(
+            workspace_root=repo_dir, target=target, git_service=git_service
+        )
 
     test_target = cfg.test_target
     model = cfg.model
@@ -203,6 +189,10 @@ def _run_tidy_fix_single_level(
             continue_tx=continue_tx,
             bug_id=bug_id,
             upload=upload,
+            git_service=git_service,
+            process_runner=process_runner,
+            actor_policy=actor_policy,
+            repo_dir=repo_dir,
         )
         if json_mode and emit_json_result:
             return print_result(
@@ -343,7 +333,19 @@ def _run_tidy_fix_single_level(
         force=force,
     )
 
-    finalize_transaction(tx, target, level, bug_id, test_target, upload, checks)
+    finalize_transaction(
+        tx,
+        target,
+        level,
+        bug_id,
+        test_target,
+        upload,
+        checks,
+        git_service=git_service,
+        process_runner=process_runner,
+        actor_policy=actor_policy,
+        repo_dir=repo_dir,
+    )
     if json_mode and emit_json_result:
         return print_result(
             {
@@ -361,62 +363,24 @@ def _run_tidy_fix_single_level(
     )
 
 
-def handle_tidy_fix(args: argparse.Namespace) -> CommandResult:
+def handle_tidy_fix(
+    args: argparse.Namespace, ctx: Optional[ExecutionContext] = None
+) -> CommandResult:
     """Runs automated remediation sequentially from Level 1 up to the requested level."""
     is_json = getattr(args, "json", False)
     if getattr(args, "status", False):
         source_dir = get_source_directory("emu-main-next") or os.getcwd()
         target = getattr(args, "target_flag", None) or getattr(args, "target", None)
-        tx = GitTransactionContext(workspace_root=Path(source_dir), target=target)
-        active = tx.get_active_transaction(workspace_root=Path(source_dir))
-        if is_json:
-            if active:
-                print(
-                    json.dumps(
-                        {
-                            "active": True,
-                            "target": active.target,
-                            "level": active.level,
-                            "anchor_commit": active.anchor_commit,
-                            "latest_symbol_old": active.latest_symbol_old,
-                            "latest_symbol_new": active.latest_symbol_new,
-                            "status": active.status,
-                        },
-                        indent=2,
-                    )
-                )
-            else:
-                print(
-                    json.dumps(
-                        {
-                            "active": False,
-                            "message": "No active tidy transaction found.",
-                        },
-                        indent=2,
-                    )
-                )
-        else:
-            if active:
-                print("Active Tidy Refactoring Transaction:")
-                print(f"  • Target:        {active.target}")
-                print(f"  • Level:         {active.level}")
-                print(f"  • Anchor Commit: {active.anchor_commit[:8]}")
-                print(
-                    f"  • Last Symbol:   {active.latest_symbol_old} -> {active.latest_symbol_new}"
-                )
-                print(f"  • Status:        {active.status}")
-            else:
-                print("ℹ️ No active tidy refactoring transaction found in Git history.")
-        return CommandResult.success(
-            action="tidy fix --status",
-            metadata={META_KEY_ALREADY_RENDERED: True},
+        _, _, active = find_active_transaction_repo(
+            source_dir, target, ctx, tx_cls=GitTransactionContext
         )
+        return render_status_result(active, is_json=is_json)
 
     if getattr(args, "abort", False):
-        return _run_tidy_fix_single_level(args, emit_json_result=True)
+        return _run_tidy_fix_single_level(args, emit_json_result=True, ctx=ctx)
 
     if getattr(args, "continue_tx", False):
-        return _run_tidy_fix_single_level(args, emit_json_result=True)
+        return _run_tidy_fix_single_level(args, emit_json_result=True, ctx=ctx)
 
     target_level = normalize_tidy_level(getattr(args, "level", 1))
 
@@ -434,7 +398,7 @@ def handle_tidy_fix(args: argparse.Namespace) -> CommandResult:
         )
         args.level = lvl
         last_result = _run_tidy_fix_single_level(
-            args, emit_json_result=(lvl == target_level)
+            args, emit_json_result=(lvl == target_level), ctx=ctx
         )
         if not last_result.ok:
             return last_result

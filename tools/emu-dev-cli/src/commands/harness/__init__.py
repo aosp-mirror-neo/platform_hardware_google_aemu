@@ -28,24 +28,23 @@ from commands.harness.guardrails import (
 )
 from commands.harness.ledger import SessionLedgerStore, get_harness_base_dir
 from commands.harness.mcp_server import run_stdio_mcp_server
+from commands.harness.payloads import build_harness_uninstall_payload
 from commands.harness.plugin_installer import (
     get_harness_plugin_status,
     install_harness_plugin,
     uninstall_harness_plugin,
 )
 from commands.harness.presets import list_harness_presets
-from commands.harness.review_history import (
-    build_wave_metrics,
-    load_recent_swarm_metrics,
-    persist_iteration_and_metrics,
+from commands.harness.pstack_bundle_cmd import (
+    HarnessPstackBundleCommand,
+    register_pstack_bundle_parser,
 )
+from commands.harness.review_history import load_recent_swarm_metrics
 from commands.harness.review_swarm import (
     REVIEW_SWARM_SUBDIR,
-    atomic_write_text,
-    filter_and_aggregate_findings,
     prepare_review_swarm_bundle,
 )
-from commands.harness.review_targets import sanitize_target_id
+from commands.harness.review_swarm_cli import attach_cli_aggregation
 from commands.harness.terminal_title import TerminalTitleUpdater
 from core.command import (
     Command,
@@ -59,9 +58,6 @@ from lib.output import ensure_utf8_stdio, print_result
 
 LOGGER = logging.getLogger(__name__)
 
-REPORT_MD_FILENAME: str = "review_swarm_report.md"
-GERRIT_PAYLOAD_FILENAME: str = "gerrit_review_payload.json"
-JSON_INDENT_SPACES: int = 2
 VALID_SCOPES = frozenset({"global", "workspace"})
 VALID_SWARM_MODES = frozenset({"workflow", "swarm"})
 
@@ -296,6 +292,7 @@ class HarnessCommand(Command[argparse.Namespace, Dict[str, Any]]):
             "mcp-server": HarnessMcpServerCommand(),
             "presets": HarnessPresetsCommand(),
             "review-swarm": HarnessReviewSwarmCommand(),
+            "pstack-bundle": HarnessPstackBundleCommand(),
         }
 
     def validate(
@@ -377,7 +374,8 @@ def register_parser(subparsers: Any) -> None:
     install_p = _register_install_parser(harness_subparsers)
     core_parsers = _register_core_subparsers(harness_subparsers)
     swarm_p = _register_review_swarm_parser(harness_subparsers)
-    for sub_p in (install_p, *core_parsers, swarm_p):
+    pstack_p = register_pstack_bundle_parser(harness_subparsers)
+    for sub_p in (install_p, *core_parsers, swarm_p, pstack_p):
         sub_p.add_argument(
             "--json",
             action="store_true",
@@ -443,16 +441,7 @@ def run_harness_uninstall(
     json_mode = getattr(args, "json", False)
     target_dir = Path(args.target_dir) if getattr(args, "target_dir", None) else None
     report = uninstall_harness_plugin(target_dir=target_dir)
-    res_payload = {
-        "status": "success",
-        "action": "harness uninstall",
-        "summary": (
-            f"Removed aemu-harness plugin from {report['plugin_dir']}"
-            if report.get("removed")
-            else f"No plugin directory found at {report['plugin_dir']}"
-        ),
-        "details": report,
-    }
+    res_payload = build_harness_uninstall_payload(report)
     if render_output:
         print_result(
             res_payload,
@@ -569,89 +558,6 @@ def run_harness_presets(
     return res_payload
 
 
-def _persist_cli_aggregated_artifacts(
-    result_payload: Dict[str, Any],
-    manifest: Dict[str, Any],
-    raw_outputs: list[Dict[str, Any]],
-    aggregated: Dict[str, Any],
-    metrics: Dict[str, Any],
-) -> None:
-    """Writes report/payload artifacts and persists round history and telemetry."""
-    out_dir_path = Path(str(result_payload["output_dir"]))
-    out_dir_path.mkdir(parents=True, exist_ok=True)
-    report_md_path = out_dir_path / REPORT_MD_FILENAME
-    gerrit_json_path = out_dir_path / GERRIT_PAYLOAD_FILENAME
-    payload_text = (
-        json.dumps(
-            aggregated["gerrit_review_payload"],
-            indent=JSON_INDENT_SPACES,
-            ensure_ascii=False,
-        )
-        + "\n"
-    )
-    atomic_write_text(report_md_path, aggregated["markdown_report"])
-    atomic_write_text(gerrit_json_path, payload_text)
-
-    cache_root = get_harness_base_dir() / REVIEW_SWARM_SUBDIR
-    safe_id = sanitize_target_id(str(result_payload.get("target_id") or "HEAD"))
-    default_cache_out = cache_root / safe_id
-    if out_dir_path.resolve() != default_cache_out.resolve():
-        default_cache_out.mkdir(parents=True, exist_ok=True)
-        atomic_write_text(default_cache_out / REPORT_MD_FILENAME, aggregated["markdown_report"])
-        atomic_write_text(default_cache_out / GERRIT_PAYLOAD_FILENAME, payload_text)
-
-    metrics_path = persist_iteration_and_metrics(
-        out_dir_path, cache_root, manifest, raw_outputs, aggregated, metrics
-    )
-    result_payload["report_md_path"] = str(report_md_path)
-    result_payload["gerrit_json_path"] = str(gerrit_json_path)
-    result_payload["metrics_path"] = str(metrics_path)
-
-
-def _attach_cli_aggregation(
-    result_payload: Dict[str, Any],
-    agg_from: str,
-    changed_lines: Dict[str, Any],
-) -> None:
-    """Loads specialist outputs from `agg_from`, writes artifacts, and attaches results."""
-    raw_outputs = json.loads(Path(agg_from).read_text(encoding="utf-8"))
-    bad_desc = (
-        type(raw_outputs).__name__
-        if not isinstance(raw_outputs, list)
-        else next(
-            (f"element[{i}] of type {type(v).__name__}" for i, v in enumerate(raw_outputs) if not isinstance(v, dict)),
-            None,
-        )
-    )
-    if bad_desc is not None:
-        raise ValueError(
-            f"Invalid specialist outputs in '{agg_from}': expected a JSON array of "
-            f"specialist result objects, got {bad_desc}. "
-            "Write a top-level JSON list ('[...]') matching SPECIALIST_OUTPUT_SCHEMA and retry."
-        )
-    manifest_path = Path(str(result_payload.get("manifest_path") or ""))
-    manifest = (
-        json.loads(manifest_path.read_text(encoding="utf-8"))
-        if manifest_path.is_file()
-        else result_payload
-    )
-    wall_clock_sec = max(
-        (float(item.get("duration_sec") or 0.0) for item in raw_outputs),
-        default=0.0,
-    )
-    metrics = build_wave_metrics(manifest, raw_outputs, wall_clock_sec)
-    aggregated = filter_and_aggregate_findings(raw_outputs, changed_lines, metrics=metrics)
-    if "output_dir" in result_payload:
-        _persist_cli_aggregated_artifacts(
-            result_payload, manifest, raw_outputs, aggregated, metrics
-        )
-    result_payload["aggregated"] = aggregated
-    result_payload["summary"] = (
-        f"Aggregated {aggregated['total_findings']} diff-bounded finding(s) | "
-        f"{aggregated['reuse_audit_line']} | {aggregated['error_audit_line']}"
-    )
-
-
 def run_harness_review_swarm(
     args: argparse.Namespace, *, render_output: bool = True
 ) -> Dict[str, Any]:
@@ -684,8 +590,10 @@ def run_harness_review_swarm(
         }
         if agg_from:
             stage_desc = f"aggregate specialist findings from '{agg_from}' for '{target_desc}'"
-            _attach_cli_aggregation(
-                result_payload, agg_from, bundle.get("changed_lines_by_file") or {}
+            attach_cli_aggregation(
+                result_payload,
+                agg_from,
+                bundle.get("changed_lines_by_file") or {},
             )
         if render_output:
             print_result(result_payload, json_mode=json_mode)

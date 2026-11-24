@@ -1005,3 +1005,192 @@ fn test_read_proc_status_live_self_and_invalid_pid() {
     assert_eq!(read_proc_status(0), (0, 0));
     assert_eq!(read_proc_status(u32::MAX), (0, 0));
 }
+
+#[test]
+fn test_placeholder_dummy_avd_overridden_by_ini_and_hierarchy() {
+    assert!(is_placeholder_avd("dummy"));
+    assert!(is_placeholder_avd("DUMMY"));
+    assert!(!is_placeholder_avd("Pixel_8"));
+    let os = |args: &[&str]| -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    };
+
+    let discovery = tempfile::tempdir().unwrap();
+    let running = discovery.path().join("avd").join("running");
+    std::fs::create_dir_all(&running).unwrap();
+    // Case 1: unmapped @dummy launcher resolved via pid_ini avd.id + port.serial.
+    std::fs::write(
+        running.join("pid_4100001.ini"),
+        "avd.id=Pixel_9\navd.name=Pixel 9\nport.serial=5554\n",
+    )
+    .unwrap();
+    // Case 2: mapped @dummy launcher with only avd.name (spaces normalized to underscores).
+    std::fs::write(running.join("pid_4100002.ini"), "avd.name=Medium Phone\n").unwrap();
+    let disc_env = std::collections::HashMap::from([(
+        "ANDROID_EMULATOR_DISCOVERY_DIR".to_string(),
+        discovery.path().to_string_lossy().into_owned(),
+    )]);
+
+    let samples = vec![
+        ProcSample {
+            pid: 4_100_001,
+            parent: None,
+            start_time: 10,
+            name: "emulator".to_string(),
+            exe: None,
+            cmd: os(&["emulator", "@dummy"]),
+            cpu: 2.0,
+            ram_mb: 40.0,
+            uid: None,
+        },
+        ProcSample {
+            pid: 4_100_002,
+            parent: None,
+            start_time: 10,
+            name: "qemu-system-x86_64".to_string(),
+            exe: None,
+            cmd: os(&["qemu-system-x86_64", "-port", "5556", "@dummy"]),
+            cpu: 40.0,
+            ram_mb: 1024.0,
+            uid: None,
+        },
+        // Case 3: @dummy launcher with a child worker carrying the real avd_name.
+        ProcSample {
+            pid: 4_100_003,
+            parent: None,
+            start_time: 10,
+            name: "emulator".to_string(),
+            exe: None,
+            cmd: os(&["emulator", "-port", "5558", "@dummy"]),
+            cpu: 1.0,
+            ram_mb: 30.0,
+            uid: None,
+        },
+        ProcSample {
+            pid: 4_100_004,
+            parent: Some(4_100_003),
+            start_time: 10,
+            name: "qemu-system-x86_64".to_string(),
+            exe: None,
+            cmd: os(&[
+                "qemu-system-x86_64",
+                "-device",
+                "avdstart,serial_number=5558,avd_name=Wear_4",
+            ]),
+            cpu: 50.0,
+            ram_mb: 900.0,
+            uid: None,
+        },
+        // Case 4: @dummy with no INI and no sibling name falls back cleanly to "dummy".
+        ProcSample {
+            pid: 4_100_005,
+            parent: None,
+            start_time: 10,
+            name: "qemu-system-x86_64".to_string(),
+            exe: None,
+            cmd: os(&["qemu-system-x86_64", "-port", "5560", "@dummy"]),
+            cpu: 35.0,
+            ram_mb: 800.0,
+            uid: None,
+        },
+    ];
+    let gpu = std::collections::HashMap::new();
+    let env_of = |pid: u32| {
+        if pid == 4_100_001 || pid == 4_100_002 { disc_env.clone() } else { Default::default() }
+    };
+    let lookups = ProcessLookups {
+        self_pid: 1,
+        self_uid: None,
+        gpu_by_pid: &gpu,
+        parent_of: &|_| None,
+        listening_port: &|_| None,
+        proc_status: &|_| (1, 0),
+        environ_of: &env_of,
+        name_of: &|_| None,
+    };
+
+    let mut cache = PortCache::new();
+    let agg = aggregate_processes(&samples, &lookups, &mut cache);
+
+    assert_eq!(agg.emu_groups["emulator-5554"].avd_id.as_deref(), Some("Pixel_9"));
+    assert_eq!(agg.emu_groups["emulator-5554"].display_name.as_deref(), Some("Pixel 9"));
+    assert_eq!(agg.emu_groups["emulator-5556"].avd_id.as_deref(), Some("Medium_Phone"));
+    assert_eq!(agg.emu_groups["emulator-5556"].display_name.as_deref(), Some("Medium Phone"));
+    assert_eq!(agg.emu_groups["emulator-5558"].avd_id.as_deref(), Some("Wear_4"));
+    assert_eq!(agg.emu_groups["emulator-5560"].avd_id.as_deref(), Some("dummy"));
+}
+
+#[test]
+fn test_dummy_parent_fallback_child_does_not_overwrite_sibling_explicit_avd() {
+    let os = |args: &[&str]| -> Vec<std::ffi::OsString> {
+        args.iter().map(std::ffi::OsString::from).collect()
+    };
+    let discovery = tempfile::tempdir().unwrap();
+    let running = discovery.path().join("avd").join("running");
+    std::fs::create_dir_all(&running).unwrap();
+    // Placeholder avd.name in pid.ini must not surface as display_name.
+    std::fs::write(running.join("pid_4200002.ini"), "avd.name=dummy\n").unwrap();
+    let disc_env = std::collections::HashMap::from([(
+        "ANDROID_EMULATOR_DISCOVERY_DIR".to_string(),
+        discovery.path().to_string_lossy().into_owned(),
+    )]);
+
+    // Parent has @dummy (non-authoritative explicit_avd). Child A has fallback-only
+    // avd_name=Fallback_AVD; Child B has authoritative explicit -avd Real_AVD.
+    // Pass 2 must not promote Child A's fallback name to avd_explicit=true.
+    let samples = vec![
+        ProcSample {
+            pid: 4_200_001,
+            parent: None,
+            start_time: 10,
+            name: "emulator".to_string(),
+            exe: None,
+            cmd: os(&["emulator", "-port", "5562", "@dummy"]),
+            cpu: 1.0,
+            ram_mb: 30.0,
+            uid: None,
+        },
+        ProcSample {
+            pid: 4_200_002,
+            parent: Some(4_200_001),
+            start_time: 10,
+            name: "qemu-system-x86_64".to_string(),
+            exe: None,
+            cmd: os(&[
+                "qemu-system-x86_64",
+                "-device",
+                "avdstart,serial_number=5562,avd_name=Fallback_AVD",
+            ]),
+            cpu: 50.0,
+            ram_mb: 900.0,
+            uid: None,
+        },
+        ProcSample {
+            pid: 4_200_003,
+            parent: Some(4_200_001),
+            start_time: 10,
+            name: "emulator".to_string(),
+            exe: None,
+            cmd: os(&["emulator", "-port", "5562", "-avd", "Real_AVD"]),
+            cpu: 2.0,
+            ram_mb: 50.0,
+            uid: None,
+        },
+    ];
+    let gpu = std::collections::HashMap::new();
+    let env_of = |pid: u32| if pid == 4_200_002 { disc_env.clone() } else { Default::default() };
+    let lookups = ProcessLookups {
+        self_pid: 1,
+        self_uid: None,
+        gpu_by_pid: &gpu,
+        parent_of: &|_| None,
+        listening_port: &|_| None,
+        proc_status: &|_| (1, 0),
+        environ_of: &env_of,
+        name_of: &|_| None,
+    };
+    let mut cache = PortCache::new();
+    let agg = aggregate_processes(&samples, &lookups, &mut cache);
+    assert_eq!(agg.emu_groups["emulator-5562"].avd_id.as_deref(), Some("Real_AVD"));
+    assert_eq!(agg.emu_groups["emulator-5562"].display_name, None);
+}

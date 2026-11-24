@@ -37,6 +37,7 @@ ERROR_CODE_EXECUTION = "EXECUTION_ERROR"
 ERROR_CODE_AUTH = "AUTH_ERROR"
 ERROR_CODE_RETRYABLE = "RETRYABLE_ERROR"
 ERROR_CODE_SUBPROCESS = "SUBPROCESS_ERROR"
+ERROR_CODE_FORMAL_GATE = "FORMAL_GATE_ERROR"
 
 REDACTED_PLACEHOLDER = "<REDACTED>"
 
@@ -204,6 +205,13 @@ class RetryableError(EmuCliError):
 
     default_exit_code = int(ExitCode.RETRY_OR_LOOP)
     default_error_code = ERROR_CODE_RETRYABLE
+
+
+class FormalGateError(EmuCliError):
+    """Raised when a formal verification gate blocks an operation."""
+
+    default_exit_code = int(ExitCode.FAILURE)
+    default_error_code = ERROR_CODE_FORMAL_GATE
 
 
 class SubprocessError(ExecutionError):

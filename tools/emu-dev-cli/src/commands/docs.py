@@ -14,8 +14,8 @@
 
 from __future__ import annotations
 
-import logging
 import argparse
+from collections.abc import Sequence
 import os
 import re
 import sys
@@ -29,8 +29,8 @@ from core.command import (
     META_KEY_ALREADY_RENDERED,
 )
 from core.context import ExecutionContext
+from lib import wiki_doc_lint
 from lib.output import print_result
-from lib.workspace import BAZEL_REPO_DIRS
 
 from commands.source_directory import (
     build_codesearch_url,
@@ -87,46 +87,7 @@ DOC_TARGETS = {
     ),
 }
 
-_SKIP_DIRS = {
-    ".git",
-    ".repo",
-    ".agents",
-    ".gemini",
-    "__pycache__",
-    "node_modules",
-    "objs",
-    "target",
-}
-
-_REPO_SUBPATHS = (
-    "hardware/generic/goldfish",
-    "hardware/google/aemu",
-    "external/qemu",
-)
-
-# Bazel repository aliases whose labels the lint checks, using BAZEL_REPO_DIRS.
-_LINTED_REPO_ALIASES = ("@goldfish//", "@aemu//", "@qemu//")
-
-_TITLE_RE = re.compile(r"^#\s+(.+)$", re.MULTILINE)
-_ROLE_RE = re.compile(r"\*\*Role:\*\*\s*(.+)$", re.MULTILINE)
-_LOCATION_RE = re.compile(r"\*\*Location:\*\*\s*`([^`]+)`")
-_SCOPE_RE = re.compile(r"\*\*Scope:\*\*\s*`([^`]+)`")
-_BAZEL_LABEL_RE = re.compile(
-    r"`((?:@(?:goldfish|aemu|qemu))?//[A-Za-z0-9_./+-]+(?::[A-Za-z0-9_./+-]+)?)`"
-)
-_MARKDOWN_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
-_MACRO_TARGET_SUFFIXES = (
-    "_cc_grpc",
-    "_cc_proto",
-    "_py_pb2_grpc",
-    "_py_pb2",
-    "_java_grpc",
-    "_java_proto",
-    "_ts_proto",
-    "_proto",
-    "_x86_64",
-    "_aarch64",
-)
+_SKIP_DIRS = wiki_doc_lint.SKIP_DIRS
 
 
 def resolve_doc_file_path(branch, relative_path):
@@ -166,108 +127,15 @@ def resolve_doc_file_path(branch, relative_path):
     return None
 
 
-def _get_repo_root_for_file(file_path: Path, workspace_root: Path) -> Path:
-    rel = file_path.relative_to(workspace_root).as_posix()
-    for sub in _REPO_SUBPATHS:
-        if rel == sub or rel.startswith(sub + "/"):
-            return workspace_root / sub
-    return workspace_root
+_get_repo_root_for_file = wiki_doc_lint.get_repo_root_for_file
 
 
-def _extract_doc_metadata(file_path: Path, workspace_root: Path) -> dict:
-    try:
-        text = file_path.read_text(encoding="utf-8")
-    except OSError:
-        text = ""
-
-    rel_path = file_path.relative_to(workspace_root).as_posix()
-    title_match = _TITLE_RE.search(text)
-    title = title_match.group(1).strip() if title_match else file_path.name
-    role_match = _ROLE_RE.search(text)
-    role = role_match.group(1).strip() if role_match else ""
-    loc_match = _LOCATION_RE.search(text)
-    declared_location = loc_match.group(1).strip() if loc_match else ""
-    scope_match = _SCOPE_RE.search(text)
-    declared_scope = scope_match.group(1).strip() if scope_match else ""
-
-    if "docs/playbooks/" in rel_path:
-        category = "playbook"
-    elif file_path.name == "ARCHITECTURE.md":
-        category = "architecture"
-    elif file_path.name == "DESIGN.md":
-        category = "design"
-    elif file_path.name == "AGENTS.md":
-        category = "agents"
-    else:
-        category = "doc"
-
-    return {
-        "title": title,
-        "role": role,
-        "declared_location": declared_location,
-        "declared_scope": declared_scope,
-        "category": category,
-        "relative_path": rel_path,
-        "path": str(file_path),
-    }
-
-
-def discover_wiki_documents(source_dirs: list[str] | None = None) -> list[dict]:
-    """
-    Discovers all ARCHITECTURE.md, DESIGN.md, AGENTS.md, and docs/playbooks/*.md files
-    across the given source directories (or registered workspace roots).
-    """
-    roots = source_dirs if source_dirs is not None else get_all_source_directories()
-    seen_rel_paths = set()
-    documents = []
-
-    for root_str in roots:
-        workspace_root = Path(root_str).resolve()
-        if not workspace_root.is_dir():
-            continue
-
-        scan_roots = []
-        for sub in _REPO_SUBPATHS:
-            cand = workspace_root / sub
-            if cand.is_dir():
-                scan_roots.append(cand)
-        if not scan_roots:
-            scan_roots.append(workspace_root)
-
-        for scan_root in scan_roots:
-            for dirpath, dirnames, filenames in os.walk(scan_root):
-                dirnames[:] = [
-                    d
-                    for d in sorted(dirnames)
-                    if d not in _SKIP_DIRS and not d.startswith("bazel-")
-                ]
-                rel_dir = Path(dirpath).relative_to(workspace_root).as_posix()
-                # Skip template and plugin scaffolding files
-                if (
-                    "tools/emu-dev-cli/src/templates" in rel_dir
-                    or "tools/emu-dev-cli/harness/plugin" in rel_dir
-                    or rel_dir.endswith("hardware/google/aemu/agents")
-                    or rel_dir == "agents"
-                ):
-                    continue
-
-                for fname in sorted(filenames):
-                    is_wiki_doc = fname in (
-                        "ARCHITECTURE.md",
-                        "DESIGN.md",
-                        "AGENTS.md",
-                    ) or ("docs/playbooks" in rel_dir and fname.endswith(".md"))
-                    if not is_wiki_doc:
-                        continue
-                    fpath = Path(dirpath) / fname
-                    rel_file = fpath.relative_to(workspace_root).as_posix()
-                    if rel_file in seen_rel_paths:
-                        continue
-                    seen_rel_paths.add(rel_file)
-                    documents.append(_extract_doc_metadata(fpath, workspace_root))
-
-    documents.sort(key=lambda d: (d["category"], d["relative_path"]))
-    return documents
+def discover_wiki_documents(
+    source_dirs: Sequence[str | os.PathLike[str]] | None = None,
+) -> list[dict[str, str]]:
+    """Discovers wiki documents via `lib.wiki_doc_lint.discover_wiki_documents`."""
+    roots = get_all_source_directories() if source_dirs is None else source_dirs
+    return wiki_doc_lint.discover_wiki_documents(source_dirs=roots)
 
 
 _BAZEL_RULE_RE = re.compile(
@@ -563,347 +431,13 @@ def search_wiki_documents(
     return results[:4]
 
 
-def _resolve_bazel_pkg_dir(
-    label: str, doc_repo_root: Path, workspace_root: Path
-) -> Path | None:
-    if "..." in label or "*" in label or "<" in label or ">" in label:
-        return None
-
-    alias = next((a for a in _LINTED_REPO_ALIASES if label.startswith(a)), None)
-    if alias is not None:
-        repo_root = next(
-            (
-                workspace_root / repo_dir
-                for repo_dir in BAZEL_REPO_DIRS[alias]
-                if (workspace_root / repo_dir).is_dir()
-            ),
-            doc_repo_root,
-        )
-        rem = label[len(alias) :]
-    elif label.startswith("//"):
-        rem = label[2:]
-        pkg_candidate = rem.split(":", 1)[0].strip("/")
-        if (workspace_root / pkg_candidate).exists():
-            return workspace_root / pkg_candidate if pkg_candidate else workspace_root
-        for sub in _REPO_SUBPATHS:
-            if pkg_candidate == sub:
-                return doc_repo_root
-            if pkg_candidate.startswith(sub + "/"):
-                stripped = pkg_candidate[len(sub) + 1 :]
-                if (doc_repo_root / stripped).exists():
-                    return doc_repo_root / stripped
-        repo_root = doc_repo_root
-    else:
-        return None
-
-    pkg_part = rem.split(":", 1)[0].strip("/")
-    return repo_root / pkg_part if pkg_part else repo_root
-
-
-def _bazel_target_exists_in_build_file(target_name: str, build_text: str) -> bool:
-    """Returns True if target_name (or its macro base name) is declared in build_text."""
-    if not target_name or target_name in ("all", "*"):
-        return True
-    if "name" not in build_text:
-        # Synthetic/stub BUILD file in unit tests without rule declarations
-        return True
-    if f'"{target_name}"' in build_text or f"'{target_name}'" in build_text:
-        return True
-    for suffix in _MACRO_TARGET_SUFFIXES:
-        if target_name.endswith(suffix) and len(target_name) > len(suffix):
-            stem = target_name[: -len(suffix)]
-            if (
-                f'"{stem}"' in build_text
-                or f"'{stem}'" in build_text
-                or f'"{stem}_"' in build_text
-                or f"'{stem}_'" in build_text
-            ):
-                return True
-    return False
-
-
-def _bazel_label_target_exists(target_name: str, build_text: str, pkg_dir: Path) -> bool:
-    """Returns True if target_name is declared in build_text or is a file in pkg_dir.
-
-    A label can name a source file of the package, such as `defs.bzl` in a
-    `load()` label, instead of a rule.
-    """
-    return (
-        _bazel_target_exists_in_build_file(target_name, build_text)
-        or (pkg_dir / target_name).is_file()
-    )
-
-
-def _is_goldfish_repo(repo_root: Path, file_path: Path) -> bool:
-    norm_repo = repo_root.as_posix()
-    norm_file = file_path.as_posix()
-    return (
-        norm_repo.endswith("hardware/generic/goldfish")
-        or repo_root.name == "goldfish"
-        or "/goldfish/" in norm_file
-    )
-
-
 def lint_wiki_documents(
-    source_dirs: list[str] | None = None, fix: bool = False
-) -> dict:
-    """
-    Deterministically audits ARCHITECTURE.md, DESIGN.md, and AGENTS.md files for:
-    1. Stale **Location:** or **Scope:** headers that don't match the file's directory
-    2. Missing/moved Bazel packages or non-existent Bazel target names referenced in backticks
-    3. Broken relative markdown links
-    4. Unlinked or unrouted AGENTS.md files in hardware/generic/goldfish
-    """
-    roots = source_dirs if source_dirs is not None else get_all_source_directories()
-    docs_list = discover_wiki_documents(roots)
-    issues = []
-    fixed_files = []
-    files_checked = 0
-
-    for doc in docs_list:
-        if doc["category"] not in ("architecture", "design", "agents"):
-            continue
-
-        files_checked += 1
-        fpath = Path(doc["path"])
-        workspace_root = None
-        for r in roots:
-            rp = Path(r).resolve()
-            if fpath.is_relative_to(rp):
-                workspace_root = rp
-                break
-        if workspace_root is None:
-            workspace_root = fpath.parent
-
-        repo_root = _get_repo_root_for_file(fpath, workspace_root)
-        expected_rel_dir = fpath.parent.relative_to(repo_root).as_posix()
-        if expected_rel_dir == ".":
-            expected_rel_dir = ""
-
-        try:
-            text = fpath.read_text(encoding="utf-8")
-        except OSError as exc:
-            logging.getLogger(__name__).debug("Ignored error in lint_wiki_documents: %s", exc)
-            continue
-
-        updated_text = text
-        norm_expected = expected_rel_dir.strip("/")
-        ws_expected = fpath.parent.relative_to(workspace_root).as_posix().strip("/")
-
-        # Valid if it matches repo-relative dir, workspace-relative dir, or file path
-        valid_locations = (
-            {
-                norm_expected,
-                ws_expected,
-                f"{norm_expected}/{fpath.name}".strip("/"),
-                f"{ws_expected}/{fpath.name}".strip("/"),
-            }
-            | {f"{sub}/{norm_expected}".strip("/") for sub in _REPO_SUBPATHS}
-            | {
-                f"{sub}/{norm_expected}/{fpath.name}".strip("/")
-                for sub in _REPO_SUBPATHS
-            }
-        )
-
-        # 1a. Check **Location:** header
-        loc_match = _LOCATION_RE.search(text)
-        if loc_match:
-            declared = loc_match.group(1).strip()
-            norm_declared = declared.strip("/")
-            if norm_declared not in valid_locations:
-                replacement_loc = f"{norm_expected}/" if norm_expected else "./"
-                if fix:
-                    updated_text = _LOCATION_RE.sub(
-                        f"**Location:** `{replacement_loc}`", updated_text, count=1
-                    )
-                else:
-                    issues.append(
-                        {
-                            "file": doc["relative_path"],
-                            "kind": "stale_location",
-                            "message": (
-                                f"Declared **Location:** `{declared}` does not match "
-                                f"actual directory `{replacement_loc}`"
-                            ),
-                            "declared": declared,
-                            "expected": replacement_loc,
-                        }
-                    )
-
-        # 1b. Check **Scope:** header (used in AGENTS.md)
-        scope_match = _SCOPE_RE.search(text)
-        if scope_match:
-            declared_scope = scope_match.group(1).strip()
-            norm_scope = re.sub(r"/\*+$", "", declared_scope).strip("/")
-            if norm_scope not in valid_locations:
-                replacement_scope = (
-                    f"hardware/generic/goldfish/{norm_expected}/**"
-                    if _is_goldfish_repo(repo_root, fpath) and norm_expected
-                    else (f"{norm_expected}/**" if norm_expected else "**")
-                )
-                if fix:
-                    updated_text = _SCOPE_RE.sub(
-                        f"**Scope:** `{replacement_scope}`", updated_text, count=1
-                    )
-                else:
-                    issues.append(
-                        {
-                            "file": doc["relative_path"],
-                            "kind": "stale_location",
-                            "message": (
-                                f"Declared **Scope:** `{declared_scope}` does not match "
-                                f"actual directory `{replacement_scope}`"
-                            ),
-                            "declared": declared_scope,
-                            "expected": replacement_scope,
-                        }
-                    )
-
-        # 2. Check Bazel package labels and target names
-        seen_labels = set()
-        for match in _BAZEL_LABEL_RE.finditer(updated_text):
-            label = match.group(1)
-            if label in seen_labels:
-                continue
-            seen_labels.add(label)
-            pkg_dir = _resolve_bazel_pkg_dir(label, repo_root, workspace_root)
-            if pkg_dir is None:
-                continue
-            build_file = pkg_dir / "BUILD.bazel"
-            if not build_file.is_file():
-                build_file = pkg_dir / "BUILD"
-            if not build_file.is_file():
-                issues.append(
-                    {
-                        "file": doc["relative_path"],
-                        "kind": "missing_bazel_package",
-                        "message": f"Bazel label `{label}` points to package without BUILD.bazel ({pkg_dir.relative_to(workspace_root) if pkg_dir.is_relative_to(workspace_root) else pkg_dir})",
-                        "label": label,
-                    }
-                )
-                continue
-
-            if ":" in label and _is_goldfish_repo(repo_root, fpath):
-                target_name = label.split(":", 1)[1].strip()
-                try:
-                    build_text = build_file.read_text(encoding="utf-8")
-                except OSError:
-                    build_text = ""
-                if not _bazel_label_target_exists(target_name, build_text, pkg_dir):
-                    rel_bf = (
-                        build_file.relative_to(workspace_root)
-                        if build_file.is_relative_to(workspace_root)
-                        else build_file
-                    )
-                    issues.append(
-                        {
-                            "file": doc["relative_path"],
-                            "kind": "missing_bazel_target",
-                            "message": (
-                                f"Bazel target `{label}` is neither declared in "
-                                f"`{rel_bf}` nor a file in `{rel_bf.parent}`"
-                            ),
-                            "label": label,
-                        }
-                    )
-
-        # 3. Check relative Markdown links (excluding fenced code blocks and inline code spans
-        # containing C++ lambdas like `` `[this](SystemState* s)` ``)
-        non_code_text = re.sub(r"```.*?```", "", updated_text, flags=re.DOTALL)
-        non_code_text = re.sub(
-            r"`[^`\n]*\[[^\]]*\]\([^)]*\)[^`\n]*`", "", non_code_text
-        )
-        for match in _MARKDOWN_LINK_RE.finditer(non_code_text):
-            raw_target = match.group(1).strip()
-            if not raw_target or raw_target.startswith(
-                (
-                    "http://",
-                    "https://",
-                    "mailto:",
-                    "file://",
-                    "conversation://",
-                    "#",
-                    "b/",
-                    "go/",
-                    "g3doc/",
-                    "crbug/",
-                    "cs/",
-                    "//cs/",
-                )
-            ):
-                continue
-            if "<" in raw_target or ">" in raw_target:
-                continue
-            target_path_str = raw_target.split("#", 1)[0].strip()
-            if not target_path_str:
-                continue
-
-            candidates = [
-                fpath.parent / target_path_str,
-                repo_root / target_path_str.lstrip("/"),
-                workspace_root / target_path_str.lstrip("/"),
-            ]
-            if not any(c.exists() for c in candidates):
-                issues.append(
-                    {
-                        "file": doc["relative_path"],
-                        "kind": "broken_link",
-                        "message": f"Broken relative link `{raw_target}`",
-                        "target": raw_target,
-                    }
-                )
-
-        # 4. Check AGENTS.md <-> ARCHITECTURE.md synchronization in hardware/generic/goldfish
-        if doc["category"] == "agents" and _is_goldfish_repo(repo_root, fpath):
-            co_arch = fpath.parent / "ARCHITECTURE.md"
-            if co_arch.is_file():
-                try:
-                    arch_text = co_arch.read_text(encoding="utf-8")
-                except OSError:
-                    arch_text = ""
-                if "AGENTS.md" not in arch_text:
-                    issues.append(
-                        {
-                            "file": doc["relative_path"],
-                            "kind": "unlinked_agents_md",
-                            "message": (
-                                f"Co-located `{co_arch.relative_to(workspace_root) if co_arch.is_relative_to(workspace_root) else co_arch}` "
-                                "does not link to `AGENTS.md`"
-                            ),
-                        }
-                    )
-
-            root_agents = repo_root / "AGENTS.md"
-            if fpath.parent != repo_root and root_agents.is_file():
-                try:
-                    root_agents_text = root_agents.read_text(encoding="utf-8")
-                except OSError:
-                    root_agents_text = ""
-                rel_agents = f"{norm_expected}/AGENTS.md" if norm_expected else "AGENTS.md"
-                if rel_agents not in root_agents_text:
-                    issues.append(
-                        {
-                            "file": doc["relative_path"],
-                            "kind": "unrouted_agents_md",
-                            "message": (
-                                f"Subsystem playbook `{rel_agents}` is not registered in "
-                                f"`{root_agents.relative_to(workspace_root) if root_agents.is_relative_to(workspace_root) else root_agents}`"
-                            ),
-                        }
-                    )
-
-        if fix and updated_text != text:
-            try:
-                fpath.write_text(updated_text, encoding="utf-8")
-                fixed_files.append(doc["relative_path"])
-            except OSError as exc:
-                logging.getLogger(__name__).debug("Ignored error in lint_wiki_documents: %s", exc)
-
-    return {
-        "files_checked": files_checked,
-        "issues": issues,
-        "fixed_files": fixed_files,
-    }
+    source_dirs: Sequence[str | os.PathLike[str]] | None = None,
+    fix: bool = False,
+) -> dict[str, Any]:
+    """Audits wiki documents via `lib.wiki_doc_lint.lint_wiki_documents`."""
+    roots = get_all_source_directories() if source_dirs is None else source_dirs
+    return wiki_doc_lint.lint_wiki_documents(source_dirs=roots, fix=fix)
 
 
 class DocsIndexCommand(Command[argparse.Namespace, dict[str, Any]]):

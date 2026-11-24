@@ -9,9 +9,9 @@ import signal
 import subprocess
 import sys
 
-RELEASE_SRC_ASSET_EXTENSIONS: tuple[str, ...] = (".py", ".html", ".md", ".css", ".js")
+RELEASE_SRC_ASSET_EXTENSIONS: tuple[str, ...] = (".py", ".html", ".md", ".css", ".js", ".json")
 
-from commands.source_directory import (
+from lib.source_config import (
     ensure_codesearch_urls_config,
     get_all_source_directories,
     get_source_directory,
@@ -50,25 +50,9 @@ def get_fallback_install_path():
 
 
 def get_release_package_directory(dest_path):
-    """
-    Returns the dedicated release package root directory ~/.android/emu-dev-cli/ containing:
-      - emu-dev-cli  (C++ native compiled executable)
-      - lib/
-        - __main__.pyc
-        - commands/*.pyc
-        - install/*.pyc
-        - lib/*.pyc
-        - targets/*.pyc
-    """
-    home_dir = os.path.expanduser("~")
-    system = platform.system().lower()
-    if system == "windows":
-        local_appdata = os.environ.get(
-            "LOCALAPPDATA", os.path.join(home_dir, "AppData", "Local")
-        )
-        return os.path.join(local_appdata, "Google", "EmuDevCLI")
-    else:
-        return os.path.join(home_dir, ".android", "emu-dev-cli")
+    """Returns the dedicated release package root directory."""
+    del dest_path
+    return str(_default_user_release_dir())
 
 
 def _safe_unlink(path: str) -> None:
@@ -136,7 +120,7 @@ def copy_src_to_release_lib(src_dir, release_lib_dir):
 
     for root, _, files in os.walk(src_dir):
         for f in files:
-            if not f.endswith(RELEASE_SRC_ASSET_EXTENSIONS):
+            if not f.endswith(RELEASE_SRC_ASSET_EXTENSIONS) or (f.startswith("tsconfig") and f.endswith(".json")):
                 continue
             rel_path = os.path.relpath(os.path.join(root, f), src_dir)
             dest_py = os.path.join(release_lib_dir, rel_path)
@@ -623,21 +607,28 @@ def restart_running_harness_sidecars(
 
 
 def _load_fresh_plugin_installer_module(release_dir: str | None):
-    """Loads the updated `plugin_installer.py` from `release_dir/lib` if available."""
+    """Loads updated `plugin_bundle_installer.py` from `release_dir/lib`."""
     import importlib.util
 
-    if release_dir:
-        fresh_py = Path(release_dir) / "lib" / "commands" / "harness" / "plugin_installer.py"
-        if fresh_py.is_file():
-            spec = importlib.util.spec_from_file_location(
-                "_emu_dev_cli_fresh_plugin_installer", str(fresh_py)
-            )
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
+    fresh_py = (Path(release_dir) / "lib" / "install" /
+                "plugin_bundle_installer.py") if release_dir else None
+    if fresh_py and fresh_py.is_file():
+        mod_name = "_emu_dev_cli_fresh_plugin_installer"
+        spec = importlib.util.spec_from_file_location(mod_name, str(fresh_py))
+        if spec and spec.loader:
+            mod = importlib.util.module_from_spec(spec)
+            prev = sys.modules.get(mod_name)
+            # Register before exec_module so `@dataclass` works on Python 3.10+.
+            sys.modules[mod_name] = mod
+            try:
                 spec.loader.exec_module(mod)
                 return mod
-    from commands.harness import plugin_installer as mod
-
+            except BaseException:
+                sys.modules.pop(mod_name, None)
+                if prev is not None:
+                    sys.modules[mod_name] = prev
+                raise
+    from install import plugin_bundle_installer as mod
     return mod
 
 
@@ -647,16 +638,16 @@ def refresh_installed_harness_plugin(
     release_dir: str | None = None,
     target_plugin_dir: Path | None = None,
 ) -> dict:
-    """Re-installs `aemu-harness` if already present and restarts active sidecars."""
+    """Re-installs `aemu-harness` if already present and restarts sidecars."""
     try:
         mod = _load_fresh_plugin_installer_module(release_dir)
     except Exception as exc:
-        logging.getLogger(__name__).debug("Could not import plugin_installer: %s", exc)
+        logging.getLogger(__name__).debug(
+            "Could not import plugin_bundle_installer: %s", exc)
         return {"refreshed": False}
 
-    plugin_dir = (
-        Path(target_plugin_dir) if target_plugin_dir else mod.get_default_plugin_dest_dir()
-    )
+    plugin_dir = (Path(target_plugin_dir)
+                  if target_plugin_dir else mod.get_default_plugin_dest_dir())
     if not plugin_dir.is_dir():
         return {"refreshed": False, "plugin_dir": str(plugin_dir)}
 
@@ -667,7 +658,8 @@ def refresh_installed_harness_plugin(
         cli_command=str(dest_path) if dest_path else None,
         cli_src_dir=cli_src_dir,
     )
-    report["restarted_sidecar_pids"] = restart_running_harness_sidecars(plugin_dir)
+    report["restarted_sidecar_pids"] = restart_running_harness_sidecars(
+        plugin_dir)
     return report
 
 
@@ -1048,15 +1040,11 @@ def print_path_instructions(installed_bin_path):
     print("-" * 50)
 
 
-class InstallCommand:
-    """Deferred placeholder replaced below after core.command import."""
-
-
 from core.command import Command, CommandResult, bind_command
 from core.context import ExecutionContext
 
 
-class InstallCommand(Command):  # type: ignore[no-redef]
+class InstallCommand(Command):
     """Installs the global emu-dev-cli launcher, agent skills, and harness plugin."""
 
     name = "install"

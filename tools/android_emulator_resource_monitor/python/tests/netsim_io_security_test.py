@@ -1769,12 +1769,16 @@ class TestNetsimTrustAndOwnershipRules(unittest.TestCase):
             self.assertEqual(erm._current_uid(), 0)
             seen_cmds = []
 
-            def fake_subproc_run(cmd, *_a, **_kw):
-                seen_cmds.append(list(cmd))
-                return MagicMock(stdout='ok')
+            class _FakePopen:
+
+                def __init__(self, cmd, *_a, **_kw):
+                    seen_cmds.append(list(cmd))
+
+                def communicate(self, timeout=None):
+                    return ('ok', None)
 
             with patch.object(erm, 'run_cmd', _REAL_RUN_CMD), \
-                    patch('subprocess.run', side_effect=fake_subproc_run), \
+                    patch('subprocess.Popen', _FakePopen), \
                     patch.object(erm, 'ADB_PATH', '/sdk/adb'), \
                     patch.object(erm, 'sudo_user', 'alice'):
                 erm.run_cmd(['adb', 'devices'])

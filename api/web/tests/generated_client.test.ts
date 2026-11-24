@@ -47,6 +47,16 @@ import {
 } from '../src/deprecated/v1/incubating/sensor_service';
 import { VehicleServiceClientImpl } from '../src/deprecated/v1/incubating/vehicle_service';
 import { VirtualSceneServiceClientImpl } from '../src/deprecated/v1/incubating/virtual_scene_service';
+import {
+  ForwardingRule,
+  ServiceForwarderClientImpl,
+} from '../src/deprecated/v1/service_forwarder';
+import {
+  ExtendedControlsStatus,
+  PaneEntry,
+  PaneEntry_PaneIndex,
+  UiControllerClientImpl,
+} from '../src/deprecated/v1/ui_controller_service';
 
 import { DeviceError } from '../src/core/auth';
 import { GrpcWebTransport } from '../src/core/transport';
@@ -66,6 +76,8 @@ describe('generated client compatibility', () => {
     const sensorService = new SensorServiceClientImpl(transport);
     const vehicleService = new VehicleServiceClientImpl(transport);
     const virtualScene = new VirtualSceneServiceClientImpl(transport);
+    const serviceForwarder = new ServiceForwarderClientImpl(transport);
+    const uiController = new UiControllerClientImpl(transport);
 
     expect(hypervisor).toBeDefined();
     expect(v1Controller).toBeDefined();
@@ -76,6 +88,8 @@ describe('generated client compatibility', () => {
     expect(sensorService).toBeDefined();
     expect(vehicleService).toBeDefined();
     expect(virtualScene).toBeDefined();
+    expect(serviceForwarder).toBeDefined();
+    expect(uiController).toBeDefined();
   });
 
   it('routes a unary call to the service and method named in the proto', async () => {
@@ -211,6 +225,41 @@ describe('generated client compatibility', () => {
     expect(cell.cellSignalStrength?.level).toBe(
       CellSignalStrength_CellSignalLevel.SIGNAL_STRENGTH_GREAT
     );
+  });
+
+  it('routes a ServiceForwarder unary call', async () => {
+    const transport = new FakeTransport();
+    transport.respondWith(new Uint8Array(0));
+
+    await new ServiceForwarderClientImpl(transport).registerForwarder(
+      ForwardingRule.fromPartial({
+        serviceUri: 'android.emulation.control.UiController',
+        endpoint: {
+          target: '127.0.0.1:12345',
+          requiredHeaders: [{ key: 'authorization', value: 'Bearer token' }],
+        },
+      })
+    );
+
+    expect(transport.lastCall.service).toBe('android.emulation.forwarding.ServiceForwarder');
+    expect(transport.lastCall.method).toBe('registerForwarder');
+  });
+
+  it('routes a UiController unary call', async () => {
+    const transport = new FakeTransport();
+    transport.respondWith(
+      ExtendedControlsStatus.encode(
+        ExtendedControlsStatus.fromPartial({ visibilityChanged: true })
+      ).finish()
+    );
+
+    const status = await new UiControllerClientImpl(transport).showExtendedControls(
+      PaneEntry.fromPartial({ index: PaneEntry_PaneIndex.BATTERY })
+    );
+
+    expect(transport.lastCall.service).toBe('android.emulation.control.UiController');
+    expect(transport.lastCall.method).toBe('showExtendedControls');
+    expect(status.visibilityChanged).toBe(true);
   });
 });
 

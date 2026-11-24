@@ -55,7 +55,7 @@ _IMPORT_ERROR = None
 try:
     from install import installer
     from lib.bazel import find_bazel_cmd
-    from commands.source_directory import ensure_codesearch_urls_config
+    from lib.source_config import ensure_codesearch_urls_config
 except ImportError as exc:
     installer = None
     find_bazel_cmd = None

@@ -34,7 +34,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -43,10 +42,11 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from clients.oauth import OAuthTokenManager, get_ssl_context
 from core.git import GitService, ProdGitService
 from core.poller import poll_until
 from core.process import ProcessRunner, SubprocessRunner
-from lib.oauth import OAuthTokenManager, get_ssl_context
+from lib.gerrit_upload import upload_cl as upload_cl
 from lib.workspace import WorkspacePathResolver
 
 logger = logging.getLogger(__name__)
@@ -499,40 +499,21 @@ class GerritClient:
         allow_empty: bool = False,
     ) -> str | None:
         """Executes a `gob-curl` or `gosso` CLI fallback command with UTF-8 decoding."""
-        if self._runner is not None:
-            proc = self._runner.run(
-                cmd,
-                check=False,
-                timeout_sec=GERRIT_CLI_TIMEOUT_SEC,
-            )
-            if proc.timed_out:
-                transport_errors.append(f"{label} TimeoutExpired")
-                return None
-            if proc.returncode == 0 and (allow_empty or proc.stdout.strip()):
-                return proc.stdout
-            err_lines = (proc.stderr or "").strip().splitlines()
-            err_detail = f" ({err_lines[0].split('?', 1)[0]})" if err_lines else ""
-            transport_errors.append(f"{label} exit code {proc.returncode}{err_detail}")
+        runner = self._runner if self._runner is not None else SubprocessRunner()
+        proc = runner.run(
+            cmd,
+            check=False,
+            input_text="",
+            timeout_sec=GERRIT_CLI_TIMEOUT_SEC,
+        )
+        if proc.timed_out:
+            transport_errors.append(f"{label} TimeoutExpired")
             return None
-        try:
-            res = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=GERRIT_CLI_TIMEOUT_SEC,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            transport_errors.append(f"{label} {type(exc).__name__}")
-            return None
-        if res.returncode == 0 and (allow_empty or res.stdout.strip()):
-            return res.stdout
-        err_lines = (res.stderr or "").strip().splitlines()
+        if proc.returncode == 0 and (allow_empty or proc.stdout.strip()):
+            return proc.stdout
+        err_lines = (proc.stderr or "").strip().splitlines()
         err_detail = f" ({err_lines[0].split('?', 1)[0]})" if err_lines else ""
-        transport_errors.append(f"{label} exit code {res.returncode}{err_detail}")
+        transport_errors.append(f"{label} exit code {proc.returncode}{err_detail}")
         return None
 
     def _try_cli_fallbacks(
@@ -1755,53 +1736,4 @@ def _detect_git_remote(
     except Exception as exc:
         logging.getLogger(__name__).debug("Ignored error in _detect_git_remote: %s", exc)
     return f"https://googleplex-android.googlesource.com/{project_name}"
-
-
-def upload_cl(
-    repo_path: Path,
-    presubmit: bool = True,
-    *,
-    git_service: GitService | None = None,
-    process_runner: ProcessRunner | None = None,
-) -> dict[str, Any]:
-    """Configures `push.negotiate=false` and uploads the current branch via `repo upload`."""
-    git = git_service or ProdGitService(process_runner, default_cwd=repo_path)
-    runner = process_runner or (
-        git.process_runner if isinstance(git, ProdGitService) else SubprocessRunner()
-    )
-    git.set_config("push.negotiate", "false", cwd=repo_path, check=False)
-    cmd = ["repo", "upload", ".", "--cbr", "-y", "-o", "nokeycheck", "-o", "notify=OWNER"]
-    if presubmit:
-        cmd.extend(["--label", "Presubmit-Ready+1"])
-
-    res = runner.run(cmd, check=False, cwd=str(repo_path))
-    combined = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode != 0:
-        upstream_match = re.search(
-            r"git branch --set-upstream-to\s+(\S+)", combined
-        )
-        if upstream_match:
-            upstream_ref = upstream_match.group(1).strip()
-            git.run_git(
-                ["branch", "--set-upstream-to", upstream_ref],
-                cwd=repo_path,
-                check=False,
-            )
-            res = runner.run(cmd, check=False, cwd=str(repo_path))
-            combined = (res.stdout or "") + "\n" + (res.stderr or "")
-
-    if res.returncode != 0 and "--no-verify" in combined and "--no-verify" not in cmd:
-        res = runner.run([*cmd, "--no-verify"], check=False, cwd=str(repo_path))
-        combined = (res.stdout or "") + "\n" + (res.stderr or "")
-
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"repo upload failed in '{repo_path}' (exit {res.returncode}):\n{combined.strip()}"
-        )
-    return {
-        "status": "success",
-        "repo_path": str(repo_path),
-        "presubmit": presubmit,
-        "output": combined.strip(),
-    }
 

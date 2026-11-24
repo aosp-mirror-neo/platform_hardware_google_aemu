@@ -4,11 +4,10 @@ description: "Android Emulator Code Review Specialist: audits local commits or G
 mainAgent: false
 subagent: true
 tools:
-  - view_file
+  - read_file
   - run_command
-  - grep_search
-  - find_by_name
-  - list_dir
+  - manage_task
+  - send_message
 ---
 
 # Android Emulator Code Reviewer Subagent (`aemu-code-reviewer`)

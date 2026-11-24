@@ -36,6 +36,7 @@ from core.errors import AuthError, ExecutionError, UsageError
 from core.events import ArtifactDownloaded, EventBus
 from core.process import ProcessRunner, SubprocessRunner
 from clients.oauth import (
+    DEFAULT_QUOTA_PROJECT,
     OAuthTokenManager,
     get_quota_project,
     get_ssl_context,
@@ -47,7 +48,6 @@ LOGGER = logging.getLogger(__name__)
 BUILD_API_BASE_URL = "https://androidbuild-pa.googleapis.com/v4"
 DEFAULT_FETCH_ARTIFACT_BIN = "/google/data/ro/projects/android/fetch_artifact"
 GOOGLE_DATA_ROOT = "/google/data"
-DEFAULT_QUOTA_PROJECT = "emulator-builds"
 ANDROID_BUILD_SCOPE = "https://www.googleapis.com/auth/androidbuild.internal"
 ANDROID_BUILD_TOKEN_ENV_VARS: tuple[str, ...] = (
     "ANDROID_BUILD_TOKEN",

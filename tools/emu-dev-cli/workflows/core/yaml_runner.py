@@ -28,6 +28,8 @@ import uuid
 
 import yaml
 
+from lib.workflow_runner_lease import probe_runner_lease
+
 try:
     from .state_store import (
         SessionMetadata,
@@ -726,7 +728,11 @@ def init_workflow_session(
 
 def detect_active_conversation_id() -> Optional[str]:
     """Detects the active Jetski/Antigravity conversation ID from environment variables."""
-    for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "JETSKI_CONVERSATION_ID"):
+    for env_key in (
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "JETSKI_CONVERSATION_ID",
+        "EMU_DEV_CLI_CONVERSATION_ID",
+    ):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
@@ -988,6 +994,61 @@ def execute_workflow_step(
     error_stream: Optional[TextIO] = None,
 ) -> int:
     """Executes a single step of a workflow using polymorphic WorkflowStep handlers."""
+    path = Path(spec_path).resolve()
+    spec = load_yaml(path)
+    wf_name = spec.get("name", path.stem).replace("_", "-")
+    effective_base_dir = resolve_default_state_base_dir(state_base_dir)
+    clean_id, state_file = resolve_state_file(effective_base_dir / wf_name, state_arg)
+    if not state_file or not state_file.is_file():
+        print(
+            f"Error: State file '{state_file}' does not exist.",
+            file=error_stream or sys.stderr,
+        )
+        return 1
+
+    store = WorkflowStateStore(effective_base_dir)
+    with store.acquire_active_runner_lease(clean_id, wf_name, state_file=state_file) as lease:
+        if not lease.acquired:
+            probe = probe_runner_lease(state_file)
+            owner_ctx = (
+                f"PID {probe.runner_pid}, lock '{lease.lock_path}'"
+                if probe.runner_pid is not None
+                else f"lock '{lease.lock_path}'"
+            )
+            print(
+                f"Error: Workflow '{wf_name}' (state {clean_id}) is already "
+                f"executing in another runner ({owner_ctx}). Wait for the "
+                f"active step to finish before re-running "
+                f"'emu-dev-cli workflow {wf_name} --state={clean_id}'.",
+                file=error_stream or sys.stderr,
+            )
+            return 1
+        return _execute_workflow_step_locked(
+            path=path,
+            spec=spec,
+            wf_name=wf_name,
+            clean_id=clean_id,
+            state_file=state_file,
+            state_base_dir=effective_base_dir if state_base_dir is not None else None,
+            continuation_cmd=continuation_cmd,
+            output_stream=output_stream,
+            error_stream=error_stream,
+        )
+
+
+def _execute_workflow_step_locked(
+    *,
+    path: Path,
+    spec: Dict[str, Any],
+    wf_name: str,
+    clean_id: str,
+    state_file: Path,
+    state_base_dir: Optional[Path],
+    continuation_cmd: Optional[str],
+    output_stream: Optional[TextIO],
+    error_stream: Optional[TextIO],
+) -> int:
+    """Executes one workflow step; caller must hold `SessionExecutionLease` for `state_file`."""
     try:
         from .steps import StepExecutionContext, WorkflowStepFactory
     except ImportError:
@@ -995,20 +1056,6 @@ def execute_workflow_step(
             from workflows.core.steps import StepExecutionContext, WorkflowStepFactory
         except ImportError:
             from steps import StepExecutionContext, WorkflowStepFactory
-
-    path = Path(spec_path).resolve()
-    spec = load_yaml(path)
-    wf_name = spec.get("name", path.stem).replace("_", "-")
-    effective_base_dir = resolve_default_state_base_dir(state_base_dir)
-    state_dir = effective_base_dir / wf_name
-
-    clean_id, state_file = resolve_state_file(state_dir, state_arg)
-    if not state_file or not state_file.is_file():
-        print(
-            f"Error: State file '{state_file}' does not exist.",
-            file=error_stream or sys.stderr,
-        )
-        return 1
 
     state_data = load_state_yaml(state_file)
     metadata = state_data.setdefault("metadata", {})
@@ -1076,7 +1123,7 @@ def execute_workflow_step(
         active_continuation=active_continuation,
         context=context,
         execute_step_fn=execute_workflow_step,
-        state_base_dir=effective_base_dir if state_base_dir is not None else None,
+        state_base_dir=state_base_dir,
         output_stream=output_stream,
         error_stream=error_stream,
     )

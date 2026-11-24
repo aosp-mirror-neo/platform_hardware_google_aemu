@@ -2641,6 +2641,194 @@ class TestHostDiscoveryIniAndExternalNumbers(unittest.TestCase):
                 with self.subTest(stats=odd[:40]):
                     self.assertIsNone(resolved(odd))
 
+    def test_placeholder_dummy_avd_overridden_by_discovery_ini(self):
+        import emulator_resource_monitor as erm
+
+        port, avd_id, disp, grpc = erm._merge_discovery_ini(
+            {
+                'port.serial': '5554',
+                'avd.id': 'Pixel_8_API_35',
+                'avd.name': 'Pixel_8_API_35',
+                'netsim.endpoint': 'grpc:43929',
+            }, None, 'dummy', 'dummy', None)
+        self.assertEqual(port, 5554)
+        self.assertEqual(avd_id, 'Pixel_8_API_35')
+        self.assertEqual(disp, 'Pixel 8 API 35')
+        self.assertEqual(grpc, 'grpc:43929')
+
+        # When avd.id is absent, _merge_discovery_ini populates display_name and
+        # final group resolution falls back to normalized display_name for both
+        # placeholder 'dummy' and None while letting authoritative avd_id win.
+        _, avd_id2, disp2, _ = erm._merge_discovery_ini(
+            {'avd.name': 'Medium Phone'}, 5556, 'dummy', None, None)
+        self.assertEqual(avd_id2, 'dummy')
+        self.assertEqual(disp2, 'Medium Phone')
+        self.assertEqual(erm._resolve_group_avd(avd_id2, avd_id2, disp2),
+                         'Medium_Phone')
+        self.assertEqual(erm._resolve_group_avd(None, None, 'Pixel 9 Pro'),
+                         'Pixel_9_Pro')
+        self.assertEqual(
+            erm._resolve_group_avd('Pixel_9_API_35', 'dummy', 'Pixel 9 Pro'),
+            'Pixel_9_API_35')
+
+    def test_placeholder_dummy_avd_overridden_across_hierarchy_accumulation_and_cache(
+            self):
+        import emulator_resource_monitor as erm
+
+        # Multi-process case: @dummy launcher appears before its worker on
+        # port 5558.
+        launcher = _fake_proc(
+            'emulator',
+            41001,
+            ['emulator', '-port', '5558', '@dummy'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/emulator',
+            ppid=1,
+        )
+        worker = _fake_proc(
+            'qemu-system-x86_64',
+            41002,
+            [
+                'qemu-system-x86_64', '-device',
+                'avdstart,serial_number=5558,avd_name=Wear_4'
+            ],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/qemu-system-x86_64',
+            ppid=41001,
+        )
+        # Cached placeholder process whose delayed cmdline resolves a real AVD.
+        cached_proc = _fake_proc(
+            'qemu-system-x86_64',
+            41003,
+            ['qemu-system-x86_64', '-port', '5560', '-avd', 'Pixel_9'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/qemu-system-x86_64',
+            ppid=1,
+        )
+        # Standalone @dummy with no authoritative name falls back to 'dummy'.
+        solo_dummy = _fake_proc(
+            'qemu-system-x86_64',
+            41004,
+            ['qemu-system-x86_64', '-port', '5562', '@dummy'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/qemu-system-x86_64',
+            ppid=1,
+        )
+        # Multi-process case: @dummy launcher + worker with avd_id=None and
+        # pid.ini supplying only avd.name (no avd.id).
+        ini_launcher = _fake_proc(
+            'emulator',
+            41005,
+            ['emulator', '-port', '5564', '@dummy'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/emulator',
+            ppid=1,
+        )
+        ini_worker = _fake_proc(
+            'qemu-system-x86_64',
+            41006,
+            ['qemu-system-x86_64', '-port', '5564'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/qemu-system-x86_64',
+            ppid=41005,
+        )
+        # Multi-process case: real launcher -avd beats worker pid.ini avd.name.
+        real_launcher = _fake_proc(
+            'emulator',
+            41007,
+            ['emulator', '-port', '5566', '-avd', 'Pixel_9_API_35'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/emulator',
+            ppid=1,
+        )
+        real_worker = _fake_proc(
+            'qemu-system-x86_64',
+            41008,
+            ['qemu-system-x86_64', '-port', '5566', '@dummy'],
+            cpu=12.0,
+            rss_mb=256,
+            threads=4,
+            ctx=(1, 2),
+            exe='/sdk/qemu-system-x86_64',
+            ppid=41007,
+        )
+
+        def _fake_disc_ini(pid, *_a, **_kw):
+            if pid in (41006, 41008):
+                return {'avd.name': 'Pixel 9 Pro'}
+            return {}
+
+        with erm._PROCESS_STATE_LOCK:
+            orig_port_cache = dict(erm._PID_PORT_CACHE)
+            orig_proc_cache = dict(erm._PROCESS_CACHE)
+            erm._PID_PORT_CACHE = {
+                (41003, 41003.0): {
+                    'port': None,
+                    'avd_name': 'dummy',
+                    'avd_id': 'dummy',
+                    'display_name': 'dummy',
+                    'grpc_endpoint': None,
+                    'no_netsim': False,
+                    'ini_resolved': True,
+                    'cmdline_resolved': False,
+                    'first_attempt': 0.0,
+                    'unmapped': False,
+                }
+            }
+            erm._PROCESS_CACHE = {}
+
+        try:
+            with patch('psutil.process_iter',
+                       return_value=[launcher, worker, cached_proc,
+                                     solo_dummy, ini_launcher, ini_worker,
+                                     real_launcher, real_worker]), \
+                    patch.object(erm,
+                                 '_read_emulator_discovery_ini',
+                                 side_effect=_fake_disc_ini):
+                _, _, _, _, _, qemu_avds = erm.get_process_stats()
+                _, _, group_info, _ = erm._snapshot_process_state()
+        finally:
+            with erm._PROCESS_STATE_LOCK:
+                erm._PID_PORT_CACHE = orig_port_cache
+                erm._PROCESS_CACHE = orig_proc_cache
+
+        self.assertEqual(qemu_avds['emulator-5558'], 'Wear_4')
+        self.assertEqual(group_info['emulator-5558']['avd_id'], 'Wear_4')
+        self.assertEqual(qemu_avds['emulator-5560'], 'Pixel_9')
+        self.assertEqual(group_info['emulator-5560']['avd_id'], 'Pixel_9')
+        self.assertEqual(qemu_avds['emulator-5562'], 'dummy')
+        self.assertEqual(group_info['emulator-5562']['avd_id'], 'dummy')
+        self.assertEqual(qemu_avds['emulator-5564'], 'Pixel_9_Pro')
+        self.assertEqual(group_info['emulator-5564']['avd_id'], 'Pixel_9_Pro')
+        self.assertEqual(group_info['emulator-5564']['display_name'],
+                         'Pixel 9 Pro')
+        self.assertEqual(qemu_avds['emulator-5566'], 'Pixel_9_API_35')
+        self.assertEqual(group_info['emulator-5566']['avd_id'],
+                         'Pixel_9_API_35')
+        self.assertEqual(group_info['emulator-5566']['display_name'],
+                         'Pixel 9 Pro')
+
 
 if __name__ == '__main__':
     unittest.main()

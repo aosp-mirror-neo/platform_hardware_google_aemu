@@ -20,21 +20,21 @@ const BORDER_STYLE: &str = "\x1b[94m\x1b[1m";
 
 /// Per-device display state rendered in a guest section of the terminal dashboard.
 #[derive(Debug, Clone, PartialEq)]
-pub struct GuestUiStats {
-    pub model: String,
-    pub avd_name: Option<String>,
-    pub cpu_total: String,
-    pub cpu_adjusted: String,
-    pub ram: String,
-    pub data_space: Option<String>,
-    pub swap: Option<String>,
-    pub err_count: u32,
-    pub is_disconnected: bool,
-    pub recording_boot_stats: bool,
+pub(crate) struct GuestUiStats {
+    pub(crate) model: String,
+    pub(crate) avd_name: Option<String>,
+    pub(crate) cpu_total: String,
+    pub(crate) cpu_adjusted: String,
+    pub(crate) ram: String,
+    pub(crate) data_space: Option<String>,
+    pub(crate) swap: Option<String>,
+    pub(crate) err_count: u32,
+    pub(crate) is_disconnected: bool,
+    pub(crate) recording_boot_stats: bool,
 }
 
 impl GuestUiStats {
-    pub fn from_guest_stats(stats: &GuestStats, recording_boot_stats: bool) -> Self {
+    pub(crate) fn from_guest_stats(stats: &GuestStats, recording_boot_stats: bool) -> Self {
         Self {
             model: stats.model.clone(),
             avd_name: None,
@@ -49,12 +49,12 @@ impl GuestUiStats {
         }
     }
 
-    pub fn with_avd_name(mut self, avd_name: Option<String>) -> Self {
+    pub(crate) fn with_avd_name(mut self, avd_name: Option<String>) -> Self {
         self.avd_name = avd_name;
         self
     }
 
-    pub fn calculating(
+    pub(crate) fn calculating(
         model: String,
         avd_name: Option<String>,
         recording_boot_stats: bool,
@@ -74,13 +74,13 @@ impl GuestUiStats {
     }
 
     /// Marks a result shown again because this tick's query is still running.
-    pub fn mark_timed_out(&mut self) {
+    pub(crate) fn mark_timed_out(&mut self) {
         if !self.cpu_adjusted.contains("Timeout") {
             self.cpu_adjusted.push_str(" (Timeout)");
         }
     }
 
-    pub fn disconnected(model: String, avd_name: Option<String>) -> Self {
+    pub(crate) fn disconnected(model: String, avd_name: Option<String>) -> Self {
         Self {
             model,
             avd_name,
@@ -97,32 +97,32 @@ impl GuestUiStats {
 }
 
 /// Inputs required to render one frame of the terminal dashboard.
-pub struct DashboardInput<'a> {
-    pub host_stats: &'a HostStats,
-    pub guest_results: &'a HashMap<String, GuestUiStats>,
-    pub prev_stats: &'a mut HashMap<String, f32>,
-    pub iter_count: u64,
-    pub term_width: u16,
-    pub is_once: bool,
-    pub hardware_specs: &'a str,
-    pub force_clear: bool,
-    pub online_indicator_until: &'a HashMap<String, Instant>,
-    pub netsim_snapshot: Option<&'a NetsimDashboardSnapshot>,
+pub(crate) struct DashboardInput<'a> {
+    pub(crate) host_stats: &'a HostStats,
+    pub(crate) guest_results: &'a HashMap<String, GuestUiStats>,
+    pub(crate) prev_stats: &'a mut HashMap<String, f32>,
+    pub(crate) iter_count: u64,
+    pub(crate) term_width: u16,
+    pub(crate) is_once: bool,
+    pub(crate) hardware_specs: &'a str,
+    pub(crate) force_clear: bool,
+    pub(crate) online_indicator_until: &'a HashMap<String, Instant>,
+    pub(crate) netsim_snapshot: Option<&'a NetsimDashboardSnapshot>,
     /// The host sample did not finish this tick; its last values are shown again.
-    pub host_timed_out: bool,
+    pub(crate) host_timed_out: bool,
 }
 
-pub struct Colors;
+pub(crate) struct Colors;
 impl Colors {
-    pub const HEADER: &'static str = "\x1b[95m";
-    pub const CYAN: &'static str = "\x1b[96m";
-    pub const GREEN: &'static str = "\x1b[92m";
-    pub const YELLOW: &'static str = "\x1b[93m";
-    pub const RED: &'static str = "\x1b[91m";
-    pub const BLUE: &'static str = "\x1b[94m";
-    pub const RESET: &'static str = "\x1b[0m";
-    pub const BOLD: &'static str = "\x1b[1m";
-    pub const DIM: &'static str = "\x1b[2m";
+    pub(crate) const HEADER: &'static str = "\x1b[95m";
+    pub(crate) const CYAN: &'static str = "\x1b[96m";
+    pub(crate) const GREEN: &'static str = "\x1b[92m";
+    pub(crate) const YELLOW: &'static str = "\x1b[93m";
+    pub(crate) const RED: &'static str = "\x1b[91m";
+    pub(crate) const BLUE: &'static str = "\x1b[94m";
+    pub(crate) const RESET: &'static str = "\x1b[0m";
+    pub(crate) const BOLD: &'static str = "\x1b[1m";
+    pub(crate) const DIM: &'static str = "\x1b[2m";
 }
 
 pub(crate) fn ansi_regex() -> &'static Regex {
@@ -682,7 +682,7 @@ fn render_single_guest_section(
         .host_stats
         .emulators
         .iter()
-        .find(|emu| crate::serial_matches_emu_port(serial, emu.port));
+        .find(|emu| crate::host::serial_matches_emu_port(serial, emu.port));
     let matched_emu = if guest.is_disconnected { None } else { port_emu };
     render_guest_header(buf, serial, guest, matched_emu, input.online_indicator_until, width);
 
@@ -785,7 +785,7 @@ fn render_footer_section(buf: &mut Vec<String>, iter_count: u64, is_once: bool, 
     buf.push(format!("\n{}{msg}{}", Colors::YELLOW, Colors::RESET));
 }
 
-pub fn build_dashboard(mut input: DashboardInput<'_>) -> String {
+pub(crate) fn build_dashboard(mut input: DashboardInput<'_>) -> String {
     let mut buf = Vec::new();
     let width =
         input.term_width.saturating_sub(1).clamp(MIN_DASHBOARD_WIDTH, MAX_DASHBOARD_WIDTH) as usize;
@@ -798,7 +798,7 @@ pub fn build_dashboard(mut input: DashboardInput<'_>) -> String {
     buf.join("\n")
 }
 
-pub fn print_dashboard(input: DashboardInput<'_>) {
+pub(crate) fn print_dashboard(input: DashboardInput<'_>) {
     let s = build_dashboard(input);
     println!("{}", s);
 }

@@ -229,7 +229,12 @@ fn format_x_axis_labels(bounds: ChartBounds, segments: usize) -> String {
     labels
 }
 
-pub fn render_chart(points: &[(f32, f32)], width: usize, height: usize, title: &str) -> String {
+pub(crate) fn render_chart(
+    points: &[(f32, f32)],
+    width: usize,
+    height: usize,
+    title: &str,
+) -> String {
     let finite_count = points.iter().filter(|&&(x, y)| x.is_finite() && y.is_finite()).count();
     if finite_count < MIN_POINTS_FOR_CHART || width == 0 || height == 0 {
         return format!("\n{title}:\nNot enough data points for chart.");

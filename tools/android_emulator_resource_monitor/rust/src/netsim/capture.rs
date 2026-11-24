@@ -1,7 +1,7 @@
 use super::*;
 use std::collections::HashSet;
 
-pub fn parse_netsim_capture_list(output: &str) -> Result<Vec<CaptureRow>, String> {
+pub(crate) fn parse_netsim_capture_list(output: &str) -> Result<Vec<CaptureRow>, String> {
     if output.contains("UNIMPLEMENTED")
         || output.contains("gRPC error")
         || output.contains("Connection refused")
@@ -75,7 +75,10 @@ fn parse_whitespace_capture_row(line: &str) -> Option<CaptureRow> {
     })
 }
 
-pub fn simulate_netsim_capture_filter(rows: &[CaptureRow], patterns: &[String]) -> Vec<CaptureRow> {
+pub(crate) fn simulate_netsim_capture_filter(
+    rows: &[CaptureRow],
+    patterns: &[String],
+) -> Vec<CaptureRow> {
     if patterns.is_empty() {
         return rows.to_vec();
     }
@@ -93,7 +96,7 @@ pub fn simulate_netsim_capture_filter(rows: &[CaptureRow], patterns: &[String]) 
         .collect()
 }
 
-pub fn select_safe_capture_patterns(
+pub(crate) fn select_safe_capture_patterns(
     rows: &[CaptureRow],
     target_device_name: &str,
     target_row: Option<&CaptureRow>,
@@ -126,7 +129,7 @@ pub fn select_safe_capture_patterns(
 /// when every extra matched row is already `"off"` or was also enabled by this
 /// monitor (`monitor_enabled_ids`), so prefix collisions never leave a
 /// monitor-enabled chip on while user-enabled captures remain untouched.
-pub fn select_safe_disable_patterns(
+pub(crate) fn select_safe_disable_patterns(
     rows: &[CaptureRow],
     target_device_name: &str,
     target_row: &CaptureRow,
@@ -151,7 +154,7 @@ pub fn select_safe_disable_patterns(
     if hits_target && safe_collateral { Some(pats) } else { None }
 }
 
-pub fn sanitize_netsim_filename(name: &str) -> String {
+pub(crate) fn sanitize_netsim_filename(name: &str) -> String {
     name.chars()
         .map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
         .collect()

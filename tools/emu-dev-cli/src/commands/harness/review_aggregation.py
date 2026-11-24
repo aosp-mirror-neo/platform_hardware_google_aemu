@@ -16,17 +16,30 @@
 
 from typing import Any, Dict, Iterator, List, Optional, Set, Tuple
 
-from commands.harness.review_targets import COMMIT_MSG_FILE
+from commands.harness.review_gate_schema import (
+    COMMIT_MSG_FILE,
+    SEVERITY_RANK,
+    normalize_line_map,
+    normalize_repo_rel_path,
+    parse_pos_line,
+    resolve_repo_rel_path,
+)
+from lib.formal.stage0_tree_checks import BAZEL_SYNTAX_ERROR_CODE
 
 REUSE_SPECIALIST_NAME: str = "duplication-and-reuse-auditor"
 ERROR_SPECIALIST_NAME: str = "error-messages-and-statusor-auditor"
 SHORT_ID_DISPLAY_LEN: int = 12
+# Single-parent Gerrit `/COMMIT_MSG` prefixes 6 virtual header lines
+# (Parent, Author, AuthorDate, Commit, CommitDate, blank), putting the
+# commit subject on line 7.
+GERRIT_COMMIT_MSG_HEADER_LINES: int = 6
 
 SPECIALIST_FINDING_ITEM_SCHEMA: Dict[str, Any] = {
     "type": "object",
     "properties": {
         "file": {"type": "string", "description": "Repository-relative file path or '/COMMIT_MSG'."},
         "line": {"type": "integer", "description": "1-based new-file line number inside the modified diff hunk."},
+        "side": {"type": "string", "enum": ["REVISION", "PARENT"], "description": "Optional diff side ('PARENT' for removed lines)."},
         "category": {
             "type": "string",
             "description": "Short specialist category slug (e.g. 'commit-msg', 'reuse', 'modularity', 'control-flow', 'constants', 'unicode', 'error-message', 'statusor', 'concurrency').",
@@ -52,14 +65,8 @@ SPECIALIST_OUTPUT_SCHEMA: Dict[str, Any] = {
 
 
 def normalize_finding_file(file_path: str) -> str:
-    """Normalizes a finding file path to repository-relative POSIX form or `/COMMIT_MSG`."""
-    cleaned = (file_path or "").strip().replace("\\", "/")
-    if cleaned in ("/COMMIT_MSG", "COMMIT_MSG"):
-        return COMMIT_MSG_FILE
-    for prefix in ("a/", "b/"):
-        if cleaned.startswith(prefix):
-            cleaned = cleaned[len(prefix) :]
-    return cleaned.lstrip("/")
+    """Normalizes a finding file path, stripping at most one leading `a/` or `b/` prefix."""
+    return normalize_repo_rel_path(file_path, strip_git_prefix=True)
 
 
 def _normalize_raw_finding(
@@ -69,28 +76,37 @@ def _normalize_raw_finding(
     """Validates and normalizes a raw specialist finding dictionary."""
     if not isinstance(raw_finding, dict):
         return None
-    norm_file = normalize_finding_file(str(raw_finding.get("file") or ""))
+    norm_file = normalize_repo_rel_path(str(raw_finding.get("file") or ""))
     message = str(raw_finding.get("message") or "").strip()
     if not norm_file or not message:
         return None
     raw_line = raw_finding.get("line")
-    try:
-        line_num = (
-            1 if (norm_file == COMMIT_MSG_FILE and not raw_line) else int(raw_line)
-        )
-    except (TypeError, ValueError):
+    if isinstance(raw_line, (bool, float)):
         return None
-    if line_num < 1:
+    line_num = (
+        1
+        if (norm_file == COMMIT_MSG_FILE and raw_line in (None, "", 0))
+        else parse_pos_line(raw_line)
+    )
+    if line_num is None:
         return None
-    return {
+    normalized: Dict[str, Any] = {
         "file": norm_file,
         "line": line_num,
         "category": str(raw_finding.get("category") or spec_name or "review").strip(),
+        # Preserved optional rule/check code (e.g. Stage 0 commit check codes).
+        "code": str(raw_finding.get("code") or "").strip(),
         "severity": str(raw_finding.get("severity") or "warning").strip().lower(),
         "specialist": spec_name,
         "message": message,
         "suggested_fix": str(raw_finding.get("suggested_fix") or "").strip(),
     }
+    raw_side = str(raw_finding.get("side") or "").strip().upper()
+    if norm_file != COMMIT_MSG_FILE and raw_side in ("PARENT", "REVISION"):
+        normalized["side"] = raw_side
+    if raw_finding.get("pre_existing") is True and normalized["severity"] == "warning":
+        normalized["pre_existing"] = True
+    return normalized
 
 
 def _iter_normalized_findings(
@@ -180,52 +196,107 @@ def _render_metrics_markdown(metrics: Optional[Dict[str, Any]]) -> List[str]:
     return lines
 
 
+def _anchor_finding_to_diff(
+    cand: Dict[str, Any],
+    allowed: Dict[str, Set[int]],
+    removed: Dict[str, Set[int]],
+) -> bool:
+    """Validates `cand` against diff allowlists and preserves/assigns `side`."""
+    path = resolve_repo_rel_path(cand["file"], allowed, removed)
+    cand["file"] = path
+    line_num = cand["line"]
+    post, pre = allowed.get(path) or set(), removed.get(path) or set()
+    side = cand.get("side")
+    if side in ("PARENT", "REVISION"):
+        return line_num in (pre if side == "PARENT" else post)
+    if line_num in post:
+        return True
+    if (
+        cand.get("specialist") == "stage0-deterministic"
+        and str(cand.get("code") or "") == BAZEL_SYNTAX_ERROR_CODE
+        and (post or pre)
+    ):
+        cand["line"] = min(post or pre, key=lambda ln: (abs(ln - line_num), ln))
+        if not post:
+            cand["side"] = "PARENT"
+        return True
+    if line_num in pre:
+        cand["side"] = "PARENT"
+        return True
+    return False
+
+
 def filter_and_aggregate_findings(
     specialist_outputs: List[Dict[str, Any]],
     changed_lines_by_file: Dict[str, Any],
     metrics: Optional[Dict[str, Any]] = None,
+    removed_lines_by_file: Optional[Dict[str, Any]] = None,
+    *,
+    commit_msg_header_lines: int = GERRIT_COMMIT_MSG_HEADER_LINES,
+    render_markdown: bool = True,
 ) -> Dict[str, Any]:
-    """Deterministically filters specialist findings to modified diff lines and deduplicates."""
-    allowed_lines = {
-        normalize_finding_file(path): {int(ln) for ln in lines}
-        for path, lines in (changed_lines_by_file or {}).items()
-    }
-    accepted_findings: List[Dict[str, Any]] = []
-    seen_index_by_key: Dict[Tuple[str, int, str], int] = {}
-    severity_rank = {"blocking": 0, "warning": 1, "nit": 2}
-    dropped_out_of_bounds, dropped_duplicates = 0, 0
+    """Filters findings to diff lines, attaches `side: "PARENT"`, and deduplicates.
 
-    for candidate in _iter_normalized_findings(specialist_outputs):
-        norm_file, line_num = candidate["file"], candidate["line"]
-        if norm_file != COMMIT_MSG_FILE and line_num not in allowed_lines.get(norm_file, set()):
-            dropped_out_of_bounds += 1
-            continue
-        dedupe_key = (norm_file, line_num, candidate["category"].lower())
-        if dedupe_key in seen_index_by_key:
-            dropped_duplicates += 1
-            existing_idx = seen_index_by_key[dedupe_key]
-            existing_sev = accepted_findings[existing_idx].get("severity", "warning")
-            cand_sev = candidate.get("severity", "warning")
-            if severity_rank.get(cand_sev, 2) < severity_rank.get(existing_sev, 2):
-                accepted_findings[existing_idx] = candidate
-            continue
-        seen_index_by_key[dedupe_key] = len(accepted_findings)
-        accepted_findings.append(candidate)
+    `removed_lines_by_file` admits pre-image line numbers (`side: "PARENT"`).
+    Whole-file `stage0-deterministic` `STARLARK_SYNTAX_ERROR` findings stay
+    blocking and anchor onto the nearest allowed line. `commit_msg_header_lines`
+    shifts `/COMMIT_MSG` Gerrit comment lines (default `6` for single-parent CLs).
+    """
+    allowed = normalize_line_map(changed_lines_by_file, keep_empty=True)
+    removed = normalize_line_map(removed_lines_by_file, keep_empty=True)
+    accepted: List[Dict[str, Any]] = []
+    seen: Dict[Tuple[str, str, int, str, str], int] = {}
+    dropped_oob, dropped_dup = 0, 0
 
-    accepted_findings.sort(key=lambda item: (item["file"], item["line"], item["category"]))
-    blocking_count = sum(1 for item in accepted_findings if item.get("severity") == "blocking")
-    reuse_audit_line, error_audit_line = _summarize_audit_counts(specialist_outputs, accepted_findings)
-    markdown_report = render_review_swarm_markdown(
-        accepted_findings, reuse_audit_line, error_audit_line,
-        dropped_out_of_bounds=dropped_out_of_bounds, dropped_duplicates=dropped_duplicates, metrics=metrics,
+    for cand in _iter_normalized_findings(specialist_outputs):
+        if cand["file"] != COMMIT_MSG_FILE and not _anchor_finding_to_diff(
+            cand, allowed, removed
+        ):
+            dropped_oob += 1
+            continue
+        # Keep side and Stage 0 code distinct so parallel findings do not collide.
+        side = "PARENT" if cand.get("side") == "PARENT" else "REVISION"
+        key = (
+            cand["file"], side, cand["line"],
+            cand["category"].lower(), str(cand.get("code") or "").lower(),
+        )
+        if key in seen:
+            dropped_dup += 1
+            idx = seen[key]
+            old_sev = accepted[idx].get("severity", "warning")
+            new_sev = cand.get("severity", "warning")
+            if SEVERITY_RANK.get(new_sev, 2) < SEVERITY_RANK.get(old_sev, 2):
+                accepted[idx] = cand
+            continue
+        seen[key] = len(accepted)
+        accepted.append(cand)
+
+    accepted.sort(
+        key=lambda f: (
+            f["file"], f["line"], f.get("side") == "PARENT",
+            f["category"].lower(), str(f.get("code") or "").lower(),
+        )
+    )
+    blocking_count = sum(1 for item in accepted if item.get("severity") == "blocking")
+    reuse_audit_line, error_audit_line = _summarize_audit_counts(specialist_outputs, accepted)
+    markdown_report = (
+        render_review_swarm_markdown(
+            accepted, reuse_audit_line, error_audit_line,
+            dropped_out_of_bounds=dropped_oob, dropped_duplicates=dropped_dup,
+            metrics=metrics,
+        )
+        if render_markdown else ""
     )
     return {
-        "findings": accepted_findings, "total_findings": len(accepted_findings),
+        "findings": accepted, "total_findings": len(accepted),
         "blocking_count": blocking_count,
-        "dropped_out_of_bounds": dropped_out_of_bounds, "dropped_duplicates": dropped_duplicates,
+        "dropped_out_of_bounds": dropped_oob, "dropped_duplicates": dropped_dup,
         "reuse_audit_line": reuse_audit_line, "error_audit_line": error_audit_line,
         "markdown_report": markdown_report,
-        "gerrit_review_payload": build_gerrit_review_payload(accepted_findings, reuse_audit_line, error_audit_line),
+        "gerrit_review_payload": build_gerrit_review_payload(
+            accepted, reuse_audit_line, error_audit_line,
+            commit_msg_header_lines=commit_msg_header_lines,
+        ),
     }
 
 
@@ -269,8 +340,16 @@ def build_gerrit_review_payload(
     findings: List[Dict[str, Any]],
     reuse_audit_line: str,
     error_audit_line: str,
+    *,
+    commit_msg_header_lines: int = GERRIT_COMMIT_MSG_HEADER_LINES,
 ) -> Dict[str, Any]:
-    """Builds a Gerrit Revision ReviewInput JSON payload with `notify: OWNER` and severity-gated `unresolved`."""
+    """Builds a Gerrit `ReviewInput` JSON payload with `notify: OWNER`.
+
+    Sets `unresolved: True` for `blocking` findings, preserves `side: "PARENT"`
+    for removed-line comments, and offsets `/COMMIT_MSG` line numbers by
+    `commit_msg_header_lines` (default `GERRIT_COMMIT_MSG_HEADER_LINES = 6`).
+    """
+    header_offset = max(0, int(commit_msg_header_lines))
     comments_by_file: Dict[str, List[Dict[str, Any]]] = {}
     blocking_count = 0
     for item in findings:
@@ -280,11 +359,17 @@ def build_gerrit_review_payload(
         body = f"[{item['category']}] {item['message']}"
         if item.get("suggested_fix"):
             body += f"\n\nSuggested fix:\n{item['suggested_fix']}"
-        comments_by_file.setdefault(item["file"], []).append({
-            "line": int(item["line"]),
+        gerrit_line = int(item["line"])
+        if item["file"] == COMMIT_MSG_FILE:
+            gerrit_line += header_offset
+        comment: Dict[str, Any] = {
+            "line": gerrit_line,
             "message": body,
             "unresolved": is_blocking,
-        })
+        }
+        if item["file"] != COMMIT_MSG_FILE and item.get("side") == "PARENT":
+            comment["side"] = "PARENT"
+        comments_by_file.setdefault(item["file"], []).append(comment)
 
     top_msg_lines = [
         f"8-Specialist Parallel Code-Review Swarm completed ({len(findings)} finding(s), {blocking_count} blocking).",

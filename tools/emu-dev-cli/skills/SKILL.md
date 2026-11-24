@@ -391,10 +391,11 @@ emu-dev-cli sbom audit
 emu-dev-cli sbom diff /tmp/old.spdx.json /tmp/new.spdx.json
 ```
 
-### 12.7 Screencast Upload (`screencast`)
-Uploads `.mp4`, `.webm`, or `.mov` videos to `screencast.googleplex.com` (gLinux/gMac/gWindows via `gosso`):
+### 12.7 Screencast & SnipIt Upload (`screencast`, `snipit`)
+Uploads `.mp4`/`.webm`/`.mov` videos (`screencast`) or `.png`/`.jpg`/`.webp`/`.gif` screenshots (`snipit`) across gLinux/gMac/gWindows via `gosso`:
 ```bash
 emu-dev-cli screencast /tmp/demo.mp4 [--title "Title" --description "Notes" --dry-run]
+emu-dev-cli snipit /tmp/ui.png [--title "Title" --device-scale-factor 2 --dry-run]
 ```
 
 ### 12.8 Emulator User-Experience Stability & Soak Suite (`stability`)
@@ -405,6 +406,15 @@ emu-dev-cli stability run --target latest:emu-main-next --tier smoke
 emu-dev-cli stability compare stable latest:emu-main-next --tier smoke -o /tmp/stability_ab.json
 emu-dev-cli stability history --limit 20
 emu-dev-cli workflow qualify-stability init [--target latest:emu-main-next --tier smoke]
+```
+
+### 12.9 EmuTF Test-Loop Results (`emutf`)
+Forwards args to the `emutf_cli` prebuilt on gLinux (`boot-times`, `modules`, `regressions`, `results`, `archive`, `scheduler`, `perf`):
+```bash
+emu-dev-cli emutf boot-times --days=1 [--source=xts --loop=<loop>]
+emu-dev-cli --json emutf regressions
+emu-dev-cli emutf results --slowest --limit=5
+emu-dev-cli emutf -- --help
 ```
 
 ### 13. Common Natural Language Requests & Agent Action Mapping
@@ -434,6 +444,7 @@ emu-dev-cli workflow qualify-stability init [--target latest:emu-main-next --tie
 | _"List untriaged production qemu-next crashes from the last 7 days"_ | `emu-dev-cli crash list-crashes --unassigned-only --days 7` |
 | _"Associate Buganizer issue b/567125517 with crash signature virtio_gpu_rutabaga_load-e709a6ba in go/crash"_ | `emu-dev-cli crash link-bug "virtio_gpu_rutabaga_load-e709a6ba" b/567125517` |
 | _"Upload a screen recording to Screencast"_ | `emu-dev-cli screencast /tmp/demo.mp4 --title "Title"` |
+| _"Upload a screenshot to SnipIt"_ | `emu-dev-cli snipit /tmp/ui.png --title "Title"` |
 
 ---
 ## 🤖 Agent Autonomous Flakiness Remediation Protocol

@@ -60,6 +60,16 @@ Or run the compiled binary directly:
 *   `--netsim-pcap[=<dir>]`: Enables `netsim` packet capture for connected emulators, harvests `.pcap` files and rotation `.zip` archives into `<dir>` (default: `<out-dir>/netsim_pcaps`), and restores capture state on exit.
 *   `--netsim-pcap-max-mb <mb>`: Maximum total disk space in MB to harvest under `--netsim-pcap` (default: 500).
 *   `--no-netsim-log`: Disables parsing `netsim_*.log` files (falls back to socket/process inspection only).
+*   `--adb-path <path>`: Explicit path to the `adb` executable, bypassing `PATH` and Android SDK auto-discovery.
+*   `--device <serial|avd>`: Scope guest ADB queries, dashboard cards, and summary output to one device serial, AVD ID, or AVD display name while keeping host-wide telemetry accurate.
+*   `--duration <seconds>`: Stop automatically after monitoring for the specified duration (mutually exclusive with `-1`/`--once`).
+*   `-f <text|json>` or `--format <text|json>`: Output format (default: `text`). Under `json`, suppresses the TUI and emits a single `schema_version: 1` JSON document on `stdout` (`AgentSummary` or `AgentErrorReport`) for all exit `0` and exit `1` paths. In `json` mode, `--once` completes in a single tick and summary `.txt` files are skipped unless `-o`/`--out-dir` is explicitly provided.
+
+### Exit Codes
+
+*   `0`: Normal completion (`--once`, `--duration`, or clean `SIGINT`/`SIGTERM`/`CTRL_BREAK` interrupt).
+*   `1`: Runtime or validation failure (`invalid_argument`, `adb_not_found`, bounded `--device` not found, artifact write error, or `internal_error` under `-f json`). Note: a monitoring-loop panic exits `1` with an `internal_error` JSON report only under `-f json`; in `text` mode, the summary is saved and the panic is re-raised (Rust's default panic exit status, `101`).
+*   `2`: CLI syntax error or conflicting flags (such as `--once` combined with `--duration`). Raised by `clap` before `--format` is processed, so usage is written to `stderr` with no JSON document on `stdout`.
 
 ## Running Tests
 
@@ -69,4 +79,4 @@ Run the test suite using Cargo from this directory:
 cargo test
 ```
 
-Unit tests live in `tests/`, mirroring `src/` (`tests/<module>_test.rs`, `tests/main_test.rs` for `src/main.rs`, `tests/host/host_test.rs` for `src/host/mod.rs`, and shared Unix test helpers in `tests/test_support.rs`). To run a single module's tests, filter by its module path, for example `cargo test netsim::pcap::tests`.
+Unit tests live in `tests/`, mirroring `src/` (`tests/<module>_test.rs`, `tests/main_test.rs` for `src/lib.rs`, `tests/host/host_test.rs` for `src/host/mod.rs`, and shared Unix test helpers in `tests/test_support.rs`). To run a single module's tests, filter by its module path, for example `cargo test netsim::pcap::tests`.

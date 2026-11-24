@@ -122,23 +122,23 @@ impl IniObservation {
     }
 }
 
-pub struct NetsimTracker {
-    pub enable_log: bool,
-    pub pcap_mgr: NetsimPcapManager,
-    pub daemons: BTreeMap<(u32, u64), DaemonRecord>,
-    pub stale_inis: BTreeMap<PathBuf, HashMap<String, String>>,
-    pub timeline: Vec<(f64, String)>,
-    pub emulator_records: BTreeMap<String, EmulatorNetsimRecord>,
-    pub restart_count: u32,
-    pub last_active_by_ini: HashMap<PathBuf, (u32, u64)>,
-    pub custom_ini_dirs: Vec<PathBuf>,
-    pub custom_proc_locks: Option<String>,
+pub(crate) struct NetsimTracker {
+    pub(crate) enable_log: bool,
+    pub(crate) pcap_mgr: NetsimPcapManager,
+    pub(crate) daemons: BTreeMap<(u32, u64), DaemonRecord>,
+    pub(crate) stale_inis: BTreeMap<PathBuf, HashMap<String, String>>,
+    pub(crate) timeline: Vec<(f64, String)>,
+    pub(crate) emulator_records: BTreeMap<String, EmulatorNetsimRecord>,
+    pub(crate) restart_count: u32,
+    pub(crate) last_active_by_ini: HashMap<PathBuf, (u32, u64)>,
+    pub(crate) custom_ini_dirs: Vec<PathBuf>,
+    pub(crate) custom_proc_locks: Option<String>,
     /// Liveness probe for the `pid=` writer of an unmatched INI; tests
     /// replace it.
-    pub pid_alive: fn(u32) -> bool,
-    pub host_os: HostOs,
-    pub socket_cli_runner: fn(&str, &[&str]) -> Option<String>,
-    pub last_socket_conns: HashMap<u16, Vec<LoopbackGrpcConn>>,
+    pub(crate) pid_alive: fn(u32) -> bool,
+    pub(crate) host_os: HostOs,
+    pub(crate) socket_cli_runner: fn(&str, &[&str]) -> Option<String>,
+    pub(crate) last_socket_conns: HashMap<u16, Vec<LoopbackGrpcConn>>,
     provisional_daemons: HashMap<String, DaemonKey>,
     cleaned_up: bool,
 }
@@ -152,7 +152,12 @@ impl Drop for NetsimTracker {
 }
 
 impl NetsimTracker {
-    pub fn new(pcap_dir: Option<&str>, pcap_max_mb: u64, enable_log: bool, out_dir: &Path) -> Self {
+    pub(crate) fn new(
+        pcap_dir: Option<&str>,
+        pcap_max_mb: u64,
+        enable_log: bool,
+        out_dir: &Path,
+    ) -> Self {
         Self {
             enable_log,
             pcap_mgr: NetsimPcapManager::new(pcap_dir, pcap_max_mb, out_dir),
@@ -482,7 +487,7 @@ impl NetsimTracker {
 
     /// Whether the fast socket sub-poll still has a connect latency to measure:
     /// an emulator is CONNECTING and has no transport timestamp yet.
-    pub fn has_any_connecting(&self) -> bool {
+    pub(crate) fn has_any_connecting(&self) -> bool {
         let has_active_daemon = self.daemons.values().any(|d| !d.exited && d.grpc_port.is_some());
         if !has_active_daemon {
             return false;
@@ -494,7 +499,7 @@ impl NetsimTracker {
 
     /// Re-samples emulator sockets between intervals while an emulator is
     /// CONNECTING. Off Linux each call starts `lsof` or `netstat`.
-    pub fn poll_sockets_fast(
+    pub(crate) fn poll_sockets_fast(
         &mut self,
         emu_groups: &HashMap<String, EmuGroupNetsimInfo>,
         now_wall: f64,
@@ -667,7 +672,7 @@ impl NetsimTracker {
     }
 
     /// Updates daemon and emulator state for a single monitoring tick.
-    pub fn update(
+    pub(crate) fn update(
         &mut self,
         daemon_procs: &[NetsimDaemonProc],
         emu_groups: &HashMap<String, EmuGroupNetsimInfo>,
@@ -2360,7 +2365,7 @@ impl NetsimTracker {
 
     /// Turns off the captures this monitor enabled and harvests artifacts.
     /// Runs at most once; later calls (including the one from `Drop`) are no-ops.
-    pub fn cleanup(&mut self) {
+    pub(crate) fn cleanup(&mut self) {
         if std::mem::replace(&mut self.cleaned_up, true) || !self.pcap_mgr.enabled {
             return;
         }

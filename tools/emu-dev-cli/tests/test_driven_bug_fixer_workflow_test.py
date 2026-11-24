@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import io
 import os
 from pathlib import Path
 import re
@@ -19,6 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 _EMU_DEV_CLI_DIR = os.path.dirname(_TESTS_DIR)
@@ -28,12 +30,17 @@ _SRC_DIR = os.path.join(_EMU_DEV_CLI_DIR, "src")
 
 
 from commands.workflow import find_workflow_target, list_available_workflows
+from core.process import FakeProcessRunner
 from workflows.core.yaml_runner import (
     load_state_yaml,
     load_yaml,
 )
 from workflows.test_driven_bug_fixer.detect_env import detect_environment
-from workflows.test_driven_bug_fixer.verify_compile import verify_compile
+from workflows.test_driven_bug_fixer.verify_compile import (
+    _build_shell_cmd,
+    main as verify_compile_main,
+    verify_compile,
+)
 
 
 class TestTestDrivenBugFixerWorkflow(unittest.TestCase):
@@ -180,6 +187,117 @@ class TestTestDrivenBugFixerWorkflow(unittest.TestCase):
 
         rc_nodir = verify_compile("true", cwd="/non_existent_path_xyz123")
         self.assertEqual(rc_nodir, 1)
+
+    def test_verify_compile_with_fake_process_runner_and_branches(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            runner = FakeProcessRunner()
+            runner.queue_response(returncode=0, stdout="built ok\n")
+            stdout_buf = io.StringIO()
+            with mock.patch("sys.stdout", stdout_buf):
+                rc = verify_compile(
+                    "bazel build //demo:target",
+                    cwd=tmpdir,
+                    timeout=120,
+                    phase="test",
+                    runner=runner,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "Compilation [test] succeeded.",
+                stdout_buf.getvalue(),
+            )
+            self.assertEqual(len(runner.calls), 1)
+            self.assertEqual(runner.calls[0].cwd, str(Path(tmpdir).resolve()))
+            self.assertEqual(runner.calls[0].timeout_sec, 120.0)
+            self.assertFalse(runner.calls[0].check)
+            self.assertTrue(runner.calls[0].kill_process_group)
+
+            # Timeout returns exit code 1 with redacted diagnostic & next step.
+            runner.queue_response(
+                returncode=124,
+                timed_out=True,
+                stderr="error: --token=topsecret123 stalled\n",
+            )
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_to = verify_compile(
+                    "sleep 10 --api-key=secret_xyz",
+                    cwd=tmpdir,
+                    timeout=5,
+                    phase="fix",
+                    runner=runner,
+                )
+            self.assertEqual(rc_to, 1)
+            msg = err_buf.getvalue()
+            self.assertIn("Compilation [fix] timed out after 5 seconds", msg)
+            self.assertIn(str(Path(tmpdir).resolve()), msg)
+            self.assertIn("Next step:", msg)
+            self.assertNotIn("secret_xyz", msg)
+            self.assertNotIn("topsecret123", msg)
+            self.assertIn("<REDACTED>", msg)
+
+            # Non-zero exit falls back stderr -> stdout -> generic message.
+            runner.queue_response(returncode=7, stderr="err_你好_🚀\n")
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_err = verify_compile("bad", cwd=tmpdir, runner=runner)
+            self.assertEqual(rc_err, 7)
+            self.assertIn("err_你好_🚀", err_buf.getvalue())
+
+            runner.queue_response(returncode=8, stdout="stdout_only_err\n")
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_out = verify_compile("bad", cwd=tmpdir, runner=runner)
+            self.assertEqual(rc_out, 8)
+            self.assertIn("stdout_only_err", err_buf.getvalue())
+
+            runner.queue_response(returncode=9)
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_empty_out = verify_compile("bad", cwd=tmpdir, runner=runner)
+            self.assertEqual(rc_empty_out, 9)
+            self.assertIn("Exited with code 9", err_buf.getvalue())
+
+            # Runner exception is caught and returns 1.
+            boom_runner = mock.Mock()
+            boom_runner.run.side_effect = RuntimeError("runner boom")
+            err_buf = io.StringIO()
+            with mock.patch("sys.stderr", err_buf):
+                rc_exc = verify_compile("x",
+                                        cwd=tmpdir,
+                                        phase="test",
+                                        runner=boom_runner)
+            self.assertEqual(rc_exc, 1)
+            self.assertIn("failed to execute: runner boom", err_buf.getvalue())
+
+            # Direct main(argv) execution routes to verify_compile cleanly.
+            self.assertEqual(
+                verify_compile_main(["--cmd", "true", "--cwd", tmpdir]), 0)
+
+    def test_verify_compile_windows_shell_cmd_selection(self):
+        orig_exists = os.path.exists
+
+        def _fake_exists(path: object) -> bool:
+            if str(path) == "/bin/bash":
+                return False
+            return orig_exists(path)
+
+        with (
+                mock.patch("os.name", "nt"),
+                mock.patch("os.path.exists", side_effect=_fake_exists),
+        ):
+            self.assertEqual(
+                _build_shell_cmd("python3 script.py --flag"),
+                [sys.executable, "script.py", "--flag"],
+            )
+            self.assertEqual(
+                _build_shell_cmd("bazel build //demo:target"),
+                ["bazel", "build", "//demo:target"],
+            )
+            self.assertEqual(
+                _build_shell_cmd("echo a && echo b"),
+                ["cmd.exe", "/d", "/s", "/c", "echo a && echo b"],
+            )
 
     def test_workflow_init(self):
         with tempfile.TemporaryDirectory() as tmpdir:

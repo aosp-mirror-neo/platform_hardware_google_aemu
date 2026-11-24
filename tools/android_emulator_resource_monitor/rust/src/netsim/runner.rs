@@ -3,26 +3,45 @@ use std::time::Duration;
 
 /// Runs `program` and returns its output, or `None` if it cannot start or does
 /// not finish within `timeout`, in which case it is killed.
-pub(crate) fn run_with_timeout(
-    program: &str,
+pub(crate) fn run_with_timeout<P: AsRef<OsStr>>(
+    program: P,
     args: &[&str],
     timeout: Duration,
 ) -> Option<std::process::Output> {
     run_with_timeout_and_env(program, args, &[], timeout)
 }
 
-pub(crate) fn run_with_timeout_and_env(
-    program: &str,
-    args: &[&str],
+pub(crate) fn run_with_timeout_os<P: AsRef<OsStr>, S: AsRef<OsStr>>(
+    program: P,
+    args: &[S],
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    run_with_timeout_and_env(program, args, &[], timeout)
+}
+
+#[cfg(windows)]
+fn apply_no_window_flag(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    cmd.creation_flags(CREATE_NO_WINDOW);
+}
+
+#[cfg(not(windows))]
+fn apply_no_window_flag(_cmd: &mut std::process::Command) {}
+
+pub(crate) fn run_with_timeout_and_env<P: AsRef<OsStr>, S: AsRef<OsStr>>(
+    program: P,
+    args: &[S],
     env: &[(&str, &OsStr)],
     timeout: Duration,
 ) -> Option<std::process::Output> {
     use std::io::Read;
-    let mut cmd = std::process::Command::new(program);
+    let mut cmd = std::process::Command::new(program.as_ref());
     cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
+    apply_no_window_flag(&mut cmd);
     for &(k, v) in env {
         cmd.env(k, v);
     }

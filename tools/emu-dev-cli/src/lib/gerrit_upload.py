@@ -1,0 +1,115 @@
+# Copyright 2026 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""`repo upload` wrapper over `core.git.GitService`."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import re
+from typing import Any
+
+from core.actor_policy import ActorPolicy
+from core.errors import UsageError
+from core.git import GitService, ProdGitService
+from core.process import ProcessRunner
+
+
+def upload_cl(
+    repo_path: Path | str,
+    presubmit: bool = True,
+    *,
+    git_service: GitService | None = None,
+    process_runner: ProcessRunner | None = None,
+    actor_policy: ActorPolicy | None = None,
+    branch_current_only: bool = True,
+    no_verify: bool = False,
+) -> dict[str, Any]:
+    """Configures `push.negotiate=false` and uploads via `GitService.run_repo_upload`.
+
+    When `git_service` is supplied, `process_runner` is ignored and all git /
+    `repo upload` invocations run through `git_service`. When `branch_current_only`
+    is True (default), adds `--cbr` so only the current branch is uploaded; set
+    `no_verify=True` to append `--no-verify` upfront.
+
+    Automatically retries once on missing-upstream errors (`git branch
+    --set-upstream-to ...`) and once with `--no-verify` when prompted by repo
+    hooks (skipped if the invocation timed out).
+
+    Raises `UsageError` for blank `repo_path`, `EmuCliError` on `ActorPolicy` /
+    `pre_push_hook` / safety-guard violations, and `RuntimeError` if upload fails
+    or times out.
+    """
+    if not str(repo_path).strip():
+        raise UsageError(
+            "repo_path must be a non-empty directory path.",
+            remediation=(
+                "Pass a valid repository directory path (e.g. Path('.'))."),
+        )
+    target_repo = Path(repo_path)
+    git = git_service or ProdGitService(
+        process_runner, default_cwd=target_repo, actor_policy=actor_policy)
+    git.set_config("push.negotiate", "false", cwd=target_repo, check=False)
+    repo_args = ["upload", "."]
+    if branch_current_only:
+        repo_args.append("--cbr")
+    repo_args.extend(["-y", "-o", "nokeycheck", "-o", "notify=OWNER"])
+    if presubmit:
+        repo_args.extend(["--label", "Presubmit-Ready+1"])
+    if no_verify:
+        repo_args.append("--no-verify")
+
+    res = git.run_repo_upload(target_repo,
+                              repo_args,
+                              actor_policy=actor_policy,
+                              check=False)
+    combined = (res.stdout or "") + "\n" + (res.stderr or "")
+    if res.returncode != 0 and not res.timed_out:
+        upstream_match = re.search(r"git branch --set-upstream-to\s+(\S+)",
+                                   combined)
+        if upstream_match:
+            upstream_ref = upstream_match.group(1).strip()
+            git.run_git(
+                ["branch", "--set-upstream-to", upstream_ref],
+                cwd=target_repo,
+                check=False,
+            )
+            res = git.run_repo_upload(target_repo,
+                                      repo_args,
+                                      actor_policy=actor_policy,
+                                      check=False)
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    if (res.returncode != 0 and not res.timed_out and
+            "--no-verify" in combined and "--no-verify" not in repo_args):
+        res = git.run_repo_upload(
+            target_repo,
+            [*repo_args, "--no-verify"],
+            actor_policy=actor_policy,
+            check=False,
+        )
+        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+
+    if not res.ok:
+        detail = combined.strip()
+        if res.timed_out:
+            raise RuntimeError(f"repo upload timed out in '{target_repo}' "
+                               f"(exit {res.returncode}):\n{detail}")
+        raise RuntimeError(f"repo upload failed in '{target_repo}' "
+                           f"(exit {res.returncode}):\n{detail}")
+    return {
+        "status": "success",
+        "repo_path": str(target_repo),
+        "presubmit": presubmit,
+        "output": combined.strip(),
+    }

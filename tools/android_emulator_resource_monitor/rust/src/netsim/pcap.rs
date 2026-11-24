@@ -10,18 +10,18 @@ const CLI_TIMEOUT: Duration = Duration::from_secs(5);
 const BYTES_PER_MIB: u64 = 1024 * 1024;
 const HARVEST_INTERVAL_S: f64 = 10.0;
 
-pub type CliRunnerFn =
+pub(crate) type CliRunnerFn =
     dyn Fn(&NetsimCliTarget, &[String]) -> Option<String> + Send + Sync + 'static;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NetsimCliTarget {
-    pub netsim_bin: String,
-    pub grpc_port: u16,
-    pub ini_dir: Option<PathBuf>,
-    pub instance_num: Option<u32>,
+pub(crate) struct NetsimCliTarget {
+    pub(crate) netsim_bin: String,
+    pub(crate) grpc_port: u16,
+    pub(crate) ini_dir: Option<PathBuf>,
+    pub(crate) instance_num: Option<u32>,
 }
 
-pub fn build_netsim_cli_args(
+pub(crate) fn build_netsim_cli_args(
     grpc_port: u16,
     instance_num: Option<u32>,
     args: &[String],
@@ -66,28 +66,28 @@ fn default_cli_runner(target: &NetsimCliTarget, args: &[String]) -> Option<Strin
 }
 
 #[derive(Clone)]
-pub struct EnabledChipRecord {
-    pub target: NetsimCliTarget,
-    pub ini_path: Option<PathBuf>,
-    pub device_name: String,
-    pub row: CaptureRow,
+pub(crate) struct EnabledChipRecord {
+    pub(crate) target: NetsimCliTarget,
+    pub(crate) ini_path: Option<PathBuf>,
+    pub(crate) device_name: String,
+    pub(crate) row: CaptureRow,
 }
 
-pub struct NetsimPcapManager {
-    pub enabled: bool,
-    pub pcap_dir: Option<PathBuf>,
-    pub max_bytes: u64,
-    pub total_copied_bytes: u64,
-    pub copied_files: BTreeMap<String, (u64, u64)>,
-    pub rescued_zips: HashSet<PathBuf>,
-    pub enabled_by_monitor: HashMap<EnabledChipKey, EnabledChipRecord>,
-    pub checked_emulators: HashSet<(DaemonKey, String)>,
-    pub checked_chip_counts: HashMap<(DaemonKey, String, String), (usize, BTreeSet<String>)>,
-    pub cli_error_counts: HashMap<(DaemonKey, String), u8>,
-    pub skipped_notes: Vec<String>,
-    pub last_harvest_by_daemon: HashMap<DaemonKey, f64>,
-    pub cap_reached: bool,
-    pub cli_runner: std::sync::Arc<CliRunnerFn>,
+pub(crate) struct NetsimPcapManager {
+    pub(crate) enabled: bool,
+    pub(crate) pcap_dir: Option<PathBuf>,
+    pub(crate) max_bytes: u64,
+    pub(crate) total_copied_bytes: u64,
+    pub(crate) copied_files: BTreeMap<String, (u64, u64)>,
+    pub(crate) rescued_zips: HashSet<PathBuf>,
+    pub(crate) enabled_by_monitor: HashMap<EnabledChipKey, EnabledChipRecord>,
+    pub(crate) checked_emulators: HashSet<(DaemonKey, String)>,
+    pub(crate) checked_chip_counts: HashMap<(DaemonKey, String, String), (usize, BTreeSet<String>)>,
+    pub(crate) cli_error_counts: HashMap<(DaemonKey, String), u8>,
+    pub(crate) skipped_notes: Vec<String>,
+    pub(crate) last_harvest_by_daemon: HashMap<DaemonKey, f64>,
+    pub(crate) cap_reached: bool,
+    pub(crate) cli_runner: std::sync::Arc<CliRunnerFn>,
 }
 
 fn expand_tilde_path_with(path: &Path, home: Option<&Path>) -> PathBuf {
@@ -98,7 +98,7 @@ fn expand_tilde_path_with(path: &Path, home: Option<&Path>) -> PathBuf {
 }
 
 impl NetsimPcapManager {
-    pub fn new(pcap_dir_opt: Option<&str>, max_mb: u64, out_dir: &Path) -> Self {
+    pub(crate) fn new(pcap_dir_opt: Option<&str>, max_mb: u64, out_dir: &Path) -> Self {
         let home = crate::summary::resolve_home_dir();
         let (enabled, pcap_dir) = match pcap_dir_opt {
             None => (false, None),
@@ -130,7 +130,7 @@ impl NetsimPcapManager {
     /// A sibling of the daemon's executable was vetted when the daemon was first seen. It is
     /// vetted again before every run: below a sticky directory such as `/tmp`, its directory
     /// can be removed by its owner and recreated by anyone.
-    pub fn run_cli(&self, target: &NetsimCliTarget, args: &[String]) -> Option<String> {
+    pub(crate) fn run_cli(&self, target: &NetsimCliTarget, args: &[String]) -> Option<String> {
         let bin = Path::new(&target.netsim_bin);
         if bin.parent().is_some_and(|dir| !dir.as_os_str().is_empty())
             && !is_trusted_executable(bin)
@@ -187,7 +187,7 @@ impl NetsimPcapManager {
     }
 
     /// Drops the per-daemon throttle, checked-device, and enabled-chip state of an exited daemon.
-    pub fn forget_daemon(&mut self, d_key: DaemonKey) {
+    pub(crate) fn forget_daemon(&mut self, d_key: DaemonKey) {
         self.last_harvest_by_daemon.remove(&d_key);
         self.checked_emulators.retain(|(dk, _)| *dk != d_key);
         self.checked_chip_counts.retain(|(dk, _, _), _| *dk != d_key);
@@ -210,7 +210,7 @@ impl NetsimPcapManager {
         }
     }
 
-    pub fn poll_and_manage_daemon(
+    pub(crate) fn poll_and_manage_daemon(
         &mut self,
         daemon: &mut DaemonRecord,
         joined_emulators: &[&EmulatorNetsimRecord],
@@ -376,7 +376,7 @@ impl NetsimPcapManager {
         }
     }
 
-    pub fn harvest_daemon_files(
+    pub(crate) fn harvest_daemon_files(
         &mut self,
         daemon: &mut DaemonRecord,
         joined_emulators: &[&EmulatorNetsimRecord],
@@ -588,7 +588,7 @@ impl NetsimPcapManager {
         }
     }
 
-    pub fn cleanup(
+    pub(crate) fn cleanup(
         &mut self,
         daemons: &mut BTreeMap<DaemonKey, DaemonRecord>,
         emulator_records: &BTreeMap<String, EmulatorNetsimRecord>,

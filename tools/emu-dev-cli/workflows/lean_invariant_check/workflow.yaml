@@ -1,0 +1,82 @@
+# Copyright 2026 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: lean-invariant-check
+description: Verify pure invariants and state transitions in ephemeral Lean 4.33 modules staged in ~/.cache/emu-dev-cli/formal/ with concrete --witness checks.
+
+args:
+  - name: target
+    help: "Target module, codec, or state transition to verify (default: .)"
+    required: false
+    default: "."
+  - name: repo
+    help: "Target git repository root (default: .)"
+    required: false
+    default: "."
+  - name: slug
+    help: "Short slug for the ephemeral Lean scratch directory"
+    required: false
+    default: "invariant"
+  - name: theorem
+    help: "Qualified Lean theorem name to verify"
+    required: false
+    default: ""
+  - name: witness
+    help: "Concrete unconditional --witness theorem/value saturating quantified k >= 1 binders"
+    required: false
+    default: ""
+
+init:
+  formal-dir:
+    cmd: "python3 {workflow_dir}/../common/formal_workflow_helper.py --mode=formal-dir --workflow=lean-invariant-check --slug={slug} --state-id={state_id}"
+  report-file: "{cache-dir}/lean_invariant_{state_id}.md"
+
+steps:
+  - step: 0
+    title: Stage Ephemeral Lean 4.33 Module & Witness
+    prompt: |
+      Stage all `.lean` modules strictly in '{formal-dir}' (`~/.cache/emu-dev-cli/formal/`); never commit or leave `.lean` or `lakefile.toml` files inside '{repo}'.
+      Target: '{target}', theorem: '{theorem}', concrete `--witness`: '{witness}'.
+      Start every file with `set_option autoImplicit false`. Forbid escape hatches (`sorry`, `sorryAx`, `admit`, `axiom`, `partial`, `unsafe`, `native_decide`, `decide +native`, `@[implemented_by]`, `@[extern]`, `debug.skipKernelTC`). Every quantified (`k >= 1`) or conditional theorem MUST include a concrete unconditional `--witness` applying it saturated across all kernel binders.
+    # Required by WorkflowStepFactory: verifier_cmd: null maps to terminal PassiveStep (DONE).
+    verifier_cmd: ["python3", "-c", "import sys; sys.exit(0)"]
+
+  - step: 1
+    title: Run Kernel Check & Non-Vacuity Audit
+    prompt: |
+      Elaborate the ephemeral Lean 4.33 module in '{formal-dir}', run `#print axioms` on '{theorem}' (only `propext`, `Classical.choice`, and `Quot.sound` allowed; reject `sorryAx` and custom/native axioms), and run `#print` on the concrete `--witness` ('{witness}') to verify non-vacuity.
+      Confirm the theorem rejects a broken variant on a scratch copy before finalizing.
+    # Required by WorkflowStepFactory: verifier_cmd: null maps to terminal PassiveStep (DONE).
+    verifier_cmd: ["python3", "-c", "import sys; sys.exit(0)"]
+
+  - step: 2
+    title: Write Verification Report & Confirm Clean Tree
+    prompt: |
+      Write the concise verification report to '{report-file}' with: (1) correspondence mapping (`Formal Symbol | Production file:line | Conformance Test`), (2) theorem and concrete `--witness` saturation result, (3) `#print axioms` output, (4) derived native tests (`--nocache_test_results`), and (5) confirmation that zero stray `.lean` or `lakefile.toml` files remain inside '{repo}'.
+    verifier_cmd:
+      - "python3"
+      - "{workflow_dir}/../common/formal_workflow_helper.py"
+      - "--mode=verify-report"
+      - "--path={report-file}"
+    max_retries: 3
+    error_prompt: |
+      Lean report check failed for '{report-file}' (attempt {retries} of {max_retries}): {verifier_error}
+      Write a non-empty regular Markdown report to '{report-file}'.
+    stuck_reason: "Missing or invalid Lean invariant report at {report-file} after {retries} retries."
+
+  - step: 3
+    title: Completion
+    prompt: |
+      Lean invariant check complete. Report: '{report-file}'. Theorem: '{theorem}' (`--witness`: '{witness}'). Ephemeral modules remain under '{formal-dir}' (do not commit them to '{repo}').
+    verifier_cmd: null

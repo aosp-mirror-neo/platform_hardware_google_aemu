@@ -19,6 +19,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -32,6 +33,7 @@ from core.events import EventBus, SubprocessInvoked
 from core.process import (
     COMMAND_NOT_FOUND_EXIT_CODE,
     FakeProcessRunner,
+    PERMISSION_DENIED_EXIT_CODE,
     ProcessResult,
     SubprocessRunner,
     TIMEOUT_EXIT_CODE,
@@ -151,6 +153,79 @@ class ProcessTest(unittest.TestCase):
         fake.run(["adb", "devices"])
         self.assertTrue(fake.calls[0].stream_output)
         self.assertFalse(fake.calls[1].stream_output)
+
+    def test_kill_process_group_recorded_by_fake_runner(self) -> None:
+        fake = FakeProcessRunner()
+        fake.run(["tla", "-workers", "1"], kill_process_group=True)
+        fake.run(["git", "status"])
+        self.assertTrue(fake.calls[0].kill_process_group)
+        self.assertFalse(fake.calls[1].kill_process_group)
+
+    def test_subprocess_runner_preserves_subprocess_run_when_flag_false(
+        self,) -> None:
+        completed = mock.Mock(returncode=0, stdout="patched_ok\n", stderr="")
+        with mock.patch("subprocess.run", return_value=completed) as run_mock:
+            res = SubprocessRunner().run(["echo", "hi"],
+                                         kill_process_group=False)
+        run_mock.assert_called_once()
+        self.assertTrue(res.ok)
+        self.assertEqual(res.stdout, "patched_ok\n")
+
+    def test_subprocess_runner_kill_process_group_utf8_timeout_and_errors(
+        self,) -> None:
+        bus = EventBus(record_history=True)
+        runner = SubprocessRunner(event_bus=bus)
+
+        ok = runner.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; print('pg_你好_🚀_' + sys.stdin.read().strip())",
+            ],
+            input_text="é",
+            kill_process_group=True,
+            timeout_sec=5.0,
+            check=True,
+        )
+        self.assertTrue(ok.ok)
+        self.assertEqual(ok.stdout.strip(), "pg_你好_🚀_é")
+
+        timed_out = runner.run(
+            [sys.executable, "-c", "import time; time.sleep(5.0)"],
+            timeout_sec=0.1,
+            kill_process_group=True,
+            check=False,
+        )
+        self.assertTrue(timed_out.timed_out)
+        self.assertEqual(timed_out.returncode, TIMEOUT_EXIT_CODE)
+
+        missing = runner.run(
+            ["/nonexistent_pg_binary_测试_🚀_12345"],
+            kill_process_group=True,
+            check=False,
+        )
+        self.assertEqual(missing.returncode, COMMAND_NOT_FOUND_EXIT_CODE)
+
+        with mock.patch(
+                "core.process.run_in_process_group",
+                side_effect=PermissionError("no exec"),
+        ):
+            perm = runner.run(["tool"], kill_process_group=True, check=False)
+            self.assertEqual(perm.returncode, PERMISSION_DENIED_EXIT_CODE)
+            with self.assertRaises(SubprocessError) as perm_err:
+                runner.run(["tool"], kill_process_group=True, check=True)
+            self.assertIn("chmod +x", perm_err.exception.remediation or "")
+
+        with mock.patch(
+                "core.process.run_in_process_group",
+                side_effect=OSError("bad exec"),
+        ):
+            os_err = runner.run(["tool"], kill_process_group=True, check=False)
+            self.assertEqual(os_err.returncode, 1)
+
+        events = bus.recorded_events(SubprocessInvoked)
+        self.assertEqual(len(events), 6)
+        self.assertTrue(events[1].timed_out)
 
 
 if __name__ == "__main__":

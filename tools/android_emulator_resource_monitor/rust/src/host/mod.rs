@@ -4,9 +4,9 @@ mod metrics;
 
 use sysinfo::System;
 
-pub use cmdline::*;
-pub use grouping::*;
-pub use metrics::*;
+pub(crate) use cmdline::*;
+pub(crate) use grouping::*;
+pub(crate) use metrics::*;
 
 pub(super) const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 pub(super) const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
@@ -23,44 +23,93 @@ const WIN_GPU_FETCH_INTERVAL: std::time::Duration = std::time::Duration::from_se
 const WIN_GPU_CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
 #[derive(Clone)]
-pub struct EmulatorProcess {
-    pub pid: u32,
-    pub port: Option<u16>,
-    pub avd_name: Option<String>,
-    pub cpu_usage: f32,
-    pub ram_mb: f64,
-    pub threads: u64,
-    pub context_switches: u32,
-    pub gpu_load: Option<f32>,
+pub(crate) struct EmulatorProcess {
+    pub(crate) pid: u32,
+    pub(crate) port: Option<u16>,
+    pub(crate) avd_name: Option<String>,
+    pub(crate) cpu_usage: f32,
+    pub(crate) ram_mb: f64,
+    pub(crate) threads: u64,
+    pub(crate) context_switches: u32,
+    pub(crate) gpu_load: Option<f32>,
 }
 
-pub struct HostStats {
-    pub cpu_usage: f32,
-    pub ram_used_gb: f64,
-    pub ram_total_gb: f64,
-    pub ram_percent: f32,
-    pub swap_used_gb: f64,
-    pub swap_total_gb: f64,
-    pub swap_percent: f32,
-    pub disk_read_mbs: f64,
-    pub disk_write_mbs: f64,
-    pub emulators: Vec<EmulatorProcess>,
-    pub netsim_cpu: f32,
-    pub netsim_ram_mb: f64,
-    pub netsim_count: usize,
-    pub netsim_daemons: Vec<crate::netsim::NetsimDaemonProc>,
-    pub emu_groups: std::collections::HashMap<String, crate::netsim::EmuGroupNetsimInfo>,
-    pub gpu_percent: Option<f32>,
-    pub gpu_memory_mb: Option<f32>,
-    pub thermal_temp: Option<f32>,
-    pub paging_str: String,
-    pub paging_in: f64,
-    pub paging_out: f64,
-    pub battery_str: String,
-    pub battery_percent: Option<f32>,
+pub(crate) struct HostStats {
+    pub(crate) cpu_usage: f32,
+    pub(crate) ram_used_gb: f64,
+    pub(crate) ram_total_gb: f64,
+    pub(crate) ram_percent: f32,
+    pub(crate) swap_used_gb: f64,
+    pub(crate) swap_total_gb: f64,
+    pub(crate) swap_percent: f32,
+    pub(crate) disk_read_mbs: f64,
+    pub(crate) disk_write_mbs: f64,
+    pub(crate) emulators: Vec<EmulatorProcess>,
+    pub(crate) netsim_cpu: f32,
+    pub(crate) netsim_ram_mb: f64,
+    pub(crate) netsim_count: usize,
+    pub(crate) netsim_daemons: Vec<crate::netsim::NetsimDaemonProc>,
+    pub(crate) emu_groups: std::collections::HashMap<String, crate::netsim::EmuGroupNetsimInfo>,
+    pub(crate) gpu_percent: Option<f32>,
+    pub(crate) gpu_memory_mb: Option<f32>,
+    pub(crate) thermal_temp: Option<f32>,
+    pub(crate) paging_str: String,
+    pub(crate) paging_in: f64,
+    pub(crate) paging_out: f64,
+    pub(crate) battery_str: String,
+    pub(crate) battery_percent: Option<f32>,
 }
 
-pub struct RealHostProvider {
+impl HostStats {
+    pub(crate) fn initial() -> Self {
+        Self {
+            cpu_usage: 0.0,
+            ram_used_gb: 0.0,
+            ram_total_gb: 0.0,
+            ram_percent: 0.0,
+            swap_used_gb: 0.0,
+            swap_total_gb: 0.0,
+            swap_percent: 0.0,
+            disk_read_mbs: 0.0,
+            disk_write_mbs: 0.0,
+            emulators: vec![],
+            netsim_cpu: 0.0,
+            netsim_ram_mb: 0.0,
+            netsim_count: 0,
+            netsim_daemons: vec![],
+            emu_groups: std::collections::HashMap::new(),
+            gpu_percent: None,
+            gpu_memory_mb: None,
+            thermal_temp: None,
+            paging_str: "Calculating...".to_string(),
+            paging_in: 0.0,
+            paging_out: 0.0,
+            battery_str: "Calculating...".to_string(),
+            battery_percent: None,
+        }
+    }
+
+    /// Returns `(avd_id, display_name)` for `serial` from host emulator groups,
+    /// falling back to `EmulatorProcess::avd_name` when no group metadata exists.
+    pub(crate) fn emulator_identity(&self, serial: &str) -> (Option<&str>, Option<&str>) {
+        if let Some(group) = self.emu_groups.get(serial) {
+            let avd_id = group.avd_id.as_deref().filter(|s| !s.is_empty());
+            let display_name = group.display_name.as_deref().filter(|s| !s.is_empty());
+            if avd_id.is_some() || display_name.is_some() {
+                return (avd_id, display_name);
+            }
+        }
+        let emu_avd = self
+            .emulators
+            .iter()
+            .find(|emu| serial_matches_emu_port(serial, emu.port))
+            .and_then(|emu| emu.avd_name.as_deref())
+            .filter(|s| !s.is_empty());
+        (emu_avd, None)
+    }
+}
+
+pub(crate) struct RealHostProvider {
     sys: System,
     last_pgin: u64,
     last_pgout: u64,
@@ -94,7 +143,7 @@ impl Default for RealHostProvider {
 }
 
 impl RealHostProvider {
-    pub fn new(sys: System) -> Self {
+    pub(crate) fn new(sys: System) -> Self {
         Self {
             sys,
             last_pgin: 0,
@@ -142,12 +191,14 @@ impl RealHostProvider {
                 self.last_pgout = pgout;
                 self.last_paging_at = Some(std::time::Instant::now());
             }
-            // Pre-warm async macOS ioreg and `top` probes before the 200ms baseline
+            // Pre-warm async host telemetry probes before the 200ms baseline
             // sleep so `--once` observes live GPU and process status on the first tick.
             if cfg!(target_os = "macos") {
-                let _ = self.sample_mac_gpu();
+                let _ = self.sample_mac_gpu(false);
                 let emu_pids = self.current_emulator_pids();
                 let _ = self.poll_mac_proc_status(emu_pids, false);
+            } else if cfg!(target_os = "windows") {
+                let _ = self.sample_windows_gpu(false);
             }
             self.last_sample_at = Some(std::time::Instant::now());
             std::thread::sleep(FIRST_RUN_BASELINE_DELAY);
@@ -418,8 +469,8 @@ impl RealHostProvider {
         parse_nvidia_smi(&String::from_utf8_lossy(&output.stdout))
     }
 
-    fn sample_windows_gpu(&mut self) -> Option<f32> {
-        self.windows_gpu.poll(WIN_GPU_FETCH_INTERVAL, || {
+    fn sample_windows_gpu(&mut self, wait_initial: bool) -> Option<f32> {
+        let reading = self.windows_gpu.poll(WIN_GPU_FETCH_INTERVAL, || {
             crate::netsim::run_with_timeout(
                 "powershell",
                 &[
@@ -432,7 +483,8 @@ impl RealHostProvider {
             )
             .filter(|out| out.status.success())
             .and_then(|out| parse_windows_gpu(&String::from_utf8_lossy(&out.stdout)))
-        })
+        });
+        if wait_initial && reading.is_none() { self.windows_gpu.wait_initial() } else { reading }
     }
 
     fn sample_intel_gpu(&mut self) -> Option<f32> {
@@ -457,18 +509,19 @@ impl RealHostProvider {
 
     /// GPU load in percent and GPU memory in MiB. `ioreg` reports both to any
     /// user; `powermetrics`, which needs root, is the fallback for the load.
-    fn sample_mac_gpu(&mut self) -> (Option<f32>, Option<f32>) {
-        self.mac_gpu
-            .poll(MAC_GPU_FETCH_INTERVAL, || {
-                ioreg_class("IOAccelerator")
-                    .map(|stdout| parse_mac_ioreg_gpu(&stdout))
-                    .filter(|(percent, memory_mb)| percent.is_some() || memory_mb.is_some())
-                    .or_else(|| Some((Some(powermetrics_gpu_percent()?), None)))
-            })
-            .unwrap_or((None, None))
+    fn sample_mac_gpu(&mut self, wait_initial: bool) -> (Option<f32>, Option<f32>) {
+        let reading = self.mac_gpu.poll(MAC_GPU_FETCH_INTERVAL, || {
+            ioreg_class("IOAccelerator")
+                .map(|stdout| parse_mac_ioreg_gpu(&stdout))
+                .filter(|(percent, memory_mb)| percent.is_some() || memory_mb.is_some())
+                .or_else(|| Some((Some(powermetrics_gpu_percent()?), None)))
+        });
+        let reading =
+            if wait_initial && reading.is_none() { self.mac_gpu.wait_initial() } else { reading };
+        reading.unwrap_or((None, None))
     }
 
-    fn sample_gpu(&mut self, has_emulators: bool) -> GpuStats {
+    fn sample_gpu(&mut self, has_emulators: bool, wait_initial: bool) -> GpuStats {
         let (mut percent, mut memory_mb) =
             resolve_nvidia_or_drm_gpu(std::path::Path::new("/sys/class/drm"), || {
                 self.sample_nvidia_gpu()
@@ -480,13 +533,13 @@ impl RealHostProvider {
         };
 
         if percent.is_none() && cfg!(target_os = "windows") {
-            percent = self.sample_windows_gpu();
+            percent = self.sample_windows_gpu(wait_initial);
         }
         if percent.is_none() && cfg!(target_os = "linux") {
             percent = self.sample_intel_gpu();
         }
         if percent.is_none() && cfg!(target_os = "macos") {
-            let (mac_percent, mac_memory_mb) = self.sample_mac_gpu();
+            let (mac_percent, mac_memory_mb) = self.sample_mac_gpu(wait_initial);
             percent = mac_percent;
             memory_mb = memory_mb.or(mac_memory_mb);
         }
@@ -513,12 +566,14 @@ impl RealHostProvider {
         &mut self,
         counters: Option<(u64, u64)>,
         sampled_at: std::time::Instant,
+        sample_interval: Option<f64>,
         elapsed_secs: f64,
         unit: &str,
     ) -> PagingStats {
         let dt = self
             .last_paging_at
             .map(|prev| sampled_at.saturating_duration_since(prev).as_secs_f64())
+            .or(sample_interval)
             .unwrap_or(elapsed_secs);
         let stats = compute_paging_stats(counters, self.last_pgin, self.last_pgout, dt, unit);
         if let Some((pgin, pgout)) = counters {
@@ -529,11 +584,11 @@ impl RealHostProvider {
         stats
     }
 
-    fn sample_paging(&mut self, elapsed_secs: f64) -> PagingStats {
+    fn sample_paging(&mut self, sample_interval: Option<f64>, elapsed_secs: f64) -> PagingStats {
         let counters = Self::read_paging_counters();
         let sampled_at = std::time::Instant::now();
         let unit = if cfg!(target_os = "macos") { "pages/s" } else { "KB/s" };
-        self.record_paging_counters(counters, sampled_at, elapsed_secs, unit)
+        self.record_paging_counters(counters, sampled_at, sample_interval, elapsed_secs, unit)
     }
 }
 
@@ -549,11 +604,11 @@ impl crate::provider::HostProvider for RealHostProvider {
         let proc_samples = self.collect_process_samples(sample_interval);
         let has_emulators =
             proc_samples.iter().any(|s| is_emulator_process(&s.name, s.exe.as_deref(), &s.cmd));
-        let gpu = self.sample_gpu(has_emulators);
+        let gpu = self.sample_gpu(has_emulators, was_first_run);
         let proc_agg = self.sample_processes(&proc_samples, &gpu.by_pid, was_first_run);
         let (disk_read_mbs, disk_write_mbs) = self.sample_disk_rates(sample_interval, elapsed_secs);
         let thermal_temp = sample_thermal_temp();
-        let paging = self.sample_paging(elapsed_secs);
+        let paging = self.sample_paging(sample_interval, elapsed_secs);
         let battery = sample_battery();
 
         HostStats {
@@ -636,7 +691,7 @@ fn format_static_os_name(name: Option<&str>, kernel_version: Option<&str>) -> St
     }
 }
 
-pub fn get_static_hardware_info() -> String {
+pub(crate) fn get_static_hardware_info() -> String {
     let sys = static_hardware_system();
 
     let os = format_static_os_name(System::name().as_deref(), System::kernel_version().as_deref());
@@ -659,3 +714,14 @@ pub fn get_static_hardware_info() -> String {
 #[cfg(test)]
 #[path = "../../tests/host/host_test.rs"]
 mod tests;
+
+pub(crate) fn parse_serial_port(serial: &str) -> Option<u16> {
+    serial.strip_prefix("emulator-").and_then(|s| s.parse::<u16>().ok())
+}
+
+pub(crate) fn serial_matches_emu_port(serial: &str, emu_port: Option<u16>) -> bool {
+    match (parse_serial_port(serial), emu_port) {
+        (Some(serial_port), Some(port)) => serial_port == port,
+        _ => false,
+    }
+}

@@ -83,8 +83,19 @@ class _ScriptedProcessRunner(ProcessRunner):
         input_text=None,
         remediation=None,
         stream_output=False,
+        kill_process_group=False,
     ) -> ProcessResult:
-        del cwd, env, timeout_sec, timeout, check, input_text, remediation, stream_output
+        del (
+            cwd,
+            env,
+            timeout_sec,
+            timeout,
+            check,
+            input_text,
+            remediation,
+            stream_output,
+            kill_process_group,
+        )
         norm = tuple(str(a) for a in args)
         self.calls.append(norm)
         if self._handler_fn is not None:

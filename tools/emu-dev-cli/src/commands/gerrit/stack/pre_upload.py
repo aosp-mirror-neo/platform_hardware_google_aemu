@@ -11,32 +11,42 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
 """`emu-dev-cli gerrit stack pre-upload`: shift-left review checks before uploading."""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Iterator, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
-from typing import Any
 
+from commands.gerrit.stack.diff_lines import parse_diff_lines_and_spans
+from commands.gerrit.stack.formal_spec_adapter import stanza_mentions_formal_path
 from commands.gerrit.stack.pre_upload_checks import (
     CHECK_NAMES,
-    DEFAULT_CHECKS,
+    default_pre_upload_checks,
+)
+from commands.gerrit.stack.pre_upload_types import (
     ChangedFile,
     Finding,
+    PreUploadArgs,
     PreUploadCheck,
+    PreUploadReport,
     PreUploadTarget,
     Severity,
+    TargetResult,
 )
 from commands.harness.code_guardrails import is_goldfish_root_dir
-from commands.harness.review_targets import parse_unified_diff_hunk_entries
 from core.command import Command, CommandResult
 from core.context import ExecutionContext
 from core.errors import ExecutionError, UsageError
 from core.git import GitService
+from lib.commit_dialects import resolve_commit_dialect
+from lib.commit_file_provider import (
+    CommitFileProviderError,
+    resolve_empty_tree_oid,
+)
+from lib.formal.anchors import FileDiffLineSpans, split_blob_lines
+from lib.worktree_fs_io import read_contained_regular_text
 
 DEFAULT_STACK_BASE = "@{upstream}"
 MAX_STACK_COMMITS = 20
@@ -48,17 +58,28 @@ MODE_STACK = "stack"
 MODE_COMMIT = "commit"
 MODE_WORKING_TREE = "working_tree"
 
-_SHOW_DIFF_ARGS = ("-c", "core.quotePath=false", "show", "--format=", "--unified=3")
-_WORKING_TREE_DIFF_ARGS = ("-c", "core.quotePath=false", "diff", "--unified=3", "HEAD", "--")
+_DIFF_CONFIG_ARGS = (
+    "-c",
+    "core.quotePath=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "diff.noprefix=false",
+)
+_COMMON_DIFF_FLAGS = (
+    "--unified=3",
+    "--no-color",
+    "--no-ext-diff",
+    "--no-textconv",
+)
+_SHOW_DIFF_ARGS = (
+    *_DIFF_CONFIG_ARGS,
+    "show",
+    "--format=",
+    "--diff-merges=first-parent",
+    *_COMMON_DIFF_FLAGS,
+)
 _UNTRACKED_ARGS = ("ls-files", "--others", "--exclude-standard", "-z")
-
-
-def added_lines_by_file(diff_text: str) -> dict[str, dict[int, str]]:
-    """Maps each file in a unified diff to `{new_line_number: added_text}`."""
-    added: dict[str, dict[int, str]] = {}
-    for path, entries in parse_unified_diff_hunk_entries(diff_text).items():
-        added[path] = {line: raw[1:] for line, raw in entries if raw.startswith("+")}
-    return added
 
 
 class TargetCollector:
@@ -68,6 +89,7 @@ class TargetCollector:
         self._git = git
         self._root = repo_root
         self._is_goldfish = is_goldfish_root_dir(repo_root)
+        self._dialect_spec = resolve_commit_dialect(repo_root).spec
 
     def _git_stdout(self, args: Sequence[str], action: str) -> str:
         result = self._git.run_git(list(args), cwd=self._root)
@@ -76,34 +98,57 @@ class TargetCollector:
             reason = f": {detail[0]}" if detail else ""
             raise ExecutionError(
                 f"git could not {action} in '{self._root}' (exit code {result.returncode}){reason}.",
-                remediation="Check that the revision exists in this repository and retry.",
+                remediation=
+                "Check that the revision exists in this repository and retry.",
             )
         return result.stdout
 
     def resolve(self, ref: str) -> str:
         """Returns the commit SHA of `ref`, or an empty string when it does not resolve."""
-        return self._git.rev_parse(f"{ref}^{{commit}}", cwd=self._root, verify=True)
+        return self._git.rev_parse(f"{ref}^{{commit}}",
+                                   cwd=self._root,
+                                   verify=True)
+
+    @staticmethod
+    def _diff_changed_files_and_spans(
+        diff: str,
+        read_fn: Callable[[str], str],
+    ) -> tuple[list[ChangedFile], tuple[FileDiffLineSpans, ...]]:
+        parsed_files, spans = parse_diff_lines_and_spans(
+            diff, is_protected_stanza=stanza_mentions_formal_path)
+        files = [
+            ChangedFile(
+                entry.path,
+                entry.added_lines,
+                "" if entry.is_deleted else read_fn(entry.path),
+                removed_lines=entry.removed_lines,
+                is_deleted=entry.is_deleted,
+            ) for entry in parsed_files
+        ]
+        return files, spans
 
     def commit_target(self, sha: str) -> PreUploadTarget:
-        """Builds the audit target for one commit: its message, added lines, and new contents."""
-        diff = self._git_stdout([*_SHOW_DIFF_ARGS, sha, "--"], f"show the diff of {sha}")
-        files = tuple(
-            ChangedFile(path, lines, self._content_at(sha, path))
-            for path, lines in added_lines_by_file(diff).items()
-            if lines
-        )
+        """Builds the audit target for one commit: message, diff, lines, and contents."""
+        diff = self._git_stdout([*_SHOW_DIFF_ARGS, sha, "--"],
+                                f"show the diff of {sha}")
+        files, _ = self._diff_changed_files_and_spans(
+            diff, lambda p: self._content_at(sha, p))
         return PreUploadTarget(
             label=sha[:SHORT_SHA_LEN],
             commit=sha,
             commit_message=self._git.commit_message(sha, cwd=self._root),
-            files=files,
+            files=tuple(files),
             is_goldfish=self._is_goldfish,
+            repo_root=self._root,
+            dialect_spec=self._dialect_spec,
+            diff_text=diff,
         )
 
     def _content_at(self, sha: str, path: str) -> str:
         """Returns the file's text at `sha`, or "" when it is missing or too large to parse."""
         result = self._git.run_git(["show", f"{sha}:{path}"], cwd=self._root)
-        if result.returncode != 0 or len(result.stdout) > MAX_FILE_CONTENT_BYTES:
+        if result.returncode != 0 or len(
+                result.stdout) > MAX_FILE_CONTENT_BYTES:
             return ""
         return result.stdout
 
@@ -118,18 +163,26 @@ class TargetCollector:
             raise UsageError(
                 f"{base}..HEAD contains {len(shas)} commits, more than the "
                 f"{MAX_STACK_COMMITS} a stack audit checks.",
-                remediation="Pass --base <ref> closer to your work, or --commit <ref> for one commit.",
+                remediation=
+                "Pass --base <ref> closer to your work, or --commit <ref> for one commit.",
             )
         return shas
 
     def working_tree_target(self, message: str | None) -> PreUploadTarget:
         """Builds the audit target for staged, unstaged, and untracked changes against HEAD."""
-        diff = self._git_stdout(list(_WORKING_TREE_DIFF_ARGS), "diff the working tree against HEAD")
-        files = [
-            ChangedFile(path, lines, self._read_working_file(path))
-            for path, lines in added_lines_by_file(diff).items()
-            if lines
-        ]
+        base_ref = (
+            "HEAD" if self.resolve("HEAD") else resolve_empty_tree_oid(
+                self._root, git_service=self._git))
+        diff_args = (
+            *_DIFF_CONFIG_ARGS,
+            "diff",
+            *_COMMON_DIFF_FLAGS,
+            base_ref,
+            "--",
+        )
+        diff = self._git_stdout(list(diff_args), "diff working tree")
+        files, diff_spans = self._diff_changed_files_and_spans(
+            diff, self._read_working_file)
         files.extend(self._untracked_files())
         return PreUploadTarget(
             label=WORKING_TREE_LABEL,
@@ -137,111 +190,34 @@ class TargetCollector:
             commit_message=message,
             files=tuple(files),
             is_goldfish=self._is_goldfish,
+            repo_root=self._root,
+            dialect_spec=self._dialect_spec,
+            diff_text=diff,
+            diff_spans=diff_spans,
         )
 
     def _read_working_file(self, path: str) -> str:
-        file_path = self._root / path
         try:
-            if file_path.stat().st_size > MAX_FILE_CONTENT_BYTES:
-                return ""
-            return file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+            # Skip symlinks (even contained ones) so checks never audit dereferenced targets.
+            return read_contained_regular_text(
+                self._root,
+                path,
+                max_bytes=MAX_FILE_CONTENT_BYTES,
+                encoding_errors="replace",
+            ) or ""
+        except (OSError, CommitFileProviderError, ValueError):
             return ""
 
     def _untracked_files(self) -> Iterator[ChangedFile]:
-        listing = self._git_stdout(list(_UNTRACKED_ARGS), "list untracked files")
+        listing = self._git_stdout(list(_UNTRACKED_ARGS),
+                                   "list untracked files")
         for path in filter(None, listing.split("\0")):
             content = self._read_working_file(path)
-            if content:
-                lines = {index + 1: text for index, text in enumerate(content.splitlines())}
-                yield ChangedFile(path, lines, content)
-
-
-@dataclass(frozen=True)
-class TargetResult:
-    """Findings for one audited commit (or the working tree)."""
-
-    label: str
-    commit: str
-    subject: str
-    findings: tuple[Finding, ...]
-    skipped: tuple[str, ...]
-
-    def count(self, severity: Severity) -> int:
-        return sum(1 for f in self.findings if f.severity == severity)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "label": self.label,
-            "commit": self.commit,
-            "subject": self.subject,
-            "errors": self.count(Severity.ERROR),
-            "warnings": self.count(Severity.WARNING),
-            "skipped": list(self.skipped),
-            "findings": [finding.to_dict() for finding in self.findings],
-        }
-
-
-@dataclass(frozen=True)
-class PreUploadReport(Mapping[str, Any]):
-    """Structured output of `gerrit stack pre-upload`."""
-
-    repo: str
-    mode: str
-    base: str
-    checks: tuple[str, ...]
-    strict: bool
-    targets: tuple[TargetResult, ...]
-
-    @property
-    def errors(self) -> int:
-        return sum(t.count(Severity.ERROR) for t in self.targets)
-
-    @property
-    def warnings(self) -> int:
-        return sum(t.count(Severity.WARNING) for t in self.targets)
-
-    @property
-    def passed(self) -> bool:
-        """False when an error, or under `--strict` a warning, blocks the upload."""
-        return self.errors == 0 and not (self.strict and self.warnings)
-
-    @property
-    def summary(self) -> str:
-        count = len(self.targets)
-        if not count:
-            return (
-                f"Nothing to audit: {self.base}..HEAD has no commits. "
-                "Pass --commit <ref> or --working-tree to audit something else."
-            )
-        noun = "target" if count == 1 else "targets"
-        verdict = "ready to upload" if self.passed else "fix before uploading"
-        return (
-            f"Pre-upload audit of {count} {noun}: {self.errors} error(s), "
-            f"{self.warnings} warning(s); {verdict}."
-        )
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "repo": self.repo,
-            "mode": self.mode,
-            "base": self.base,
-            "checks": list(self.checks),
-            "strict": self.strict,
-            "passed": self.passed,
-            "errors": self.errors,
-            "warnings": self.warnings,
-            "targets": [target.to_dict() for target in self.targets],
-        }
-
-    def __getitem__(self, key: str) -> Any:
-        return self.to_dict()[key]
-
-    def __iter__(self) -> Iterator[str]:
-        return iter(self.to_dict())
-
-    def __len__(self) -> int:
-        return len(self.to_dict())
+            lines = {
+                index + 1: text
+                for index, text in enumerate(split_blob_lines(content))
+            }
+            yield ChangedFile(path, lines, content)
 
 
 _SEVERITY_MARKS = {Severity.ERROR: "✗", Severity.WARNING: "⚠"}
@@ -265,20 +241,8 @@ def render_pre_upload_report(report: PreUploadReport) -> str:
     return "\n".join(lines)
 
 
-@dataclass(frozen=True)
-class PreUploadArgs:
-    """Validated arguments for `StackPreUploadCommand`."""
-
-    repo: str = "."
-    commit: str = ""
-    base: str = ""
-    working_tree: bool = False
-    message_file: str = ""
-    checks: tuple[str, ...] = ()
-    strict: bool = False
-
-
-def run_checks(target: PreUploadTarget, checks: Sequence[PreUploadCheck]) -> TargetResult:
+def run_checks(target: PreUploadTarget,
+               checks: Sequence[PreUploadCheck]) -> TargetResult:
     """Runs every check on `target`, recording the ones that do not apply."""
     findings: list[Finding] = []
     skipped: list[str] = []
@@ -298,16 +262,19 @@ def run_checks(target: PreUploadTarget, checks: Sequence[PreUploadCheck]) -> Tar
 
 
 class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
-    """Audits local commits for commit-message, manifest, error-message, and reuse issues."""
+    """Audits local commits for commit-message, manifest, error-message, reuse, and formal-spec issues."""
 
     name = "pre-upload"
     help_text = "Run shift-left review checks on local commits before uploading them"
 
-    def __init__(self, checks: Sequence[PreUploadCheck] = DEFAULT_CHECKS) -> None:
-        self._checks = tuple(checks)
+    def __init__(self,
+                 checks: Sequence[PreUploadCheck] | None = None) -> None:
+        self._checks = tuple(checks) if checks is not None else None
 
     def configure_parser(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument("--repo", default=".", help="Git repository to audit (default: .)")
+        parser.add_argument("--repo",
+                            default=".",
+                            help="Git repository to audit (default: .)")
         scope = parser.add_mutually_exclusive_group()
         scope.add_argument(
             "--commit",
@@ -317,12 +284,14 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
         scope.add_argument(
             "--base",
             default="",
-            help=f"Audit the commits in <base>..HEAD (default: {DEFAULT_STACK_BASE})",
+            help=
+            f"Audit the commits in <base>..HEAD (default: {DEFAULT_STACK_BASE})",
         )
         scope.add_argument(
             "--working-tree",
             action="store_true",
-            help="Audit uncommitted changes (staged, unstaged, and untracked) instead of commits",
+            help=
+            "Audit uncommitted changes (staged, unstaged, and untracked) instead of commits",
         )
         parser.add_argument(
             "--message-file",
@@ -349,9 +318,8 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
             help="Output machine-readable JSON",
         )
 
-    def validate(
-        self, args: PreUploadArgs | argparse.Namespace, ctx: ExecutionContext
-    ) -> PreUploadArgs:
+    def validate(self, args: PreUploadArgs | argparse.Namespace,
+                 ctx: ExecutionContext) -> PreUploadArgs:
         del ctx
         if isinstance(args, PreUploadArgs):
             candidate = args
@@ -361,7 +329,8 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
                 commit=str(getattr(args, "commit", "") or "").strip(),
                 base=str(getattr(args, "base", "") or "").strip(),
                 working_tree=bool(getattr(args, "working_tree", False)),
-                message_file=str(getattr(args, "message_file", "") or "").strip(),
+                message_file=str(getattr(args, "message_file", "")
+                                 or "").strip(),
                 checks=tuple(getattr(args, "checks", None) or ()),
                 strict=bool(getattr(args, "strict", False)),
             )
@@ -371,7 +340,10 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
                 f"Unknown pre-upload check(s): {', '.join(unknown)}.",
                 remediation=f"Use one of: {', '.join(CHECK_NAMES)}.",
             )
-        scopes = [bool(candidate.commit), bool(candidate.base), candidate.working_tree]
+        scopes = [
+            bool(candidate.commit),
+            bool(candidate.base), candidate.working_tree
+        ]
         if sum(scopes) > 1:
             raise UsageError(
                 "--commit, --base, and --working-tree select different targets.",
@@ -380,14 +352,21 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
         if candidate.message_file and not candidate.working_tree:
             raise UsageError(
                 "--message-file only applies to --working-tree, because commits already have a message.",
-                remediation="Add --working-tree, or amend the commit message instead.",
+                remediation=
+                "Add --working-tree, or amend the commit message instead.",
             )
         return candidate
 
-    def _selected_checks(self, names: Sequence[str]) -> tuple[PreUploadCheck, ...]:
+    def _selected_checks(
+        self,
+        names: Sequence[str],
+        git_service: GitService,
+    ) -> tuple[PreUploadCheck, ...]:
+        checks = (self._checks if self._checks is not None else
+                  default_pre_upload_checks(git_service=git_service))
         if not names:
-            return self._checks
-        return tuple(check for check in self._checks if check.name in names)
+            return checks
+        return tuple(check for check in checks if check.name in names)
 
     @staticmethod
     def _read_message_file(path: str) -> str:
@@ -399,17 +378,23 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
                 remediation="Pass the path of a readable UTF-8 text file.",
             ) from exc
 
-    def _targets(self, args: PreUploadArgs, collector: TargetCollector) -> tuple[str, str, list[PreUploadTarget]]:
+    def _targets(
+            self, args: PreUploadArgs, collector: TargetCollector
+    ) -> tuple[str, str, list[PreUploadTarget]]:
         """Returns `(mode, base, targets)` for the requested audit scope."""
         if args.working_tree:
-            message = self._read_message_file(args.message_file) if args.message_file else None
-            return MODE_WORKING_TREE, "", [collector.working_tree_target(message)]
+            message = self._read_message_file(
+                args.message_file) if args.message_file else None
+            return MODE_WORKING_TREE, "", [
+                collector.working_tree_target(message)
+            ]
         if args.commit:
             sha = collector.resolve(args.commit)
             if not sha:
                 raise UsageError(
                     f"--commit '{args.commit}' is not a commit in this repository.",
-                    remediation="Pass a commit SHA, branch, or ref such as HEAD~1.",
+                    remediation=
+                    "Pass a commit SHA, branch, or ref such as HEAD~1.",
                 )
             return MODE_COMMIT, "", [collector.commit_target(sha)]
         base = args.base or DEFAULT_STACK_BASE
@@ -417,14 +402,23 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
             if args.base:
                 raise UsageError(
                     f"--base '{args.base}' is not a commit in this repository.",
-                    remediation="Pass a commit SHA, branch, or remote ref such as origin/studio-main.",
+                    remediation=
+                    "Pass a commit SHA, branch, or remote ref such as origin/studio-main.",
                 )
-            return MODE_COMMIT, "", [collector.commit_target(collector.resolve("HEAD"))]
-        return MODE_STACK, base, [collector.commit_target(sha) for sha in collector.stack_shas(base)]
+            head_sha = collector.resolve("HEAD")
+            if not head_sha:
+                raise UsageError(
+                    "Repository has an unborn HEAD with no commits to audit.",
+                    remediation=
+                    "Pass --working-tree to audit uncommitted changes, or create an initial commit.",
+                )
+            return MODE_COMMIT, "", [collector.commit_target(head_sha)]
+        return MODE_STACK, base, [
+            collector.commit_target(sha) for sha in collector.stack_shas(base)
+        ]
 
-    def execute(
-        self, args: PreUploadArgs | argparse.Namespace, ctx: ExecutionContext
-    ) -> CommandResult[PreUploadReport]:
+    def execute(self, args: PreUploadArgs | argparse.Namespace,
+                ctx: ExecutionContext) -> CommandResult[PreUploadReport]:
         validated = self.validate(args, ctx)
         repo_root = ctx.git_service.top_level(cwd=validated.repo)
         if repo_root is None:
@@ -432,8 +426,9 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
                 f"'{validated.repo}' is not inside a Git work tree.",
                 remediation="Run from your checkout or pass --repo <git-dir>.",
             )
-        checks = self._selected_checks(validated.checks)
-        mode, base, targets = self._targets(validated, TargetCollector(ctx.git_service, repo_root))
+        checks = self._selected_checks(validated.checks, ctx.git_service)
+        mode, base, targets = self._targets(
+            validated, TargetCollector(ctx.git_service, repo_root))
         report = PreUploadReport(
             repo=str(repo_root),
             mode=mode,
@@ -442,11 +437,14 @@ class StackPreUploadCommand(Command[PreUploadArgs, PreUploadReport]):
             strict=validated.strict,
             targets=tuple(run_checks(target, checks) for target in targets),
         )
-        rendered = None if ctx.config.json_mode else render_pre_upload_report(report)
+        rendered = None if ctx.config.json_mode else render_pre_upload_report(
+            report)
         if report.passed:
-            return CommandResult.success(
-                report, action="gerrit stack pre-upload", summary=report.summary, markdown_table=rendered
-            )
-        return CommandResult.failure(
-            report.summary, data=report, action="gerrit stack pre-upload", markdown_table=rendered
-        )
+            return CommandResult.success(report,
+                                         action="gerrit stack pre-upload",
+                                         summary=report.summary,
+                                         markdown_table=rendered)
+        return CommandResult.failure(report.summary,
+                                     data=report,
+                                     action="gerrit stack pre-upload",
+                                     markdown_table=rendered)

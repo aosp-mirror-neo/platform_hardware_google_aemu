@@ -31,7 +31,9 @@ SRC_DIR = os.path.join(
 
 from install.installer import (
     KNOWN_LEGACY_SHA256_HASHES,
+    RELEASE_SRC_ASSET_EXTENSIONS,
     cleanup_legacy_workspace_files,
+    copy_src_to_release_lib,
     install_launcher_wrapper,
     install_skill,
     resolve_built_artifact,
@@ -426,6 +428,48 @@ class InstallerTest(unittest.TestCase):
                 )
             self.assertTrue(report["installed"])
             self.assertEqual(report["restarted_sidecar_pids"], [424242])
+
+    def test_release_src_asset_extensions_bundle_core_web_json_and_js(self):
+        """Verifies copy_src_to_release_lib bundles `.json` and `.js` core/web assets."""
+        for ext in (".py", ".html", ".md", ".css", ".js", ".json"):
+            self.assertIn(ext, RELEASE_SRC_ASSET_EXTENSIONS)
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            fake_src = root / "src"
+            web_dir = fake_src / "core" / "web"
+            web_dir.mkdir(parents=True)
+            (web_dir / "whatwg_sandbox_spec.json").write_text(
+                '{"version": 1, "note": "测试_🚀_é"}\n', encoding="utf-8"
+            )
+            (web_dir / "preview_sandbox_client.js").write_text(
+                "window.aemuPreview = {};\n", encoding="utf-8"
+            )
+            (web_dir / "ignore.bin").write_bytes(b"\x00\x01")
+            ui_dir = fake_src / "ui" / "gerrit"
+            ui_dir.mkdir(parents=True)
+            (ui_dir / "tsconfig.json").write_text("{}\n", encoding="utf-8")
+            (ui_dir / "tsconfig.test.json").write_text("{}\n", encoding="utf-8")
+            release_lib = root / "release_lib"
+            copy_src_to_release_lib(str(fake_src), str(release_lib))
+            self.assertTrue(
+                (release_lib / "core" / "web" / "whatwg_sandbox_spec.json").is_file()
+            )
+            self.assertIn(
+                "测试_🚀_é",
+                (release_lib / "core" / "web" / "whatwg_sandbox_spec.json").read_text(
+                    encoding="utf-8"
+                ),
+            )
+            self.assertTrue(
+                (release_lib / "core" / "web" / "preview_sandbox_client.js").is_file()
+            )
+            self.assertFalse((release_lib / "core" / "web" / "ignore.bin").exists())
+            self.assertFalse(
+                (release_lib / "ui" / "gerrit" / "tsconfig.json").exists()
+            )
+            self.assertFalse(
+                (release_lib / "ui" / "gerrit" / "tsconfig.test.json").exists()
+            )
 
 
 if __name__ == "__main__":

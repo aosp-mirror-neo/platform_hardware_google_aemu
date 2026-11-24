@@ -233,7 +233,7 @@ class AthApiTest(unittest.TestCase):
         self.assertEqual(rec.flake_rate_pct, 15.0)
         self.assertEqual(rec.latest_invocation_id, "I75500010177130681")
 
-    @patch("lib.oauth.OAuthTokenManager.get_token")
+    @patch("clients.oauth.OAuthTokenManager.get_token")
     def test_get_android_build_token(self, mock_get_token):
         mock_get_token.return_value = "mock_oauth2_token"
         token = get_android_build_token()

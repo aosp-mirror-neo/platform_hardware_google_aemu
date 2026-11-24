@@ -12,7 +12,10 @@ const SECS_PER_DAY: f64 = 86_400.0;
 const GUID_PORT_WINDOW_S: f64 = 2.0;
 const CHIP_MATCH_SLACK_S: f64 = 2.0;
 
-pub fn parse_netsim_log_timestamp(line: &str, now_utc: f64) -> (Option<char>, Option<f64>, String) {
+pub(crate) fn parse_netsim_log_timestamp(
+    line: &str,
+    now_utc: f64,
+) -> (Option<char>, Option<f64>, String) {
     static RE_LINE: OnceLock<Regex> = OnceLock::new();
     let re = RE_LINE.get_or_init(|| {
         Regex::new(
@@ -49,41 +52,41 @@ pub fn parse_netsim_log_timestamp(line: &str, now_utc: f64) -> (Option<char>, Op
 }
 
 #[derive(Debug, Clone)]
-pub struct NetsimLogTailer {
-    pub log_path: PathBuf,
-    pub min_ts: Option<f64>,
-    pub offset: u64,
-    pub inode: Option<u64>,
-    pub version: Option<String>,
-    pub artifact_dir_logged: Option<String>,
-    pub ini_path_logged: Option<String>,
-    pub grpc_port_logged: Option<u16>,
-    pub ready_ts: Option<f64>,
-    pub frontend_disabled: bool,
-    pub pcap_flag: bool,
-    pub client_mode_spawn: bool,
-    pub exit_reason_hint: Option<String>,
-    pub events: Vec<(f64, String)>,
-    pub connections: Vec<(f64, Option<String>, String)>,
-    pub created_devices: Vec<(f64, String)>,
-    pub chip_adds: Vec<ChipAddEvent>,
-    pub empty_devices: Vec<(f64, String)>,
-    pub pending_guid_port: Option<(f64, u16)>,
-    pub wifi_associations: Vec<f64>,
-    pub last_timestamp: Option<f64>,
-    pub truncation_count: u32,
-    pub frozen: bool,
-    pub require_self_owner: bool,
-    pub expected_uid: Option<u32>,
+pub(crate) struct NetsimLogTailer {
+    pub(crate) log_path: PathBuf,
+    pub(crate) min_ts: Option<f64>,
+    pub(crate) offset: u64,
+    pub(crate) inode: Option<u64>,
+    pub(crate) version: Option<String>,
+    pub(crate) artifact_dir_logged: Option<String>,
+    pub(crate) ini_path_logged: Option<String>,
+    pub(crate) grpc_port_logged: Option<u16>,
+    pub(crate) ready_ts: Option<f64>,
+    pub(crate) frontend_disabled: bool,
+    pub(crate) pcap_flag: bool,
+    pub(crate) client_mode_spawn: bool,
+    pub(crate) exit_reason_hint: Option<String>,
+    pub(crate) events: Vec<(f64, String)>,
+    pub(crate) connections: Vec<(f64, Option<String>, String)>,
+    pub(crate) created_devices: Vec<(f64, String)>,
+    pub(crate) chip_adds: Vec<ChipAddEvent>,
+    pub(crate) empty_devices: Vec<(f64, String)>,
+    pub(crate) pending_guid_port: Option<(f64, u16)>,
+    pub(crate) wifi_associations: Vec<f64>,
+    pub(crate) last_timestamp: Option<f64>,
+    pub(crate) truncation_count: u32,
+    pub(crate) frozen: bool,
+    pub(crate) require_self_owner: bool,
+    pub(crate) expected_uid: Option<u32>,
     #[cfg(test)]
-    pub owner_uid_override: Option<Option<u32>>,
+    pub(crate) owner_uid_override: Option<Option<u32>>,
     head_prefix: Vec<u8>,
     last_mtime: Option<std::time::SystemTime>,
     skipping_oversize_line: bool,
 }
 
-pub const MAX_TAILER_EVENTS: usize = 512;
-pub const MAX_LOG_POLL_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_TAILER_EVENTS: usize = 512;
+pub(crate) const MAX_LOG_POLL_BYTES: usize = 16 * 1024 * 1024;
 const MAX_LOG_LINE_BYTES: usize = 64 * 1024;
 const HEAD_PREFIX_MAX_BYTES: usize = 128;
 
@@ -96,7 +99,7 @@ pub(super) fn push_bounded<T>(items: &mut Vec<T>, item: T) {
 }
 
 impl NetsimLogTailer {
-    pub fn new(log_path: PathBuf) -> Self {
+    pub(crate) fn new(log_path: PathBuf) -> Self {
         Self {
             log_path,
             min_ts: None,
@@ -139,7 +142,7 @@ impl NetsimLogTailer {
         super::owner_uid()
     }
 
-    pub fn reset_state(&mut self) {
+    pub(crate) fn reset_state(&mut self) {
         self.version = None;
         self.artifact_dir_logged = None;
         self.ini_path_logged = None;
@@ -164,7 +167,7 @@ impl NetsimLogTailer {
     }
 
     #[cfg(test)]
-    pub fn poll(&mut self, now_utc: f64) -> bool {
+    pub(crate) fn poll(&mut self, now_utc: f64) -> bool {
         self.poll_with_truncation_policy(now_utc, false)
     }
 
@@ -186,7 +189,7 @@ impl NetsimLogTailer {
         false
     }
 
-    pub fn poll_with_truncation_policy(
+    pub(crate) fn poll_with_truncation_policy(
         &mut self,
         now_utc: f64,
         freeze_on_truncation: bool,
@@ -363,7 +366,7 @@ impl NetsimLogTailer {
         true
     }
 
-    pub fn feed_line(&mut self, raw_line: &str, now_utc: f64) {
+    pub(crate) fn feed_line(&mut self, raw_line: &str, now_utc: f64) {
         static RE_ART: OnceLock<Regex> = OnceLock::new();
         static RE_VER: OnceLock<Regex> = OnceLock::new();
         static RE_INI: OnceLock<Regex> = OnceLock::new();
@@ -553,13 +556,13 @@ impl NetsimLogTailer {
 }
 
 /// Maximum size accepted for `netsim_session_stats.json`.
-pub const MAX_SESSION_STATS_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const MAX_SESSION_STATS_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub(super) struct StatsOwnerPolicy {
-    pub require_self_owner: bool,
-    pub monitor_uid: Option<u32>,
-    pub expected_uid: Option<u32>,
+    pub(crate) require_self_owner: bool,
+    pub(crate) monitor_uid: Option<u32>,
+    pub(crate) expected_uid: Option<u32>,
 }
 
 /// A stats file older than `not_before` (the daemon's start) was left by an
@@ -647,7 +650,7 @@ pub(super) fn refresh_session_stats_cache_for_owner<'a>(
 }
 
 #[cfg(test)]
-pub fn resolve_session_stats_chips(
+pub(crate) fn resolve_session_stats_chips(
     stats_json_path: &Path,
     unknown_add_timestamps: &[f64],
     joined_emulator_count: usize,

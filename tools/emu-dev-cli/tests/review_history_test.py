@@ -27,6 +27,7 @@ from unittest import mock
 from commands.harness.mcp_server import execute_mcp_tool
 from commands.harness.review_history import (
     INCREMENTAL_PASS_MODEL,
+    apply_incremental_history,
     build_wave_metrics,
     load_iteration_history,
     load_recent_swarm_metrics,
@@ -212,6 +213,437 @@ class ReviewHistoryAndMetricsTest(unittest.TestCase):
             self.assertEqual(r2["review_scope"], "incremental")
             self.assertEqual(r2["specialist_count"], 0)
             self.assertEqual(len(load_iteration_history(SAMPLE_CHANGE_ID, cache_root)["iterations"]), 1)
+
+    def test_metrics_jsonl_records_stage_funnel_verified_mode_and_would_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, cache_root, seeded = _seed_round1_repo_and_history(root)
+            jsonl_entries = load_recent_swarm_metrics(cache_root, limit=10)
+            self.assertEqual(len(jsonl_entries), 1)
+            rec = jsonl_entries[0]
+            self.assertEqual(rec["verified_mode"], "advisory_unverified")
+            self.assertFalse(rec["would_block_under_enforce"])
+            self.assertEqual(
+                rec["stage_funnel"],
+                {
+                    "stage0_blocking": 0,
+                    "stage1_raw_blocking": 0,
+                    "stage1_normalized_blocking": 0,
+                    "stage2_kept_blocking": 0,
+                    "stage2_downgraded_warning": 0,
+                    "stage2_downgraded_pre_existing": 0,
+                    "stage2_dropped": 0,
+                    "final_diff_bounded_blocking": 0,
+                },
+            )
+
+            # Explicit stage_funnel + closed 6-mode verified_mode + would_block_under_enforce.
+            manifest_r1 = json.loads(
+                Path(seeded["r1"]["manifest_path"]).read_text(encoding="utf-8")
+            )
+            custom_funnel = {
+                "stage0_blocking": 1,
+                "stage1_raw_blocking": 3,
+                "stage1_normalized_blocking": 2,
+                "stage2_kept_blocking": 0,
+                "stage2_downgraded_warning": 1,
+                "stage2_downgraded_pre_existing": 1,
+                "stage2_dropped": 0,
+                "final_diff_bounded_blocking": 1,
+            }
+            m_explicit = build_wave_metrics(
+                manifest_r1,
+                SAMPLE_RAW_OUTPUTS,
+                4.2,
+                stage_funnel=custom_funnel,
+                verified_mode="equivalence_proof",
+                would_block_under_enforce=True,
+            )
+            persist_iteration_and_metrics(
+                Path(seeded["r1"]["output_dir"]),
+                cache_root,
+                manifest_r1,
+                SAMPLE_RAW_OUTPUTS,
+                {"findings": [], "total_findings": 0, "blocking_count": 1},
+                m_explicit,
+            )
+            persisted = load_recent_swarm_metrics(cache_root, limit=10)[-1]
+            self.assertEqual(persisted["verified_mode"], "equivalence_proof")
+            self.assertTrue(persisted["would_block_under_enforce"])
+            self.assertEqual(persisted["stage_funnel"], custom_funnel)
+
+            # Invalid verified_mode and non-bool would_block_under_enforce fail closed.
+            with self.assertRaises(ValueError):
+                build_wave_metrics(manifest_r1, [], 1.0, verified_mode="bogus_mode")
+            bad_flag: object = "true"
+            with self.assertRaises(TypeError):
+                build_wave_metrics(
+                    manifest_r1, [], 1.0, would_block_under_enforce=bad_flag
+                )
+
+            # Explicit `would_block_under_enforce=True` persists even when an
+            # unrelated raw blocking finding is dropped as out-of-bounds.
+            oob_raw = [{
+                "specialist": "concurrency-and-safety-auditor",
+                "findings": [{
+                    "file": "x.cc",
+                    "line": 999,
+                    "severity": "blocking",
+                    "message": "stale",
+                }],
+            }]
+            m_oob = build_wave_metrics(
+                manifest_r1, oob_raw, 1.0, would_block_under_enforce=True
+            )
+            persist_iteration_and_metrics(
+                Path(seeded["r1"]["output_dir"]),
+                cache_root,
+                manifest_r1,
+                oob_raw,
+                {"findings": [], "total_findings": 0, "blocking_count": 0},
+                m_oob,
+            )
+            self.assertTrue(load_recent_swarm_metrics(cache_root, limit=10)[-1]["would_block_under_enforce"])
+
+            # Without explicit `would_block_under_enforce`, dropped OOB blocking resolves False.
+            m_oob_auto = build_wave_metrics(manifest_r1, oob_raw, 1.0)
+            persist_iteration_and_metrics(
+                Path(seeded["r1"]["output_dir"]),
+                cache_root,
+                manifest_r1,
+                oob_raw,
+                {"findings": [], "total_findings": 0, "blocking_count": 0},
+                m_oob_auto,
+            )
+            self.assertFalse(load_recent_swarm_metrics(cache_root, limit=10)[-1]["would_block_under_enforce"])
+
+    def test_round2_incremental_diff_text_preserves_valid_unified_headers_and_deletions(
+        self,
+    ) -> None:
+        from lib.formal.anchors import parse_unified_diff_list
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, cache_root = root / "repo", root / "cache" / "review-swarm"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "keep.kt").write_text("val base = 1\n", encoding="utf-8")
+            (repo / "guard.cc").write_text(
+                "void g1() {}\nvoid g2() {}\nvoid g3() {}\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: base")
+
+            # Round 1 modifies keep.kt and leaves guard.cc untouched.
+            (repo / "keep.kt").write_text("val base = 1\nval r1 = 2\n", encoding="utf-8")
+            _git(repo, "add", "keep.kt")
+            _git(repo, "commit", "-m", _sample_commit_message())
+            r1 = prepare_review_swarm_bundle(commit="HEAD", repo_dir=repo, cache_root=cache_root)
+            m1 = json.loads(Path(r1["manifest_path"]).read_text(encoding="utf-8"))
+            met1 = build_wave_metrics(m1, [], 1.0)
+            agg1 = filter_and_aggregate_findings([], m1["changed_lines_by_file"], metrics=met1)
+            persist_iteration_and_metrics(
+                Path(r1["output_dir"]), cache_root, m1, [], agg1, met1
+            )
+
+            # Round 2 adds a line to keep.kt -> diff_text MUST have valid `@@` headers.
+            (repo / "keep.kt").write_text(
+                "val base = 1\nval r1 = 2\nval r2 = 3\n", encoding="utf-8"
+            )
+            _git(repo, "add", "keep.kt")
+            _git(repo, "commit", "--amend", "-m", _sample_commit_message())
+            r2 = prepare_review_swarm_bundle(commit="HEAD", repo_dir=repo, cache_root=cache_root)
+            m2 = json.loads(Path(r2["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertNotIn("--- prev/", m2["diff_text"])
+            self.assertNotIn("+++ curr/", m2["diff_text"])
+            self.assertIn("@@", m2["diff_text"])
+            self.assertIn("--- prev/keep.kt", m2["interdiff_text"])
+            parsed_r2 = parse_unified_diff_list(m2["diff_text"], strict=True)
+            self.assertEqual([s.canonical_path for s in parsed_r2], ["keep.kt"])
+            workers_r2 = json.loads(Path(r2["swarm_briefs_path"]).read_text(encoding="utf-8"))
+            self.assertIn("Enclosing File Context", workers_r2[0]["brief"])
+
+            # Persist Round 2 and amend Round 3 deleting `guard.cc` (`+++ /dev/null`).
+            met2 = build_wave_metrics(m2, [], 1.0)
+            agg2 = filter_and_aggregate_findings([], m2["changed_lines_by_file"], metrics=met2)
+            persist_iteration_and_metrics(
+                Path(r2["output_dir"]), cache_root, m2, [], agg2, met2
+            )
+            _git(repo, "rm", "guard.cc")
+            _git(repo, "commit", "--amend", "-m", _sample_commit_message())
+            r3 = prepare_review_swarm_bundle(commit="HEAD", repo_dir=repo, cache_root=cache_root)
+            m3 = json.loads(Path(r3["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(r3["review_scope"], "incremental")
+            self.assertEqual(m3["removed_lines_by_file"], {"guard.cc": [1, 2, 3]})
+            self.assertEqual(r3["code_lines_changed"], 3)
+            self.assertEqual(r3["risk_tier"], "lite")
+            self.assertEqual(r3["specialist_count"], EXPECTED_INCREMENTAL_SPECIALISTS)
+            parsed_r3 = parse_unified_diff_list(m3["diff_text"], strict=True)
+            self.assertEqual([s.canonical_path for s in parsed_r3], ["guard.cc"])
+            self.assertTrue(parsed_r3[0].is_deletion)
+
+    def test_round2_retains_still_deleted_and_partial_parent_findings(self) -> None:
+        from lib.formal.anchors import parse_unified_diff_list
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, cache_root = root / "repo", root / "cache" / "review-swarm"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            (repo / "auth_guard.cc").write_text(
+                "void g1() {}\nvoid g2() {}\nvoid g3() {}\n", encoding="utf-8"
+            )
+            (repo / "partial.cc").write_text(
+                "void f() {\n  check_auth();\n  work();\n}\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: base")
+
+            # Round 1 deletes `auth_guard.cc` and removes line 2 from `partial.cc`.
+            _git(repo, "rm", "auth_guard.cc")
+            (repo / "partial.cc").write_text(
+                "void f() {\n  work();\n}\n", encoding="utf-8"
+            )
+            _git(repo, "add", "partial.cc")
+            _git(repo, "commit", "-m", _sample_commit_message())
+            r1 = prepare_review_swarm_bundle(
+                commit="HEAD", repo_dir=repo, cache_root=cache_root
+            )
+            m1 = json.loads(Path(r1["manifest_path"]).read_text(encoding="utf-8"))
+            raw_r1 = [{
+                "specialist": "concurrency-and-safety-auditor",
+                "checked_count": 2,
+                "duplicate_count": 0,
+                "finding_count": 2,
+                "findings": [
+                    {
+                        "file": "auth_guard.cc",
+                        "line": 2,
+                        "category": "concurrency",
+                        "severity": "blocking",
+                        "message": "Deleted auth_guard.cc:g2().",
+                        "suggested_fix": "Restore auth_guard.cc.",
+                    },
+                    {
+                        "file": "partial.cc",
+                        "line": 2,
+                        "side": "PARENT",
+                        "category": "concurrency",
+                        "severity": "blocking",
+                        "message": "Removed check_auth().",
+                        "suggested_fix": "Restore check_auth().",
+                    },
+                ],
+            }]
+            met1 = build_wave_metrics(m1, raw_r1, 1.0)
+            agg1 = filter_and_aggregate_findings(
+                raw_r1,
+                m1["changed_lines_by_file"],
+                metrics=met1,
+                removed_lines_by_file=m1["removed_lines_by_file"],
+            )
+            self.assertEqual(agg1["blocking_count"], 2)
+            self.assertEqual(
+                agg1["gerrit_review_payload"]["comments"]["partial.cc"][0]["side"],
+                "PARENT",
+            )
+            persist_iteration_and_metrics(
+                Path(r1["output_dir"]), cache_root, m1, raw_r1, agg1, met1
+            )
+
+            # Round 2 edits only README.md while keeping both deletions in place.
+            (repo / "README.md").write_text("base\nupdated docs\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "--amend", "-m", _sample_commit_message())
+            r2 = prepare_review_swarm_bundle(
+                commit="HEAD", repo_dir=repo, cache_root=cache_root
+            )
+            m2 = json.loads(Path(r2["manifest_path"]).read_text(encoding="utf-8"))
+            self.assertEqual(r2["review_scope"], "incremental")
+            self.assertEqual(
+                m2["removed_lines_by_file"],
+                {"auth_guard.cc": [2], "partial.cc": [2]},
+            )
+            self.assertEqual(r2["removed_lines_by_file"], m2["removed_lines_by_file"])
+            self.assertEqual(r2["risk_tier"], "lite")
+            self.assertEqual(r2["specialist_count"], EXPECTED_INCREMENTAL_SPECIALISTS)
+            parsed_r2 = parse_unified_diff_list(m2["diff_text"], strict=True)
+            paths_r2 = {s.canonical_path for s in parsed_r2}
+            self.assertIn("auth_guard.cc", paths_r2)
+            self.assertIn("partial.cc", paths_r2)
+            # Re-reported blocking findings remain accepted (not dropped as OOB).
+            agg2 = filter_and_aggregate_findings(
+                raw_r1,
+                m2["changed_lines_by_file"],
+                removed_lines_by_file=m2["removed_lines_by_file"],
+            )
+            self.assertEqual(agg2["blocking_count"], 2)
+            self.assertEqual(agg2["dropped_out_of_bounds"], 0)
+            self.assertEqual(
+                agg2["gerrit_review_payload"]["comments"]["auth_guard.cc"][0]["side"],
+                "PARENT",
+            )
+
+            # Uppercase/padded severity in `build_wave_metrics` matches `stage_funnel`.
+            m_case = build_wave_metrics(
+                {},
+                [{"specialist": "constants-auditor", "findings": [{"severity": "BLOCKING"}]}],
+                1.0,
+            )
+            self.assertEqual(m_case["agents"][0]["blocking_count"], 1)
+            self.assertEqual(m_case["stage_funnel"]["stage1_raw_blocking"], 1)
+
+    def test_apply_incremental_history_preserves_explicit_removed_lines_on_round1(
+        self,
+    ) -> None:
+        del_diff = (
+            "diff --git a/guard.cc b/guard.cc\n"
+            "deleted file mode 100644\n"
+            "--- a/guard.cc\n+++ /dev/null\n"
+            "@@ -1,2 +0,0 @@\n-void a() {}\n-void b() {}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            cache_root = Path(tmp) / "cache"
+            explicit = {"guard.cc": [1, 2], "partial.cc": [5]}
+            enriched = apply_incremental_history(
+                {
+                    "target_type": "git_commit",
+                    "target_id": "abc123",
+                    "diff_text": del_diff,
+                    "removed_lines_by_file": explicit,
+                },
+                cache_root,
+                force_full=True,
+            )
+            self.assertEqual(enriched["removed_lines_by_file"], explicit)
+            enriched_empty = apply_incremental_history(
+                {
+                    "target_type": "git_commit",
+                    "target_id": "abc123",
+                    "diff_text": del_diff,
+                    "removed_lines_by_file": {},
+                },
+                cache_root,
+                force_full=True,
+            )
+            self.assertEqual(enriched_empty["removed_lines_by_file"], {})
+
+    def test_round2_retains_unshifted_and_shifted_deletion_anchors_without_side(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, cache_root = root / "repo_unshifted", root / "cache_u"
+            repo.mkdir()
+            _git(repo, "init")
+            (repo / "README.md").write_text("base\n", encoding="utf-8")
+            (repo / "partial.cc").write_text(
+                "void f() {\n  check_auth();\n  work();\n}\n", encoding="utf-8"
+            )
+            _git(repo, "add", ".")
+            _git(repo, "commit", "-m", "chore: base")
+
+            # Round 1: pure deletion hunk removing line 2 (`check_auth();`).
+            (repo / "partial.cc").write_text(
+                "void f() {\n  work();\n}\n", encoding="utf-8"
+            )
+            _git(repo, "add", "partial.cc")
+            _git(repo, "commit", "-m", _sample_commit_message())
+            r1 = prepare_review_swarm_bundle(
+                commit="HEAD", repo_dir=repo, cache_root=cache_root
+            )
+            m1 = json.loads(Path(r1["manifest_path"]).read_text(encoding="utf-8"))
+            # Blocking finding omits optional `side: "PARENT"` (anchored via
+            # `changed_lines_by_file["partial.cc"] == [2]`).
+            raw_r1 = [{
+                "specialist": "concurrency-and-safety-auditor",
+                "checked_count": 1,
+                "duplicate_count": 0,
+                "finding_count": 1,
+                "findings": [{
+                    "file": "partial.cc",
+                    "line": 2,
+                    "category": "concurrency",
+                    "severity": "blocking",
+                    "message": "Removed check_auth().",
+                    "suggested_fix": "Restore check_auth().",
+                }],
+            }]
+            met1 = build_wave_metrics(m1, raw_r1, 1.0)
+            agg1 = filter_and_aggregate_findings(
+                raw_r1,
+                m1["changed_lines_by_file"],
+                metrics=met1,
+                removed_lines_by_file=m1["removed_lines_by_file"],
+            )
+            self.assertEqual(agg1["blocking_count"], 1)
+            self.assertNotIn("side", agg1["findings"][0])
+            persist_iteration_and_metrics(
+                Path(r1["output_dir"]), cache_root, m1, raw_r1, agg1, met1
+            )
+
+            # Round 2 edits only README.md: gate MUST stay `lite` (not `stage0_only`).
+            (repo / "README.md").write_text("base\ndocs\n", encoding="utf-8")
+            _git(repo, "add", "README.md")
+            _git(repo, "commit", "--amend", "-m", _sample_commit_message())
+            out_r2 = root / "out_r2"
+            r2 = prepare_review_swarm_bundle(
+                commit="HEAD",
+                repo_dir=repo,
+                output_dir=out_r2,
+                cache_root=cache_root,
+            )
+            self.assertEqual(r2["review_scope"], "incremental")
+            self.assertEqual(r2["removed_lines_by_file"], {"partial.cc": [2]})
+            self.assertGreaterEqual(r2["code_lines_changed"], 1)
+            self.assertEqual(r2["risk_tier"], "lite")
+            self.assertEqual(r2["specialist_count"], EXPECTED_INCREMENTAL_SPECIALISTS)
+            self.assertFalse((out_r2 / "gerrit_review_payload.json").exists())
+
+        # Shifted deletion anchor: hunk 1 removes pre lines 1..5 (`keep1` -> 1),
+        # hunk 2 removes pre line 10 anchored at post line 5 (both unshifted
+        # Round 2 and shifted Round 2 after inserting a header line).
+        shifted_diff = (
+            "diff --git a/partial.cc b/partial.cc\n"
+            "--- a/partial.cc\n+++ b/partial.cc\n"
+            "@@ -1,6 +1,1 @@\n"
+            "-h1_a();\n-h1_b();\n-h1_c();\n-h1_d();\n-h1_e();\n"
+            " keep1();\n"
+            "@@ -10,1 +5,0 @@\n"
+            "-check_auth();\n"
+        )
+        shifted_diff_r2 = (
+            "diff --git a/partial.cc b/partial.cc\n"
+            "--- a/partial.cc\n+++ b/partial.cc\n"
+            "@@ -1,6 +1,2 @@\n"
+            "-h1_a();\n-h1_b();\n-h1_c();\n-h1_d();\n-h1_e();\n"
+            "+added_hdr();\n"
+            " keep1();\n"
+            "@@ -10,1 +6,0 @@\n"
+            "-check_auth();\n"
+        )
+        prev_entry = {
+            "full_diff_text": shifted_diff,
+            "specialist_feedback": {
+                "concurrency-and-safety-auditor": [{
+                    "file": "partial.cc",
+                    "line": 5,
+                    "severity": "blocking",
+                    "message": "Removed check_auth().",
+                }],
+            },
+        }
+        from commands.harness.review_history import _collect_prior_unresolved_parent_lines
+
+        self.assertEqual(
+            _collect_prior_unresolved_parent_lines(prev_entry, shifted_diff),
+            {"partial.cc": {10}},
+        )
+        self.assertEqual(
+            _collect_prior_unresolved_parent_lines(prev_entry, shifted_diff_r2),
+            {"partial.cc": {10}},
+        )
 
 
 if __name__ == "__main__":

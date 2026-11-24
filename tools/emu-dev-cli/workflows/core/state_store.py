@@ -16,17 +16,36 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+import contextlib
 from datetime import datetime, timezone
 import os
 from pathlib import Path
-import re
-import tempfile
 import threading
+import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Union
 import yaml
 
-_SAFE_TOKEN_RE = re.compile(r"^[a-zA-Z0-9_.-]+$")
-_PRIVATE_DIR_MODE = 0o777 if os.name == "nt" else 0o700
+from core.process import ProcessRunner
+from lib.path_utils import read_json_dict
+from lib.workflow_execution_lease import SessionExecutionLease
+from lib.workflow_lease_os import (
+    PRIVATE_DIR_MODE as _PRIVATE_DIR_MODE,
+    atomic_write_file_0600,
+    atomic_write_json_0600,
+    coerce_non_negative_int,
+    companion_path,
+    exclusive_file_lock,
+)
+from lib.workflow_state_summary import (
+    COMPANION_SUFFIXES,
+    STATE_LOCK_SUFFIX,
+    SUMMARY_SUFFIX,
+    WorkflowSummaryRecord,
+    build_summary_record,
+    is_safe_state_token,
+    resolve_default_state_base_dir,
+)
 
 _SESSION_LOCKS_GUARD = threading.Lock()
 _SESSION_LOCKS: Dict[str, threading.RLock] = {}
@@ -43,33 +62,6 @@ def _multiline_str_presenter(dumper: yaml.Dumper, data: str) -> Any:
 
 
 StateYamlDumper.add_representer(str, _multiline_str_presenter)
-
-
-def is_safe_state_token(token: str) -> bool:
-    """Validates that a workflow name or session ID contains only safe path characters."""
-    return bool(token and _SAFE_TOKEN_RE.match(str(token)))
-
-
-def resolve_default_state_base_dir(
-    explicit_dir: Optional[Union[str, Path]] = None,
-) -> Path:
-    """Resolves the root directory storing workflow session state subdirectories."""
-    if explicit_dir is not None and str(explicit_dir).strip():
-        base = Path(explicit_dir).expanduser().resolve()
-    else:
-        override = os.environ.get("EMU_DEV_CLI_WORKFLOW_STATE_DIR")
-        if override:
-            base = Path(override).expanduser().resolve()
-        else:
-            cache_home = os.environ.get("XDG_CACHE_HOME")
-            base = (
-                (Path(cache_home) if cache_home else Path.home() / ".cache")
-                / "emu-dev-cli"
-                / "workflows"
-                / "state"
-            )
-    base.mkdir(parents=True, exist_ok=True, mode=_PRIVATE_DIR_MODE)
-    return base
 
 
 def get_session_lock(lock_key: Union[str, Path]) -> threading.RLock:
@@ -190,58 +182,178 @@ class SessionMetadata(dict):
         return dict(self)
 
 
+def _read_existing_yaml_sync_fields(path: Path) -> tuple[int, str]:
+    """Reads `(created_at_ns, conversation_id)` from existing on-disk YAML if present."""
+    if not path.is_file():
+        return 0, ""
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return 0, ""
+    if not isinstance(raw, dict):
+        return 0, ""
+    meta = raw.get("metadata") if isinstance(raw.get("metadata"), dict) else {}
+    return coerce_non_negative_int(raw.get("created_at_ns")), str(
+        meta.get("conversation_id") or ""
+    ).strip()
+
+
+def _read_summary_record(path: Path) -> WorkflowSummaryRecord | None:
+    return WorkflowSummaryRecord.from_dict(
+        read_json_dict(companion_path(path, SUMMARY_SUFFIX))
+    )
+
+
+def _apply_preserved_fields(
+    data: dict[str, Any],
+    *,
+    preserved_created: int,
+    preserved_conv: str,
+    immutable_created: bool,
+) -> None:
+    """Hydrates `created_at_ns` and `metadata.conversation_id` into `data`."""
+    had_meta = isinstance(data.get("metadata"), Mapping)
+    meta = dict(data["metadata"]) if had_meta else {}
+    incoming_conv = str(meta.get("conversation_id") or "").strip()
+    if incoming_conv:
+        meta["conversation_id"] = incoming_conv
+    elif preserved_conv:
+        meta["conversation_id"] = preserved_conv
+    if had_meta or meta:
+        data["metadata"] = meta
+
+    incoming_created = coerce_non_negative_int(data.get("created_at_ns"))
+    if immutable_created:
+        data["created_at_ns"] = (
+            preserved_created or incoming_created or time.time_ns()
+        )
+    elif preserved_created > 0 and incoming_created == 0:
+        data["created_at_ns"] = preserved_created
+
+
+def _merge_preserved_session_fields(
+    path: Path,
+    plain_dict: dict[str, Any],
+) -> None:
+    """Preserves immutable `created_at_ns` and sticky `conversation_id` on save."""
+    existing_summary = _read_summary_record(path)
+    summary_is_fresh = False
+    if existing_summary is not None:
+        with contextlib.suppress(OSError):
+            summary_is_fresh = existing_summary.matches_stat(os.stat(path))
+
+    summary_created = (
+        coerce_non_negative_int(existing_summary.created_at_ns)
+        if existing_summary is not None
+        else 0
+    )
+    summary_conv = (
+        existing_summary.conversation_id
+        if existing_summary is not None
+        else ""
+    )
+    if summary_is_fresh:
+        existing_created = summary_created
+        existing_conv = summary_conv
+    else:
+        yaml_created, yaml_conv = _read_existing_yaml_sync_fields(path)
+        existing_created = yaml_created or summary_created
+        existing_conv = yaml_conv or summary_conv
+
+    _apply_preserved_fields(
+        plain_dict,
+        preserved_created=existing_created,
+        preserved_conv=existing_conv,
+        immutable_created=True,
+    )
+
+
+def _load_state_file_unlocked(path: Path) -> WorkflowState:
+    with open(path, "r", encoding="utf-8") as f:
+        data = yaml.safe_load(f) or {}
+    if not isinstance(data, dict):
+        data = {}
+    # Backfill conversation_id and immutable created_at_ns from .summary.json
+    # so Turn-2 --state=<id> bash subprocesses (where conversation env vars
+    # are unset) retain session ownership and creation timestamp intact.
+    summary = _read_summary_record(path)
+    if summary is not None:
+        _apply_preserved_fields(
+            data,
+            preserved_created=coerce_non_negative_int(summary.created_at_ns),
+            preserved_conv=summary.conversation_id,
+            immutable_created=False,
+        )
+    return WorkflowState(data)
+
+
+def _save_state_file_unlocked(
+    path: Path,
+    state_data: Union[WorkflowState, Mapping[str, Any]],
+) -> Path:
+    plain_dict = (
+        state_data.to_dict()
+        if isinstance(state_data, WorkflowState)
+        else dict(state_data)
+    )
+    _merge_preserved_session_fields(path, plain_dict)
+    with atomic_write_file_0600(path) as writer:
+        yaml.dump(
+            plain_dict,
+            writer.file,
+            Dumper=StateYamlDumper,
+            sort_keys=False,
+            default_flow_style=False,
+        )
+    if writer.committed_stat is None:
+        raise RuntimeError(f"Atomic write of {path} did not record file stat")
+    committed_stat = writer.committed_stat
+    summary_record = build_summary_record(
+        plain_dict,
+        yaml_mtime_ns=committed_stat.st_mtime_ns,
+        yaml_size_bytes=committed_stat.st_size,
+        fallback_created_at_ns=plain_dict["created_at_ns"],
+    )
+    atomic_write_json_0600(
+        companion_path(path, SUMMARY_SUFFIX), summary_record.to_dict()
+    )
+    return path
+
+
 def load_state_file_atomic(state_file: Union[str, Path]) -> WorkflowState:
-    """Loads a `STATE-<id>.yaml` file under its per-file reentrant lock."""
+    """Loads a `STATE-<id>.yaml` file under its per-file thread and OS lock.
+
+    When a sibling `.summary.json` sidecar is present, backfills missing or
+    non-positive `created_at_ns` and missing `metadata.conversation_id` so
+    Turn-2 subprocesses retain session ownership and creation timestamps.
+    """
     path = Path(state_file)
     lock = get_session_lock(path.resolve())
     with lock:
-        with open(path, "r", encoding="utf-8") as f:
-            data = yaml.safe_load(f) or {}
-    if not isinstance(data, dict):
-        data = {}
-    return WorkflowState(data)
+        if not path.is_file():
+            raise FileNotFoundError(str(path))
+        with exclusive_file_lock(companion_path(path, STATE_LOCK_SUFFIX)):
+            return _load_state_file_unlocked(path)
 
 
 def save_state_file_atomic(
     state_file: Union[str, Path],
     state_data: Union[WorkflowState, Mapping[str, Any]],
 ) -> Path:
-    """Atomically writes `state_data` to `state_file` under its per-file reentrant lock."""
+    """Atomically persists YAML and `.summary.json` under thread and OS locks.
+
+    Preserves write-once `created_at_ns` (existing on-disk timestamp wins over
+    incoming values) and sticky non-empty `metadata.conversation_id` (existing
+    owner is retained when incoming metadata omits `conversation_id`, while
+    external live-YAML edits take precedence whenever `.summary.json` is stale).
+    """
     path = Path(state_file)
     path.parent.mkdir(parents=True, exist_ok=True, mode=_PRIVATE_DIR_MODE)
     lock = get_session_lock(path.resolve())
-    plain_dict = (
-        state_data.to_dict()
-        if isinstance(state_data, WorkflowState)
-        else dict(state_data)
-    )
     with lock:
-        fd, tmp_path = tempfile.mkstemp(
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as tmp_f:
-                yaml.dump(
-                    plain_dict,
-                    tmp_f,
-                    Dumper=StateYamlDumper,
-                    sort_keys=False,
-                    default_flow_style=False,
-                )
-                tmp_f.flush()
-            os.chmod(tmp_path, 0o600)
-            os.replace(tmp_path, str(path))
-            os.chmod(path, 0o600)
-        except Exception:
-            if os.path.exists(tmp_path):
-                try:
-                    os.unlink(tmp_path)
-                except OSError:
-                    pass
-            raise
-    return path
+        with exclusive_file_lock(companion_path(path, STATE_LOCK_SUFFIX)):
+            return _save_state_file_unlocked(path, state_data)
 
 
 class WorkflowStateStore:
@@ -353,42 +465,107 @@ class WorkflowStateStore:
             return None
         lock = get_session_lock(state_file.resolve())
         with lock:
-            try:
-                state = load_state_file_atomic(state_file)
-            except Exception:
-                return None
-            should_save = mutator(state)
-            if should_save is not False:
-                save_state_file_atomic(state_file, state)
-            return state
+            with exclusive_file_lock(
+                companion_path(state_file, STATE_LOCK_SUFFIX)
+            ):
+                try:
+                    state = _load_state_file_unlocked(state_file)
+                except Exception:
+                    return None
+                should_save = mutator(state)
+                if should_save is not False:
+                    _save_state_file_unlocked(state_file, state)
+                return state
+
+    @contextlib.contextmanager
+    def acquire_active_runner_lease(
+        self,
+        session_id: str,
+        workflow_name: str | None = None,
+        *,
+        state_file: Path | None = None,
+        process_runner: ProcessRunner | None = None,
+    ) -> Iterator[SessionExecutionLease]:
+        """Attempts a non-blocking `SessionExecutionLease` acquisition.
+
+        Does not raise on lock contention: callers MUST inspect `lease.acquired`
+        inside the `with` block before executing workflow steps.
+
+        Args:
+            session_id: Session identifier recorded in `.lease.json`.
+            workflow_name: Optional workflow directory name (optional if
+                `state_file` is provided or an existing session can be resolved
+                by `session_id`; required when creating a brand-new lease path).
+            state_file: Optional explicit path to `STATE-<id>.yaml`.
+            process_runner: Optional `ProcessRunner` for macOS `ps` probes.
+
+        Returns:
+            Context manager yielding the `SessionExecutionLease` handle.
+
+        Raises:
+            ValueError: If neither `state_file` nor a valid `workflow_name`
+                resolves a target path, or if tokens contain unsafe characters.
+        """
+        if state_file is None and not is_safe_state_token(session_id):
+            raise ValueError(
+                f"Invalid session_id {session_id!r}: expected "
+                f"[A-Za-z0-9._-]+ without path separators."
+            )
+        target = state_file or self.resolve_state_file(
+            session_id, workflow_name=workflow_name
+        )
+        if target is None:
+            if not workflow_name:
+                raise ValueError(
+                    f"Cannot acquire runner lease for session "
+                    f"'{session_id}' under '{self.base_dir}': "
+                    f"workflow_name is required when state_file is absent "
+                    f"and no existing session matches."
+                )
+            target = self.get_state_file_path(workflow_name, session_id)
+        with SessionExecutionLease(
+            target, session_id=session_id, process_runner=process_runner
+        ) as lease:
+            yield lease
 
     def delete_session(
         self,
         session_id: str,
         workflow_name: Optional[str] = None,
     ) -> bool:
-        """Deletes `STATE-<session_id>.yaml` (and any companion `WORKFLOW-<session_id>`) under the session lock."""
+        """Deletes `STATE-<session_id>.yaml` and companion sidecars/locks under the session lock."""
         state_file = self.resolve_state_file(session_id, workflow_name=workflow_name)
         if state_file is None:
             return False
         lock = get_session_lock(state_file.resolve())
+        state_lock_path = companion_path(state_file, STATE_LOCK_SUFFIX)
         with lock:
-            deleted = False
-            wf_dir = state_file.parent
-            for ext in (".yaml", ".yml"):
-                sf = wf_dir / f"STATE-{session_id}{ext}"
-                if sf.is_file():
-                    try:
-                        sf.unlink(missing_ok=True)
-                        deleted = True
-                    except OSError:
-                        pass
-                spec_f = wf_dir / f"WORKFLOW-{session_id}{ext}"
-                if spec_f.is_file():
-                    try:
-                        spec_f.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            with exclusive_file_lock(state_lock_path):
+                deleted = False
+                wf_dir = state_file.parent
+                for ext in (".yaml", ".yml"):
+                    sf = wf_dir / f"STATE-{session_id}{ext}"
+                    if sf.is_file():
+                        try:
+                            sf.unlink(missing_ok=True)
+                            deleted = True
+                        except OSError:
+                            pass
+                    spec_f = wf_dir / f"WORKFLOW-{session_id}{ext}"
+                    if spec_f.is_file():
+                        try:
+                            spec_f.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                for sidecar_ext in COMPANION_SUFFIXES:
+                    if sidecar_ext == STATE_LOCK_SUFFIX:
+                        continue
+                    with contextlib.suppress(OSError):
+                        companion_path(state_file, sidecar_ext).unlink(
+                            missing_ok=True
+                        )
+            with contextlib.suppress(OSError):
+                state_lock_path.unlink(missing_ok=True)
             return deleted
 
     def list_sessions(
@@ -529,6 +706,7 @@ class WorkflowStateStore:
 
 
 __all__ = [
+    "SessionExecutionLease",
     "SessionMetadata",
     "WorkflowState",
     "WorkflowStateStore",

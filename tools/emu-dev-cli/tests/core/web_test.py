@@ -35,10 +35,17 @@ from clients.agent_runtime_service import FakeAgentRuntimeService, ProdAgentRunt
 from core.process import FakeProcessRunner
 from core.web import (
     AgentProxy,
+    CONTENT_TYPE_CSS,
+    DEFAULT_HTML_CSP,
+    DEFAULT_PREVIEW_CSP,
+    DEFAULT_STATIC_ASSET_CSP,
     HotReloadHandlerDispatcher,
     JsonRequestHandler,
+    NOSNIFF_HEADER_VALUE,
+    PREVIEW_SANDBOX_SCRIPT_TAG,
     RequestRejected,
     Router,
+    SANDBOX_CSP_POLICY,
     SIDECAR_PRELOAD_JS,
     SIDECAR_PRELOAD_SCRIPT_TAG,
     SecurityPolicy,
@@ -135,15 +142,29 @@ class AssetsAndUnicodePreviewTest(unittest.TestCase):
                 existing,
                 inline_preload=True,
                 version_placeholder='"__VER__"',
-                version="v123",
+                version="v123</script>",
                 bootstrap_placeholder="__BOOT__",
-                bootstrap_payload={"tag": "</script>", "unicode": "测试_🚀_é"},
+                bootstrap_payload={
+                    "tag": "</script><!--&-->",
+                    "unicode": "测试_🚀_é",
+                },
             )
             self.assertIn("window.sidecar =", rendered)
             self.assertNotIn(SIDECAR_PRELOAD_SCRIPT_TAG, rendered)
-            self.assertIn('"v123"', rendered)
-            self.assertIn("<\\/script>", rendered)
+            self.assertIn(r'"v123\u003c/script\u003e"', rendered)
+            self.assertIn(
+                r'\u003c/script\u003e\u003c!--\u0026--\u003e',
+                rendered,
+            )
+            self.assertNotIn("</script><!--", rendered)
             self.assertIn("测试_🚀_é", rendered)
+            # Round-trip the embedded JSON literal verbatim with `json.loads`.
+            boot_start = rendered.index("const D = ") + len("const D = ")
+            boot_end = rendered.index(";</script>", boot_start)
+            self.assertEqual(
+                json.loads(rendered[boot_start:boot_end]),
+                {"tag": "</script><!--&-->", "unicode": "测试_🚀_é"},
+            )
 
     def test_read_bounded_utf8_preview_confinement_and_multibyte_truncation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -162,7 +183,68 @@ class AssetsAndUnicodePreviewTest(unittest.TestCase):
             self.assertIsNotNone(preview)
             assert preview is not None
             self.assertEqual(preview["content"], "A" * 10)
+            self.assertTrue(preview["truncated"])
+            self.assertEqual(preview["size"], len(payload.encode("utf-8")))
             self.assertNotIn("\ufffd", preview["content"])
+
+            # Reading the exact full byte count marks `truncated=False`.
+            math_file = root / "math.txt"
+            math_text = "∀x → y ∧ z ≤ ↦"
+            math_bytes = math_text.encode("utf-8")
+            math_file.write_bytes(math_bytes)
+            exact = read_bounded_utf8_preview(
+                math_file, [root], max_bytes=len(math_bytes)
+            )
+            assert exact is not None
+            self.assertFalse(exact["truncated"])
+            self.assertEqual(exact["content"], math_text)
+            self.assertEqual(exact["size"], len(math_bytes))
+
+            one_less = read_bounded_utf8_preview(
+                math_file, [root], max_bytes=len(math_bytes) - 1
+            )
+            assert one_less is not None
+            self.assertTrue(one_less["truncated"])
+            self.assertNotIn("\ufffd", one_less["content"])
+
+            with self.assertRaises(ValueError):
+                read_bounded_utf8_preview(math_file, [root], max_bytes=-1)
+
+    def test_render_html_shell_inlines_preview_sandbox_js_when_referenced(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tpl = Path(tmp) / "shell.html"
+            tpl.write_text(
+                f"<html>{PREVIEW_SANDBOX_SCRIPT_TAG}"
+                "<script>/* __PLACEHOLDER__ */</script></html>",
+                encoding="utf-8",
+            )
+            rendered = render_html_shell(tpl)
+            self.assertIn("WHATWG_SANDBOX_SPEC", rendered)
+            self.assertIn("aemuPreview", rendered)
+            self.assertNotIn(PREVIEW_SANDBOX_SCRIPT_TAG, rendered)
+
+            linked = render_html_shell(tpl, inline_preview_sandbox=False)
+            self.assertIn(PREVIEW_SANDBOX_SCRIPT_TAG, linked)
+
+            custom = render_html_shell(
+                tpl,
+                inline_preview_sandbox=False,
+                preview_sandbox_placeholder="/* __PLACEHOLDER__ */",
+            )
+            self.assertIn("WHATWG_SANDBOX_SPEC", custom)
+
+            # Lazy guard: placeholder absent -> `render_preview_sandbox_js` is
+            # never invoked.
+            with patch("core.web.assets.render_preview_sandbox_js") as mock_js:
+                untouched = render_html_shell(
+                    tpl,
+                    inline_preview_sandbox=False,
+                    preview_sandbox_placeholder="/* __NOT_PRESENT__ */",
+                )
+            mock_js.assert_not_called()
+            self.assertIn(PREVIEW_SANDBOX_SCRIPT_TAG, untouched)
 
 
 class AgentProxyAndRuntimeRawTest(unittest.TestCase):
@@ -255,13 +337,62 @@ class JsonRequestHandlerAndServerLifecycleTest(unittest.TestCase):
     def test_json_request_handler_security_cors_and_routing(self) -> None:
         router = Router()
         router.add_get("/public", lambda h, _r: h.send_json({"public": True}))
+        router.add_get(
+            "/public.html",
+            lambda h, _r: h.send_html("<!DOCTYPE html><p>ok</p>"),
+        )
+        router.add_get(
+            "/preview.html",
+            lambda h, _r: h.send_preview_html("<!DOCTYPE html><p>prev</p>"),
+        )
+        router.add_get(
+            "/app.js",
+            lambda h, _r: h.send_javascript(
+                "console.log('ok');", cache_control="public, max-age=60"
+            ),
+        )
+        router.add_get(
+            "/app.css",
+            lambda h, _r: h.send_css(
+                "body{margin:0;}", cache_control="public, max-age=60"
+            ),
+        )
+        router.add_get(
+            "/no-csp.html",
+            lambda h, _r: h.send_html(
+                "<p>bare</p>",
+                cache_control=None,
+                content_security_policy=None,
+            ),
+        )
+        router.add_get(
+            "/legacy-default.js",
+            lambda h, _r: h.send_javascript(
+                "void 0;", cache_control="default", content_security_policy="default"
+            ),
+        )
+        router.add_get(
+            "/no-csp-preview.html",
+            lambda h, _r: h.send_preview_html(
+                "<p>bare</p>", content_security_policy=None
+            ),
+        )
         router.add_get("/api/ping", lambda h, r: h.send_json({"pong": r.query_str("echo")}))
         router.add_post("/api/echo", lambda h, r: h.send_json({"got": dict(r.body)}))
 
         class TestHandler(JsonRequestHandler):
             security_policy = SecurityPolicy(
                 expected_token="tok-123",
-                public_get_routes=frozenset({"/public"}),
+                public_get_routes=frozenset({
+                    "/public",
+                    "/public.html",
+                    "/preview.html",
+                    "/app.js",
+                    "/app.css",
+                    "/no-csp.html",
+                    "/legacy-default.js",
+                    "/no-csp-preview.html",
+                }),
                 enable_cors=True,
             )
             ui_token = "tok-123"
@@ -281,7 +412,86 @@ class JsonRequestHandlerAndServerLifecycleTest(unittest.TestCase):
             base = f"http://127.0.0.1:{port}"
             with urllib.request.urlopen(f"{base}/public", timeout=5) as resp:
                 self.assertEqual(resp.status, 200)
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
                 self.assertEqual(json.loads(resp.read().decode("utf-8")), {"public": True})
+
+            with urllib.request.urlopen(f"{base}/public.html", timeout=5) as resp:
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
+                self.assertEqual(
+                    resp.headers.get("Content-Security-Policy"),
+                    DEFAULT_HTML_CSP,
+                )
+
+            with urllib.request.urlopen(f"{base}/preview.html", timeout=5) as resp:
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
+                csp = resp.headers.get("Content-Security-Policy")
+                self.assertEqual(csp, DEFAULT_PREVIEW_CSP)
+                self.assertEqual(
+                    DEFAULT_PREVIEW_CSP, f"sandbox; {SANDBOX_CSP_POLICY}"
+                )
+                assert csp is not None
+                self.assertTrue(csp.startswith("sandbox; "))
+                self.assertIn("default-src 'none'", csp)
+                self.assertIn("base-uri 'none'", csp)
+                self.assertIn("form-action 'none'", csp)
+
+            with urllib.request.urlopen(f"{base}/no-csp.html", timeout=5) as resp:
+                self.assertIsNone(resp.headers.get("Content-Security-Policy"))
+                self.assertIsNone(resp.headers.get("Cache-Control"))
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
+
+            with urllib.request.urlopen(
+                f"{base}/legacy-default.js", timeout=5
+            ) as resp:
+                self.assertEqual(
+                    resp.headers.get("Content-Security-Policy"),
+                    DEFAULT_STATIC_ASSET_CSP,
+                )
+                self.assertEqual(resp.headers.get("Cache-Control"), "no-store")
+
+            with urllib.request.urlopen(
+                f"{base}/no-csp-preview.html", timeout=5
+            ) as resp:
+                self.assertIsNone(resp.headers.get("Content-Security-Policy"))
+
+            with urllib.request.urlopen(f"{base}/app.js", timeout=5) as resp:
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
+                self.assertEqual(
+                    resp.headers.get("Content-Security-Policy"),
+                    DEFAULT_STATIC_ASSET_CSP,
+                )
+                self.assertEqual(
+                    resp.headers.get("Cache-Control"), "public, max-age=60"
+                )
+
+            with urllib.request.urlopen(f"{base}/app.css", timeout=5) as resp:
+                self.assertEqual(resp.headers.get("Content-Type"), CONTENT_TYPE_CSS)
+                self.assertEqual(
+                    resp.headers.get("X-Content-Type-Options"),
+                    NOSNIFF_HEADER_VALUE,
+                )
+                self.assertEqual(
+                    resp.headers.get("Content-Security-Policy"),
+                    DEFAULT_STATIC_ASSET_CSP,
+                )
+                self.assertEqual(
+                    resp.headers.get("Cache-Control"), "public, max-age=60"
+                )
 
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(f"{base}/api/ping", timeout=5)

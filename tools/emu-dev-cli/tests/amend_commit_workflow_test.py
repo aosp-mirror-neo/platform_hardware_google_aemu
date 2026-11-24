@@ -28,6 +28,7 @@ _SRC_DIR = os.path.join(_EMU_DEV_CLI_DIR, "src")
 
 
 from commands.workflow import find_workflow_target, list_available_workflows
+from testlib.commit_fixtures import make_remote_git_dir
 from testlib.workflows import WorkflowTestCase
 from workflows.common.git_commit import (
     extract_change_id,
@@ -206,6 +207,133 @@ class TestAmendCommitWorkflowIntegration(WorkflowTestCase):
             )
             self.assertEqual(v_res2.returncode, 1)
             self.assertIn("Change-Id must not be modified", v_res2.stderr)
+
+    def test_workflow_yaml_documents_studio_and_platform_dialects(self):
+        yaml_text = Path(self.workflow_yaml).read_text(encoding="utf-8")
+        self.assertIn("studio_bracket", yaml_text)
+        self.assertIn("android_platform", yaml_text)
+        self.assertIn("generic", yaml_text)
+        self.assertIn("DIALECT_SPECS", yaml_text)
+
+    def test_workflow_yaml_shared_rules_match_create_commit_verbatim(self):
+        from lib.commit_dialects import (
+            ALLOWED_SEMANTIC_TYPES,
+            CommitDialect,
+            DEFAULT_COMMIT_DIALECT,
+            DIALECT_SPECS,
+            UNIVERSAL_FORBIDDEN_EQ_TRAILERS,
+        )
+
+        amend_prompt = load_yaml(Path(self.workflow_yaml))["steps"][0]["prompt"]
+        create_yaml = Path(_WORKFLOWS_DIR) / "create_commit" / "workflow.yaml"
+        create_prompt = load_yaml(create_yaml)["steps"][0]["prompt"]
+
+        def _shared_rules_block(prompt_text: str) -> list[str]:
+            marker = "Follow the target repository's commit-message dialect"
+            idx = prompt_text.find(marker)
+            self.assertGreaterEqual(idx, 0, f"Missing rules marker in: {prompt_text}")
+            return [
+                line
+                for line in prompt_text[idx:].splitlines()
+                if "Exactly one Gerrit Change-Id line must be present" not in line
+            ]
+
+        amend_rules = _shared_rules_block(amend_prompt)
+        create_rules = _shared_rules_block(create_prompt)
+        self.assertEqual(amend_rules, create_rules)
+
+        joined = "\n".join(amend_rules)
+        self.assertNotIn("'Tag=', 'TAG='", joined)
+        self.assertNotIn("freeform fallback dialect", joined)
+        self.assertIn(
+            f"{DEFAULT_COMMIT_DIALECT.value} (aemu/goldfish/qemu; default fallback)",
+            joined,
+        )
+        self.assertIn("generic (hardware/google/gfxstream; freeform dialect)", joined)
+        self.assertIn("(optional in `generic`)", joined)
+        self.assertIn("(optional in `generic`;", joined)
+        for member in CommitDialect:
+            self.assertIn(member.value, joined)
+        aemu_spec = DIALECT_SPECS[CommitDialect.AEMU_SEMANTIC]
+        self.assertIn(
+            f"- {CommitDialect.AEMU_SEMANTIC.value}: at most {aemu_spec.max_subject_len} characters",
+            joined,
+        )
+        self.assertIn(
+            f"allowed <type> (mandatory): {', '.join(ALLOWED_SEMANTIC_TYPES)}",
+            joined,
+        )
+        studio_spec = DIALECT_SPECS[CommitDialect.STUDIO_BRACKET]
+        self.assertIn(
+            f"- {CommitDialect.STUDIO_BRACKET.value}: at most {studio_spec.max_subject_len} characters",
+            joined,
+        )
+        for colon_key in studio_spec.forbidden_colon_trailers:
+            self.assertIn(f"{colon_key.title()}:", joined)
+        for member in (CommitDialect.ANDROID_PLATFORM, CommitDialect.GENERIC):
+            spec = DIALECT_SPECS[member]
+            self.assertIn(
+                f"- {member.value}: preferred {spec.preferred_subject_len} characters "
+                f"(hard max {spec.max_subject_len})",
+                joined,
+            )
+        line_lens = {spec.max_line_len for spec in DIALECT_SPECS.values()}
+        self.assertEqual(len(line_lens), 1, msg=line_lens)
+        self.assertIn(f"wrapped at {next(iter(line_lens))} characters", joined)
+        for trailer in UNIVERSAL_FORBIDDEN_EQ_TRAILERS:
+            self.assertIn(f"'{trailer}='", joined)
+
+    def test_studio_bracket_verify_proposed_and_verify_amend_preserve_change_id(self):
+        cid = "Iabcdef0123456789abcdef0123456789abcdef01"
+        current_msg = (
+            "[Pairing] Initial bracket commit message before amend\n\n"
+            "Original body explanation.\n\n"
+            "Bug: 485291270\nTest: bazel test //tools/base/...\n"
+            f"Change-Id: {cid}\n"
+        )
+        amended_msg = (
+            "[Pairing] Updated bracket commit message with longer summary\n\n"
+            "Updated body explanation.\n\n"
+            "Bug: 485291270\nTest: bazel test //tools/base/...\n"
+            f"Change-Id: {cid}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            studio_repo = make_remote_git_dir(
+                Path(tmpdir) / "studio-main" / "tools" / "base",
+                "https://android.googlesource.com/platform/tools/base",
+            )
+            current_file = Path(tmpdir) / "current.txt"
+            proposed_file = Path(tmpdir) / "proposed.txt"
+            current_file.write_text(current_msg, encoding="utf-8")
+            proposed_file.write_text(amended_msg, encoding="utf-8")
+
+            with self.subTest(stage="verify_proposed_msg"):
+                res_prop = subprocess.run(
+                    [
+                        sys.executable, self.verify_proposed_msg_py,
+                        str(proposed_file), cid,
+                        "--current-file", str(current_file),
+                        "--cwd", str(studio_repo),
+                    ],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_prop.returncode, 0, msg=res_prop.stderr)
+
+            with self.subTest(stage="verify_amend"):
+                res_amend = subprocess.run(
+                    [
+                        sys.executable, self.verifier_py,
+                        "--current-file", str(current_file),
+                        "--proposed-file", str(proposed_file),
+                        "--msg", amended_msg,
+                        "--cwd", str(studio_repo),
+                    ],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_amend.returncode, 0, msg=res_amend.stderr)
+                self.assertIn("Commit amendment verification passed", res_amend.stdout)
 
 
 if __name__ == "__main__":

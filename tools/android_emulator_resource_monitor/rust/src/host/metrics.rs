@@ -11,7 +11,7 @@ const MS_PER_CORE_PERCENT_SEC: f64 = 10.0;
 const MILLIDEGREES_PER_DEGREE_C: f32 = 1000.0;
 const MAX_VALID_THERMAL_C: f32 = 150.0;
 
-pub fn parse_nvidia_smi(stdout: &str) -> (Option<f32>, Option<f32>) {
+pub(crate) fn parse_nvidia_smi(stdout: &str) -> (Option<f32>, Option<f32>) {
     if let Some(line) = stdout.lines().next() {
         let parts: Vec<&str> = line.split(',').collect();
         if parts.len() >= 2 {
@@ -23,7 +23,7 @@ pub fn parse_nvidia_smi(stdout: &str) -> (Option<f32>, Option<f32>) {
     (None, None)
 }
 
-pub fn parse_vmstat(stdout: &str) -> (u64, u64) {
+pub(crate) fn parse_vmstat(stdout: &str) -> (u64, u64) {
     let mut pgin = 0;
     let mut pgout = 0;
     for line in stdout.lines() {
@@ -36,7 +36,7 @@ pub fn parse_vmstat(stdout: &str) -> (u64, u64) {
     (pgin, pgout)
 }
 
-pub fn parse_vm_stat(stdout: &str) -> (u64, u64) {
+pub(crate) fn parse_vm_stat(stdout: &str) -> (u64, u64) {
     let mut pgin = 0;
     let mut pgout = 0;
     for line in stdout.lines() {

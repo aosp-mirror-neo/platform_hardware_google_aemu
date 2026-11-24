@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "skills": [
+    {
+      "upstream_kebab_dir": null,
+      "bundled_snake_dir": "state_scan",
+      "frontmatter_kebab_name": "state-scan",
+      "provenance_mode": "aemu_first_party_shared",
+      "bundle_sha256": "0bb2790d3439c13cdb6c4d9256e063e760b88d1e0d6762b052c72dd74cd27f9a",
+      "files": {
+        "skills/state_scan/SKILL.md": "25fb695e65f9bf34393a7f642e1001e5335d6bd8daaa9c1c9b7d157bba8dc739",
+        "skills/state_scan/references/delivery-and-contract.md": "c110d17bba90094876b0fd1a35765c2576a243ba9e4ed684680b475d2754956e"
+      }
+    }
+  ],
+  "native_skill_dirs": [],
+  "retired_skill_dirs": [],
+  "files": {
+    "agents/aemu-pstack-fast.md": "a714c89010b88c0d20b8bdd281626963405cc47d671bc2a41e6255735cdbb74f",
+    "agents/aemu-pstack-pro.md": "2a9a4967bf170528567b07a1064861b558a93bdc3588b281f0fc39889b0c3d54"
+  }
+}

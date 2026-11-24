@@ -243,7 +243,7 @@ class TidyFixCommand(Command[argparse.Namespace, Any]):
     def execute(
         self, args: argparse.Namespace, ctx: Optional[ExecutionContext] = None
     ) -> CommandResult:
-        res = handle_tidy_fix(args)
+        res = handle_tidy_fix(args, ctx=ctx)
         if isinstance(res, CommandResult):
             return res
         return CommandResult.success(action="tidy fix")

@@ -15,7 +15,7 @@
 """Central CLI dispatcher and non-exiting OutputRenderer for emu-dev-cli."""
 
 import argparse
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import inspect
 import json
 import logging
@@ -281,13 +281,18 @@ class CliDispatcher:
         args: argparse.Namespace,
         *,
         ctx: ExecutionContext | None = None,
+        cli_args: Sequence[str] = (),
     ) -> int:
         """Executes the command bound to `args` and returns a canonical integer exit code."""
         base_ctx = ctx or self._context or ExecutionContext.create_default()
+        enforce_flag = bool(
+            getattr(args, "enforce_formal_state_gate", False)
+        )
         active_ctx = base_ctx.with_flags(
             json_mode=bool(getattr(args, "json", base_ctx.config.json_mode)),
             verbose=bool(getattr(args, "verbose", base_ctx.config.verbose)),
             log_file=getattr(args, "log_file", base_ctx.config.log_file),
+            enforce_formal_state_gate=True if enforce_flag else None,
         )
         json_mode = active_ctx.config.json_mode
         step_name = str(getattr(args, "subcommand", None) or "cli")
@@ -302,6 +307,18 @@ class CliDispatcher:
 
         active_ctx.event_bus.publish(StepStarted(step_name=step_name))
         try:
+            raw_wf_args = getattr(args, "workflow_args", None)
+            pass_through: list[str] = [str(tok) for tok in cli_args]
+            if isinstance(raw_wf_args, Sequence) and not isinstance(
+                raw_wf_args, (str, bytes)
+            ):
+                pass_through.extend(str(tok) for tok in raw_wf_args)
+            active_ctx.actor_policy.validate_no_gate_bypass(
+                skip_review_swarm=bool(
+                    getattr(args, "skip_review_swarm", False)
+                ),
+                cli_args=pass_through,
+            )
             validated_args = command.validate(args, active_ctx)
             effective_args = (
                 validated_args if validated_args is not None else args

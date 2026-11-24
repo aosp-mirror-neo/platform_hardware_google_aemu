@@ -25,9 +25,11 @@ Before writing any new utility, helper, test server, parser, or socket wrapper i
 - **Actionable Error Messages (TotT 607)**: Every `absl::*Error` or `LOG(ERROR)` must state what operation failed, why (underlying OS/library error), the offending value (without leaking secrets), and an actionable next step, using specific canonical `absl::StatusCode` values.
 - **Code Complexity Discipline**: Prefer guard clauses (`< 3` nesting levels), small single-purpose functions, named constants/enums instead of magic literals, and unit tests that include non-ASCII Unicode path/string coverage (`"测试_🚀_é"`).
 
-## 4. Semantic Commit Messages & Gerrit Notification Safety
-- **Commit Message Format**: All commits must follow `emu-dev-cli workflow create-commit` / `amend-commit` Semantic Commit rules:
+## 4. Commit Message Dialects & Gerrit Notification Safety
+- **Emulator Repos (`hardware/generic/goldfish`, `hardware/google/aemu`, `external/qemu`)**: Follow `emu-dev-cli workflow create-commit` / `amend-commit` Semantic Commit rules:
   - Subject (`<= 50` chars): `<type>[optional scope]: <Description>` where `<type>` is one of `feat`, `fix`, `build`, `docs`, `chore`, `test`, `refactor`, `perf`, `style`, `<Description>` starts with a capital letter in imperative mood, and has no trailing period.
   - Blank line followed by a mandatory explanatory body (`<= 72` chars per line) explaining *what* and *why* (not just *how*).
-  - Required footers: `Bug: <id|N/A>`, `Test: <command>`, and `Change-Id: I...` (plus `BREAKING CHANGE: <description>` when applicable). Never include `Tag=` or `CONV=` tags.
+  - Required footers: `Bug: <id|N/A>`, `Test: <command>`, and `Change-Id: I...` (plus `BREAKING CHANGE: <description>` when applicable).
+- **Android Studio (`studio-main`: `tools/adt/idea`, `tools/base`, `tools/vendor/google`)**: Follow `STUDIO_BRACKET` rules (`[Feature] Summary` subject `<= 72` chars, body lines `<= 72` chars, `Bug:` + `Test:` footers, and no `Flag:` trailer).
+- **Universal Trailer Ban**: Never include `Tag=`, `TAG=`, or `CONV=` trailers in commit messages or CL descriptions.
 - **Gerrit Notification Guardrail (`b/567559614`)**: Every Gerrit comment, review, or vote mutation must scope notifications to `OWNER` (`--notify=OWNER` or `"notify": "OWNER"`). Prefer `emu-dev-cli gerrit` subcommands.

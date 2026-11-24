@@ -24,10 +24,12 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from typing import Any
 import unittest
 from unittest import mock
 
 from commands.harness import (
+    review_swarm,
     run_harness_hook,
     run_harness_install,
     run_harness_review_swarm,
@@ -39,6 +41,10 @@ from commands.harness.guardrails import (
 )
 from commands.harness.mcp_server import handle_mcp_jsonrpc_request, run_stdio_mcp_server
 from commands.harness.plugin_installer import install_harness_plugin
+from commands.harness.review_gate_v2 import (
+    resolve_manifest_commit_dialect,
+    run_deterministic_stage0,
+)
 from commands.harness.review_swarm import (
     REVIEW_SWARM_SPECIALISTS,
     build_specialist_prompts,
@@ -52,6 +58,12 @@ from commands.harness.review_targets import _decode_gerrit_patch
 from commands.harness.upload_guardrails import evaluate_upload_command
 from lib.gerrit_api import parse_cl_identifier as gerrit_parse_cl_identifier
 from lib.output import ensure_utf8_stdio
+from testlib.commit_fixtures import (
+    UNIVERSAL_FORBIDDEN_TRAILERS,
+    make_remote_git_dir,
+    pushd,
+    sample_restricted_codename,
+)
 
 REGEX_PIPE_STRESS_COUNT: int = 10000
 GIT_TEST_ENV = {
@@ -743,6 +755,1167 @@ class ReviewSwarmTest(unittest.TestCase):
         self.assertIsNotNone(blocked_verdict)
         self.assertFalse(blocked_verdict[0])  # type: ignore[index]
         self.assertIn("has 1 unresolved review-swarm finding(s)", blocked_verdict[1])  # type: ignore[index]
+
+    def test_gate_v2_commit_file_provider_reads_pinned_commit_snapshot(self) -> None:
+        from commands.harness.review_gate_v2 import (
+            build_enclosing_file_context,
+            run_deterministic_stage0,
+        )
+        from lib.commit_file_provider import GitBlobCommitFileProvider
+        from testlib.git_repo import TempGitRepo
+
+        with TempGitRepo(self.base_path / "gate_v2_sha_repo") as repo:
+            repo.write_file(
+                "BUILD.bazel",
+                'cc_library(name = "w", srcs = ["w.cc", "added_in_c2.cc"])\n',
+            )
+            repo.write_file("w.h", "struct W { int c1_测试_🚀_é = 1; };\n")
+            repo.write_file("w.cc", '#include "w.h"\n')
+            repo.git.add(["."], cwd=repo.path, check=True)
+            repo.git.commit("feat: c1\n\nBug: 1\nTest: unit\n", cwd=repo.path, check=True)
+            sha_c1 = repo.head_sha()
+
+            repo.write_file("added_in_c2.cc", "int ok = 1;\n")
+            repo.write_file("w.h", "struct W { int c2_only = 2; };\n")
+            repo.git.add(["."], cwd=repo.path, check=True)
+            repo.git.commit("feat: c2\n\nBug: 1\nTest: unit\n", cwd=repo.path, check=True)
+
+            provider = GitBlobCommitFileProvider(repo.path)
+            manifest_c1 = {
+                "repo_dir": str(repo.path),
+                "current_revision": sha_c1,
+                "commit_message": "feat: c1\n\nBug: 1\nTest: unit\n",
+                "diff_text": (
+                    "--- a/BUILD.bazel\n+++ b/BUILD.bazel\n@@ -1 +1 @@\n"
+                    '+cc_library(name = "w", srcs = ["w.cc", "added_in_c2.cc"])\n'
+                    "--- a/w.cc\n+++ b/w.cc\n@@ -1 +1 @@\n+#include \"w.h\"\n"
+                ),
+            }
+            stage0_c1 = run_deterministic_stage0(manifest_c1, commit_file_provider=provider)
+            self.assertTrue(
+                any("added_in_c2.cc" in f["message"] for f in stage0_c1[0]["findings"])
+            )
+            ctx_c1 = build_enclosing_file_context(manifest_c1, commit_file_provider=provider)
+            self.assertIn("c1_测试_🚀_é", ctx_c1)
+            self.assertNotIn("c2_only", ctx_c1)
+
+    def test_gate_v2_overflow_candidates_retained_as_blocking(self) -> None:
+        from commands.harness.review_gate_v2 import (
+            MAX_VERIFIER_CANDIDATES,
+            apply_verifier_to_specialist_outputs,
+            index_specialist_output_candidates,
+        )
+
+        findings = [
+            {
+                "file": "w.cc",
+                "line": i + 1,
+                "category": "concurrency",
+                "severity": "blocking",
+                "message": f"f{i}",
+                "suggested_fix": "fix",
+            }
+            for i in range(MAX_VERIFIER_CANDIDATES + 2)
+        ]
+        outputs = [{"specialist": "concurrency-and-safety-auditor", "findings": findings}]
+        indexed = index_specialist_output_candidates(outputs)
+        self.assertEqual(len(indexed), MAX_VERIFIER_CANDIDATES)
+        verified = apply_verifier_to_specialist_outputs(
+            outputs,
+            {
+                "decisions": [
+                    {"candidate_index": 0, "action": "drop", "reason": "fp"},
+                    {
+                        "candidate_index": MAX_VERIFIER_CANDIDATES,
+                        "action": "drop",
+                        "reason": "overflow",
+                    },
+                ]
+            },
+            indexed_candidates=indexed,
+        )
+        remaining_lines = [f["line"] for f in verified[0]["findings"]]
+        self.assertNotIn(1, remaining_lines)
+        self.assertIn(MAX_VERIFIER_CANDIDATES + 1, remaining_lines)
+        self.assertIn(MAX_VERIFIER_CANDIDATES + 2, remaining_lines)
+
+    def test_sibling_policy_hoisted_func_and_push_options_blocked(self) -> None:
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        _, repo_dir = self._create_multi_project_repo_fixture()
+        cache_root = self.base_path / "sibling_policy_cache"
+        self._seed_clean_head_review_cache(repo_dir, cache_root)
+        human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN,
+            can_mutate_remote=False,
+            state_gate_mode=StateGateMode.ADVISORY,
+        )
+        hoisted = (
+            f'f() {{ git -C "{repo_dir}" push goog HEAD:refs/for/studio-main; }}; '
+            f'git -C "{repo_dir}" commit --amend --no-edit && f'
+        )
+        v_hoist = evaluate_upload_command(
+            hoisted, review_swarm_cache_root=cache_root, actor_policy=human
+        )
+        self.assertIsNotNone(v_hoist)
+        self.assertFalse(v_hoist[0])  # type: ignore[index]
+        self.assertIn("Cannot chain a HEAD-mutating command", v_hoist[1])  # type: ignore[index]
+
+        bad_opt = f'git -C "{repo_dir}" push goog HEAD:refs/for/studio-main%ready'
+        v_opt = evaluate_upload_command(
+            bad_opt, review_swarm_cache_root=cache_root, actor_policy=human
+        )
+        self.assertIsNotNone(v_opt)
+        self.assertFalse(v_opt[0])  # type: ignore[index]
+
+    def test_upload_gate_blocks_git_dir_multiproject_shortcircuit_and_printf_v(
+        self,
+    ) -> None:
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        ws_root, audited_proj = self._create_multi_project_repo_fixture()
+        unaudited_proj = ws_root / "prebuilts" / "clean_proj"
+        (unaudited_proj / "Unaudited.kt").write_text("class Unaudited\n", encoding="utf-8")
+        subprocess.run(["git", "add", "Unaudited.kt"], cwd=str(unaudited_proj), check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "commit",
+                "-m",
+                "feat(proj): Add unaudited code\n\nBody.\n\nBug: 1\nTest: unit\nChange-Id: I7777777777abcdef1234567890abcdef12345678",
+            ],
+            cwd=str(unaudited_proj),
+            env=GIT_TEST_ENV,
+            check=True,
+            capture_output=True,
+        )
+        cache_root = self.base_path / "bypass_regressions_cache"
+        self._seed_clean_head_review_cache(audited_proj, cache_root)
+        human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN,
+            can_mutate_remote=False,
+            state_gate_mode=StateGateMode.ADVISORY,
+        )
+        auto_enf = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            can_mutate_remote=True,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+
+        # #16: `--git-dir` / `GIT_DIR` targeting unaudited project fails closed.
+        for cmd in (
+            f'git --git-dir="{unaudited_proj / ".git"}" push goog HEAD:refs/for/studio-main',
+            f'GIT_DIR="{unaudited_proj / ".git"}" git push goog HEAD:refs/for/studio-main',
+        ):
+            v = evaluate_upload_command(
+                cmd, review_swarm_cache_root=cache_root,
+                default_cwd=audited_proj, actor_policy=human,
+            )
+            self.assertIsNotNone(v, msg=cmd)
+            self.assertFalse(v[0], msg=cmd)  # type: ignore[index]
+
+        # #17: Multi-project & unresolvable project args fail closed.
+        for cmd in (
+            f'repo upload --cbr -y "{audited_proj}" "{unaudited_proj}"',
+            "repo upload --cbr -y platform/hardware/generic/goldfish",
+        ):
+            v = evaluate_upload_command(
+                cmd, review_swarm_cache_root=cache_root,
+                default_cwd=audited_proj, actor_policy=human,
+            )
+            self.assertIsNotNone(v, msg=cmd)
+            self.assertFalse(v[0], msg=cmd)  # type: ignore[index]
+
+        # #18: Short-circuited `||` / `&&` `cd /d` taints cwd.
+        v_sc = evaluate_upload_command(
+            f'true || cd /d "{audited_proj}"; git push goog HEAD:refs/for/studio-main',
+            review_swarm_cache_root=cache_root,
+            default_cwd=unaudited_proj,
+            actor_policy=human,
+        )
+        self.assertIsNotNone(v_sc)
+        self.assertFalse(v_sc[0])  # type: ignore[index]
+
+        # #19: Dynamic args on `emu-dev-cli gerrit upload` fail closed under ENFORCE.
+        v_dyn = evaluate_upload_command(
+            f'emu-dev-cli gerrit upload --repo "{audited_proj}" -o "$OPT"',
+            review_swarm_cache_root=cache_root,
+            default_cwd=audited_proj,
+            actor_policy=auto_enf,
+        )
+        self.assertIsNotNone(v_dyn)
+        self.assertFalse(v_dyn[0])  # type: ignore[index]
+
+        # #20: `printf -v` sibling rejected; safe `printf -- "-v"` allowed.
+        v_pf = evaluate_upload_command(
+            f'printf -v GIT_SSH_COMMAND %s evil && git -C "{audited_proj}" push goog HEAD:refs/for/studio-main',
+            review_swarm_cache_root=cache_root,
+            default_cwd=audited_proj,
+            actor_policy=human,
+        )
+        self.assertIsNotNone(v_pf)
+        self.assertFalse(v_pf[0])  # type: ignore[index]
+        ok_pf = evaluate_upload_command(
+            f'printf -- "-v" && git -C "{audited_proj}" push goog HEAD:refs/for/studio-main',
+            review_swarm_cache_root=cache_root,
+            default_cwd=audited_proj,
+            actor_policy=human,
+        )
+        self.assertTrue(ok_pf and ok_pf[0], msg=str(ok_pf))
+
+    @staticmethod
+    def _stage0_commit_findings(commit_message: str, *, dialect: str) -> list[dict]:
+        outputs = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": dialect,
+            "commit_message": commit_message,
+            "changed_files": [],
+            "file_patches": {},
+        })
+        return [
+            finding
+            for entry in outputs
+            for finding in entry.get("findings", [])
+        ]
+
+    def test_stage0_blocks_flag_trailer_in_studio_bracket(self) -> None:
+        studio_flag_msg = (
+            "[Pairing] Allow longer bracket summary in Studio repository\n\n"
+            "Describe pairing update.\n\n"
+            "Bug: 485291270\n"
+            "Test: bazel test //tools/base/...\n"
+            "Flag: EXEMPT bugfix\n"
+        )
+        findings = self._stage0_commit_findings(studio_flag_msg, dialect="studio_bracket")
+        flag_hits = [f for f in findings if f.get("code") == "FORBIDDEN_COLON_TRAILER"]
+        self.assertTrue(flag_hits, msg=findings)
+        self.assertEqual(flag_hits[0]["severity"], "blocking")
+        self.assertIn("Flag:", flag_hits[0]["message"])
+
+    def test_stage0_blocks_restricted_codename_in_platform_dialect(self) -> None:
+        codename = sample_restricted_codename()
+        findings = self._stage0_commit_findings(
+            f"[XR] Route {codename} bridge\n\nBody.\n\nBug: 1\nTest: unit\n",
+            dialect="android_platform",
+        )
+        self.assertTrue(
+            any(f.get("severity") == "blocking" for f in findings),
+            msg=findings,
+        )
+
+    def test_stage0_blocks_universal_forbidden_trailers_across_dialects(self) -> None:
+        for trailer in UNIVERSAL_FORBIDDEN_TRAILERS:
+            for dialect in ("aemu_semantic", "studio_bracket", "android_platform"):
+                with self.subTest(dialect=dialect, trailer=trailer):
+                    base = (
+                        "feat: Short title\n\nBody.\n\nBug: 1\nTest: unit\n"
+                        if dialect == "aemu_semantic"
+                        else "[Tag] Short title\n\nBody.\n\nBug: 1\nTest: unit\n"
+                    )
+                    hits = self._stage0_commit_findings(
+                        f"{base}{trailer}\n", dialect=dialect
+                    )
+                    self.assertTrue(
+                        any(f.get("severity") == "blocking" for f in hits),
+                        msg=f"{dialect} failed to block {trailer}: {hits}",
+                    )
+
+    def test_resolve_manifest_commit_dialect_uses_live_cwd_for_git_commit(self) -> None:
+        studio_repo = make_remote_git_dir(
+            self.base_path / "studio-main" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        studio_flag_msg = (
+            "[Pairing] Allow longer bracket summary in Studio repository\n\n"
+            "Describe pairing update.\n\n"
+            "Bug: 485291270\n"
+            "Test: bazel test //tools/base/...\n"
+            "Flag: EXEMPT bugfix\n"
+        )
+        with pushd(studio_repo):
+            resolved_spec = resolve_manifest_commit_dialect(
+                {"target_type": "git_commit", "project": "base"}, repo_dir="."
+            )
+            self.assertEqual(resolved_spec.dialect.value, "studio_bracket")
+            stage0 = run_deterministic_stage0(
+                {
+                    "target_type": "git_commit",
+                    "commit_message": studio_flag_msg,
+                    "changed_files": [],
+                    "file_patches": {},
+                },
+                repo_dir=".",
+            )
+            blocking = [
+                f
+                for entry in stage0
+                for f in entry.get("findings", [])
+                if f.get("severity") == "blocking"
+            ]
+            self.assertTrue(any("Flag:" in f.get("message", "") for f in blocking), msg=stage0)
+
+    def test_resolve_manifest_commit_dialect_isolates_remote_gerrit_cl_from_cwd(self) -> None:
+        studio_repo = make_remote_git_dir(
+            self.base_path / "studio-main" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        with pushd(studio_repo):
+            for default_dir in (".", "./", ".\\", ".//", "./.", ".\\."):
+                with self.subTest(repo_dir=default_dir):
+                    remote_spec = resolve_manifest_commit_dialect(
+                        {
+                            "target_type": "gerrit_cl",
+                            "project": "vendor/partner/unlisted",
+                        },
+                        repo_dir=default_dir,
+                    )
+                    self.assertEqual(remote_spec.dialect.value, "aemu_semantic")
+            explicit_spec = resolve_manifest_commit_dialect({
+                "target_type": "gerrit_cl",
+                "project": "vendor/partner/unlisted",
+                "repo_dir": str(studio_repo),
+            })
+            self.assertEqual(explicit_spec.dialect.value, "studio_bracket")
+
+            from commands.harness import review_gate_v2
+
+            for rooted in ("/.", "/./"):
+                with self.subTest(rooted_repo_dir=rooted):
+                    with mock.patch(
+                        "commands.harness.review_gate_v2.resolve_dialect_input",
+                        wraps=review_gate_v2.resolve_dialect_input,
+                    ) as spy:
+                        resolve_manifest_commit_dialect(
+                            {
+                                "target_type": "gerrit_cl",
+                                "project": "vendor/partner/unlisted",
+                            },
+                            repo_dir=rooted,
+                        )
+                        self.assertEqual(spy.call_args.kwargs["repo_root"], rooted)
+
+    def test_resolve_manifest_commit_dialect_blank_override_and_invalid_type(self) -> None:
+        ws_spec = resolve_manifest_commit_dialect({
+            "commit_dialect": "   ",
+            "dialect": "studio_bracket",
+        })
+        self.assertEqual(ws_spec.dialect.value, "studio_bracket")
+        with self.assertRaises(TypeError):
+            resolve_manifest_commit_dialect({"commit_dialect": 123})
+        with self.assertRaises(ValueError):
+            resolve_manifest_commit_dialect({
+                "target_type": "gerrit_cl",
+                "repo_dir": "~nosuchuser_999",
+            })
+
+    def test_resolve_manifest_commit_dialect_ignores_folder_basename_and_branch(self) -> None:
+        aemu_repo = make_remote_git_dir(
+            self.base_path / "system",
+            "sso://googleplex-android/platform/hardware/google/aemu",
+            branch="studio-main",
+        )
+        aemu_spec = resolve_manifest_commit_dialect(
+            {"target_type": "git_commit", "project": "system", "branch": "studio-main"},
+            repo_dir=str(aemu_repo),
+        )
+        self.assertEqual(aemu_spec.dialect.value, "aemu_semantic")
+
+    def test_auditor_prompt_embeds_resolved_dialect_guidance_and_template_export(self) -> None:
+        studio_repo = make_remote_git_dir(
+            self.base_path / "studio-main" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        prompts_studio = build_specialist_prompts({
+            "target_type": "gerrit_cl",
+            "target_id": "ag/1",
+            "project": "platform/tools/base",
+            "branch": "studio-main",
+            "repo_dir": str(studio_repo),
+            "commit_message": "[UI] Fix layout\n\nBody.\n\nBug: 1\nTest: unit\n",
+            "changed_files": ["Foo.kt"],
+            "file_patches": {},
+        })
+        auditor_prompt = next(
+            p["prompt"] for p in prompts_studio if p["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("studio_bracket", auditor_prompt)
+        self.assertIn("Flag:", auditor_prompt)
+        self.assertIn("WORKFLOW_SCRIPT_TEMPLATE", review_swarm.__all__)
+        self.assertIn("REVIEW_SWARM_SUBDIR", review_swarm.__all__)
+        self.assertFalse(hasattr(review_swarm, "load_iteration_history"))
+        self.assertFalse(hasattr(review_swarm, "load_recent_swarm_metrics"))
+
+        from commands.harness import review_gate_v2, review_swarm_template
+        from commands.harness.review_swarm import format_commit_auditor_guidance
+        from lib.commit_dialects import (
+            CommitDialect,
+            DIALECT_SPECS,
+            DialectSpec,
+            UNIVERSAL_FORBIDDEN_EQ_TRAILERS,
+        )
+
+        self.assertFalse(hasattr(review_gate_v2, "format_commit_auditor_guidance"))
+        self.assertIs(
+            format_commit_auditor_guidance,
+            review_swarm_template.format_commit_auditor_guidance,
+        )
+        self.assertIn("format_commit_auditor_guidance", review_swarm.__all__)
+        self.assertIn("format_commit_auditor_guidance", review_swarm_template.__all__)
+        self.assertIn("COMMIT_AUDITOR_FOCUS", review_swarm_template.__all__)
+
+        commit_spec = next(
+            s for s in review_swarm.REVIEW_SWARM_SPECIALISTS
+            if s["name"] == "commit-and-bug-auditor"
+        )
+        self.assertEqual(
+            commit_spec["focus"], review_swarm_template.COMMIT_AUDITOR_FOCUS
+        )
+        for member in CommitDialect:
+            self.assertIn(f"`{member.value}`", commit_spec["focus"])
+        for colon_key in DIALECT_SPECS[CommitDialect.STUDIO_BRACKET].forbidden_colon_trailers:
+            self.assertIn(f"`{colon_key.title()}:`", commit_spec["focus"])
+        for trailer in UNIVERSAL_FORBIDDEN_EQ_TRAILERS:
+            self.assertIn(f"`{trailer}=`", commit_spec["focus"])
+            # Concatenated prompt emits each universal forbidden trailer once.
+            self.assertEqual(auditor_prompt.count(f"`{trailer}=`"), 1, msg=trailer)
+
+        base_spec = DIALECT_SPECS[CommitDialect.GENERIC]
+        for trailers in (
+            frozenset({"CUSTOM_TAG"}),
+            UNIVERSAL_FORBIDDEN_EQ_TRAILERS | {"CUSTOM_TAG"},
+        ):
+            custom_spec = DialectSpec(
+                dialect=base_spec.dialect,
+                display_name="Custom",
+                subject_format="freeform",
+                preferred_subject_len=50,
+                max_subject_len=72,
+                max_line_len=72,
+                forbidden_trailers=trailers,
+            )
+            guidance = format_commit_auditor_guidance(custom_spec)
+            self.assertIn("`CUSTOM_TAG=`", guidance)
+            self.assertNotIn("`TAG=`", guidance)
+        default_guidance = format_commit_auditor_guidance(
+            DIALECT_SPECS[CommitDialect.STUDIO_BRACKET]
+        )
+        for trailer in UNIVERSAL_FORBIDDEN_EQ_TRAILERS:
+            self.assertNotIn(f"`{trailer}=`", default_guidance)
+
+        # Custom semantic DialectSpec with default/empty or blank allowed_types falls
+        # back to ALLOWED_SEMANTIC_TYPES (matching semantic_pattern_for_spec).
+        from lib.commit_dialects import ALLOWED_SEMANTIC_TYPES
+
+        expected_types = "|".join(ALLOWED_SEMANTIC_TYPES)
+        for raw_types in ((), ("  ", "")):
+            with self.subTest(allowed_types=raw_types):
+                sem_spec = DialectSpec(
+                    dialect=CommitDialect.AEMU_SEMANTIC,
+                    display_name="Custom Semantic",
+                    subject_format="semantic",
+                    preferred_subject_len=50,
+                    max_subject_len=50,
+                    max_line_len=72,
+                    allowed_types=raw_types,
+                )
+                sem_guidance = format_commit_auditor_guidance(sem_spec)
+                self.assertIn(f"(allowed types: {expected_types})", sem_guidance)
+
+    def test_prepare_review_swarm_bundle_persists_repo_dir_consistently(self) -> None:
+        studio_repo = make_remote_git_dir(
+            self.base_path / "bundle_studio" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        out_dir = self.base_path / "swarm_bundle_out"
+        cache_root = self.base_path / "swarm_cache_root"
+        preloaded = {
+            "target_type": "git_commit",
+            "target_id": "deadbeef1234",
+            "project": "base",
+            "branch": "studio-main",
+            "subject": "[Pairing] Allow sixty character studio bracket subject title",
+            "commit_message": (
+                "[Pairing] Allow sixty character studio bracket subject title\n\n"
+                "Provide pairing fix details.\n\n"
+                "Bug: 485291270\nTest: bazel test //tools/base/...\n"
+            ),
+            "files": ["Foo.kt"],
+            "changed_files": ["Foo.kt"],
+            "changed_lines_by_file": {"Foo.kt": [1, 2, 3]},
+            "file_patches": {"Foo.kt": "@@ -1,0 +1,3 @@\n+val a = 1\n+val b = 2\n+val c = 3\n"},
+            "diff_text": "diff --git a/Foo.kt b/Foo.kt\n+val a = 1\n",
+            "bug_ids": ["485291270"],
+        }
+        bundle = prepare_review_swarm_bundle(
+            preloaded_target=preloaded,
+            repo_dir=studio_repo,
+            output_dir=out_dir,
+            cache_root=cache_root,
+            force_full=True,
+        )
+        self.assertNotEqual(bundle["risk_tier"], "stage0_blocked")
+        manifest_doc = json.loads(Path(bundle["manifest_path"]).read_text(encoding="utf-8"))
+        self.assertEqual(manifest_doc.get("repo_dir"), str(studio_repo.resolve()))
+        briefs = json.loads(Path(bundle["swarm_briefs_path"]).read_text(encoding="utf-8"))
+        auditor = next(b for b in briefs if b["name"] == "commit-and-bug-auditor")
+        self.assertIn("studio_bracket", auditor["brief"])
+        self.assertIn("Flag:", auditor["brief"])
+        self.assertIsInstance(review_swarm.WORKFLOW_SCRIPT_TEMPLATE, str)
+
+    def test_stage0_multiple_commit_findings_survive_aggregation(self) -> None:
+        # Subject too long + non-semantic + trailing period, missing body/Bug/Test footers.
+        bad_msg = "wip too long " + "x" * 50 + "."
+        stage0_outputs = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": "aemu_semantic",
+            "commit_message": bad_msg,
+            "changed_files": [],
+            "file_patches": {},
+        })
+        raw_codes = {f["code"] for f in stage0_outputs[0]["findings"]}
+        self.assertGreaterEqual(len(raw_codes), 5, msg=stage0_outputs)
+        agg = filter_and_aggregate_findings(stage0_outputs, {})
+        self.assertEqual(agg["dropped_duplicates"], 0)
+        self.assertEqual(agg["total_findings"], len(stage0_outputs[0]["findings"]))
+        kept_codes = {f["code"] for f in agg["findings"]}
+        self.assertEqual(kept_codes, raw_codes)
+        commit_comments = agg["gerrit_review_payload"]["comments"]["/COMMIT_MSG"]
+        self.assertEqual(len(commit_comments), len(raw_codes))
+        for finding in stage0_outputs[0]["findings"]:
+            self.assertIn(finding["message"], agg["markdown_report"])
+
+        # Co-located blocking defects on the exact same commit line must both survive.
+        codename = sample_restricted_codename()
+        colocated_msg = (
+            "[XR] Route link cleanly\n\n"
+            "Describe update cleanly.\n\n"
+            f"TAG={codename}\n"
+            "Bug: 123\n"
+            "Test: unit\n"
+        )
+        colocated_outputs = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": "android_platform",
+            "commit_message": colocated_msg,
+            "changed_files": [],
+            "file_patches": {},
+        })
+        colocated_agg = filter_and_aggregate_findings(colocated_outputs, {})
+        colocated_codes = {f["code"] for f in colocated_agg["findings"]}
+        self.assertEqual(colocated_codes, {"FORBIDDEN_TRAILER", "BANNED_CODENAME"})
+        self.assertEqual(len({f["line"] for f in colocated_agg["findings"]}), 1)
+        self.assertEqual(colocated_agg["blocking_count"], 2)
+        self.assertEqual(colocated_agg["dropped_duplicates"], 0)
+        self.assertTrue(
+            all(
+                c["unresolved"]
+                for c in colocated_agg["gerrit_review_payload"]["comments"]["/COMMIT_MSG"]
+            )
+        )
+
+        # Duplicate findings with the same (file, line, category, code) still collapse,
+        # preserving the higher severity entry.
+        dup_agg = filter_and_aggregate_findings(
+            [
+                {
+                    "specialist": "stage0-deterministic",
+                    "findings": [
+                        {
+                            "file": "COMMIT_MSG",
+                            "line": 5,
+                            "category": "commit",
+                            "code": "FORBIDDEN_TRAILER",
+                            "severity": "warning",
+                            "message": "Lower severity duplicate.",
+                            "suggested_fix": "Remove trailer.",
+                        },
+                        {
+                            "file": "COMMIT_MSG",
+                            "line": 5,
+                            "category": "commit",
+                            "code": "FORBIDDEN_TRAILER",
+                            "severity": "blocking",
+                            "message": "Blocking duplicate wins.",
+                            "suggested_fix": "Remove trailer.",
+                        },
+                    ],
+                }
+            ],
+            {},
+        )
+        self.assertEqual(dup_agg["total_findings"], 1)
+        self.assertEqual(dup_agg["dropped_duplicates"], 1)
+        self.assertEqual(dup_agg["findings"][0]["severity"], "blocking")
+        self.assertEqual(dup_agg["findings"][0]["code"], "FORBIDDEN_TRAILER")
+
+    def test_format_commit_auditor_guidance_matches_dialect_specs(self) -> None:
+        from commands.harness.review_swarm import format_commit_auditor_guidance
+        from lib.commit_dialects import CommitDialect, DIALECT_SPECS
+
+        platform_text = format_commit_auditor_guidance(
+            DIALECT_SPECS[CommitDialect.ANDROID_PLATFORM]
+        )
+        self.assertIn("`[Subsystem] <Summary>`", platform_text)
+        self.assertNotIn("`[Feature] <Summary>`", platform_text)
+        self.assertIn("go/xr-banned-word", platform_text)
+
+        studio_text = format_commit_auditor_guidance(
+            DIALECT_SPECS[CommitDialect.STUDIO_BRACKET]
+        )
+        self.assertIn("`[Feature] <Summary>`", studio_text)
+        self.assertIn("`Flag:`", studio_text)
+
+        generic_text = format_commit_auditor_guidance(
+            DIALECT_SPECS[CommitDialect.GENERIC]
+        )
+        self.assertIn("freeform summary line", generic_text)
+        self.assertIn("optional body / `Bug:` / `Test:`", generic_text)
+        self.assertIn("leading capitalization optional", generic_text)
+
+        prompts = build_specialist_prompts({
+            "target_type": "git_commit",
+            "target_id": "abc123",
+            "project": "platform/frameworks/base",
+            "branch": "main",
+            "commit_dialect": "android_platform",
+            "commit_message": "[XR] Sync state\n\nBody.\n\nBug: 1\nTest: unit\n",
+            "changed_files": ["Foo.cpp"],
+            "changed_lines_by_file": {"Foo.cpp": [1]},
+            "diff_text": "",
+        })
+        auditor = next(
+            p["prompt"] for p in prompts if p["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("`[Subsystem] <Summary>`", auditor)
+        self.assertNotIn("`[Feature] <Summary>`", auditor)
+
+        import dataclasses
+        from commands.harness.review_swarm_template import format_commit_auditor_guidance
+        from lib.commit_dialects import CommitDialect, DIALECT_SPECS, UNIVERSAL_FORBIDDEN_EQ_TRAILERS
+
+        blank_trailer_spec = dataclasses.replace(
+            DIALECT_SPECS[CommitDialect.AEMU_SEMANTIC],
+            forbidden_trailers=UNIVERSAL_FORBIDDEN_EQ_TRAILERS | {"   "},
+            forbidden_colon_trailers=frozenset({"   "}),
+        )
+        blank_guidance = format_commit_auditor_guidance(blank_trailer_spec)
+        self.assertNotIn("forbid  trailer", blank_guidance)
+        self.assertNotIn("Also reject", blank_guidance)
+
+    def test_review_swarm_repo_dir_coercion_and_remote_cl_cwd_isolation(self) -> None:
+        studio_repo = make_remote_git_dir(
+            self.base_path / "spaced_parent " / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        # Non-string manifest repo_dir is ignored (never stringified to "123").
+        prompts = build_specialist_prompts(
+            {
+                "target_type": "gerrit_cl",
+                "target_id": "42",
+                "project": "vendor/unknown",
+                "branch": "main",
+                "repo_dir": 123,
+                "commit_message": "[UI] Fix layout\n\nBody.\n\nBug: 1\nTest: unit\n",
+                "changed_files": ["Foo.kt"],
+                "changed_lines_by_file": {"Foo.kt": [1]},
+                "diff_text": "",
+            },
+            repo_dir=studio_repo,
+        )
+        auditor_prompt = next(
+            p["prompt"] for p in prompts if p["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("`studio_bracket`", auditor_prompt)
+
+        # Remote gerrit_cl bundle with repo_dir=Path(".") must not persist ".".
+        out_dir = self.base_path / "remote_cl_bundle_out"
+        cache_root = self.base_path / "remote_cl_cache_root"
+        preloaded = {
+            "target_type": "gerrit_cl",
+            "target_id": "42",
+            "current_revision": "rev1",
+            "project": "vendor/unknown",
+            "branch": "main",
+            "subject": "feat: Add helper",
+            "commit_message": "feat: Add helper\n\nExplain why.\n\nBug: 1\nTest: unit\n",
+            "files": ["Foo.cpp"],
+            "changed_files": ["Foo.cpp"],
+            "changed_lines_by_file": {"Foo.cpp": [1]},
+            "diff_text": "diff --git a/Foo.cpp b/Foo.cpp\n+int x = 1;\n",
+            "bug_ids": ["1"],
+        }
+        bundle = prepare_review_swarm_bundle(
+            preloaded_target=preloaded,
+            repo_dir=Path("."),
+            output_dir=out_dir,
+            cache_root=cache_root,
+            force_full=True,
+        )
+        manifest_doc = json.loads(Path(bundle["manifest_path"]).read_text(encoding="utf-8"))
+        self.assertNotIn("repo_dir", manifest_doc)
+
+        # PathLike trailing whitespace is preserved through resolution and serialization.
+        trailing_repo = make_remote_git_dir(
+            self.base_path / "studio_spaced ",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        out_ws = self.base_path / "remote_ws_out"
+        ws_bundle = prepare_review_swarm_bundle(
+            preloaded_target=dict(preloaded, target_id="43"),
+            repo_dir=trailing_repo,
+            output_dir=out_ws,
+            cache_root=cache_root,
+            force_full=True,
+        )
+        ws_manifest = json.loads(
+            Path(ws_bundle["manifest_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(
+            ws_manifest.get("repo_dir"), os.fspath(trailing_repo.resolve())
+        )
+        ws_briefs = json.loads(
+            Path(ws_bundle["swarm_briefs_path"]).read_text(encoding="utf-8")
+        )
+        ws_auditor = next(
+            b for b in ws_briefs if b["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("`studio_bracket`", ws_auditor["brief"])
+
+        # Reloaded JSON manifest (`repo_dir` is `str`) must preserve trailing space.
+        self.assertIsInstance(ws_manifest["repo_dir"], str)
+        self.assertTrue(ws_manifest["repo_dir"].endswith(" "))
+        self.assertEqual(
+            resolve_manifest_commit_dialect(ws_manifest).dialect.value,
+            "studio_bracket",
+        )
+        reloaded_prompts = build_specialist_prompts(ws_manifest)
+        reloaded_auditor = next(
+            p["prompt"] for p in reloaded_prompts if p["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("`studio_bracket`", reloaded_auditor)
+        reloaded_stage0 = run_deterministic_stage0({
+            **ws_manifest,
+            "commit_message": (
+                "[UI] Fix layout\n\nBody.\n\nBug: 1\nTest: unit\nFlag: EXEMPT\n"
+            ),
+        })
+        self.assertTrue(
+            any(
+                "Flag:" in f.get("message", "")
+                for entry in reloaded_stage0
+                for f in entry.get("findings", [])
+            ),
+            msg=reloaded_stage0,
+        )
+
+        # Preloaded non-cwd PathLike in `target_manifest["repo_dir"]` is also preserved.
+        ws_prompts = build_specialist_prompts({
+            **preloaded,
+            "repo_dir": trailing_repo,
+        })
+        ws_prompt = next(
+            p["prompt"] for p in ws_prompts if p["name"] == "commit-and-bug-auditor"
+        )
+        self.assertIn("`studio_bracket`", ws_prompt)
+
+        # Blank PathLike and blank str in `target_manifest["repo_dir"]` both drop cleanly.
+        for label, blank_val in (("pathlike", Path("   ")), ("str", "   ")):
+            with self.subTest(blank_repo_dir=label):
+                blank_out = self.base_path / f"blank_{label}_out"
+                blank_bundle = prepare_review_swarm_bundle(
+                    preloaded_target=dict(
+                        preloaded, target_id=f"44_{label}", repo_dir=blank_val
+                    ),
+                    output_dir=blank_out,
+                    cache_root=cache_root,
+                    force_full=True,
+                )
+                blank_manifest = json.loads(
+                    Path(blank_bundle["manifest_path"]).read_text(encoding="utf-8")
+                )
+                self.assertNotIn("repo_dir", blank_manifest)
+
+    def test_prepare_review_swarm_bundle_anchors_relative_repo_dir_for_later_cwd(
+        self,
+    ) -> None:
+        studio_base = make_remote_git_dir(
+            self.base_path / "rel_studio" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        sibling_dir = self.base_path / "rel_studio" / "tools" / "other"
+        unrelated_cwd = self.base_path / "unrelated_cwd"
+        sibling_dir.mkdir(parents=True)
+        unrelated_cwd.mkdir(parents=True)
+        cache_root = self.base_path / "rel_swarm_cache"
+        base_remote = {
+            "target_type": "gerrit_cl",
+            "target_id": "55",
+            "current_revision": "rev1",
+            "project": "vendor/unknown",
+            "branch": "main",
+            "subject": "[UI] Fix layout",
+            "commit_message": (
+                "[UI] Fix layout\n\nExplain why.\n\nBug: 1\nTest: unit\n"
+            ),
+            "files": ["Foo.kt"],
+            "changed_files": ["Foo.kt"],
+            "changed_lines_by_file": {"Foo.kt": [1]},
+            "diff_text": "diff --git a/Foo.kt b/Foo.kt\n+val x = 1\n",
+            "bug_ids": ["1"],
+        }
+
+        cases = (
+            ("arg_str", base_remote, "../base"),
+            ("arg_path", base_remote, Path("../base")),
+            ("manifest_str", {**base_remote, "repo_dir": "../base"}, None),
+            ("manifest_path", {**base_remote, "repo_dir": Path("../base")}, None),
+        )
+        for label, preloaded, repo_arg in cases:
+            with self.subTest(case=label):
+                out_dir = self.base_path / f"rel_out_{label}"
+                with pushd(sibling_dir):
+                    bundle = prepare_review_swarm_bundle(
+                        preloaded_target=dict(preloaded, target_id=f"55_{label}"),
+                        repo_dir=repo_arg,
+                        output_dir=out_dir,
+                        cache_root=cache_root,
+                        force_full=True,
+                    )
+                manifest_doc = json.loads(
+                    Path(bundle["manifest_path"]).read_text(encoding="utf-8")
+                )
+                persisted = manifest_doc.get("repo_dir")
+                self.assertIsInstance(persisted, str)
+                self.assertTrue(Path(persisted).is_absolute(), msg=persisted)
+                self.assertEqual(persisted, os.fspath(studio_base.resolve()))
+
+                # Simulated later workflow execution from an unrelated CWD.
+                with pushd(unrelated_cwd):
+                    self.assertEqual(
+                        resolve_manifest_commit_dialect(manifest_doc).dialect.value,
+                        "studio_bracket",
+                    )
+                    reloaded_prompts = build_specialist_prompts(manifest_doc)
+                    auditor = next(
+                        p["prompt"]
+                        for p in reloaded_prompts
+                        if p["name"] == "commit-and-bug-auditor"
+                    )
+                    self.assertIn("`studio_bracket`", auditor)
+
+        # Remote gerrit_cl with current-dir relative forms must stay isolated.
+        for label, cur_form in (("dot_str", "."), ("dotslash_str", "./"), ("dot_path", Path("."))):
+            with self.subTest(isolated=label):
+                out_iso = self.base_path / f"rel_iso_{label}"
+                with pushd(studio_base):
+                    bundle = prepare_review_swarm_bundle(
+                        preloaded_target=dict(base_remote, target_id=f"56_{label}"),
+                        repo_dir=cur_form,
+                        output_dir=out_iso,
+                        cache_root=cache_root,
+                        force_full=True,
+                    )
+                iso_doc = json.loads(
+                    Path(bundle["manifest_path"]).read_text(encoding="utf-8")
+                )
+                self.assertNotIn("repo_dir", iso_doc)
+
+        # Traversing `..` across a symlink resolves `link/../base` to the real target dir.
+        adt_dir = self.base_path / "rel_studio" / "tools" / "adt"
+        adt_dir.mkdir(parents=True)
+        run_dir = self.base_path / "symlink_run_dir"
+        run_dir.mkdir(parents=True)
+        (run_dir / "link").symlink_to(adt_dir)
+        for label, preloaded, repo_arg in (
+            ("symlink_arg", base_remote, "link/../base"),
+            ("symlink_manifest", {**base_remote, "repo_dir": "link/../base"}, None),
+        ):
+            with self.subTest(case=label):
+                out_sym = self.base_path / f"sym_out_{label}"
+                with pushd(run_dir):
+                    sym_bundle = prepare_review_swarm_bundle(
+                        preloaded_target=dict(preloaded, target_id=f"57_{label}"),
+                        repo_dir=repo_arg,
+                        output_dir=out_sym,
+                        cache_root=cache_root,
+                        force_full=True,
+                    )
+                sym_doc = json.loads(
+                    Path(sym_bundle["manifest_path"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(sym_doc.get("repo_dir"), os.fspath(studio_base.resolve()))
+                with pushd(unrelated_cwd):
+                    self.assertEqual(
+                        resolve_manifest_commit_dialect(sym_doc).dialect.value,
+                        "studio_bracket",
+                    )
+
+        # Non-gerrit_cl preloaded target omitting repo_dir with repo_dir=None anchors CWD.
+        local_preloaded = {
+            **base_remote,
+            "target_type": "git_commit",
+            "target_id": "deadbeef58",
+            "project": "base",
+        }
+        out_local = self.base_path / "local_cwd_anchor_out"
+        with pushd(studio_base):
+            local_bundle = prepare_review_swarm_bundle(
+                preloaded_target=local_preloaded,
+                repo_dir=None,
+                output_dir=out_local,
+                cache_root=cache_root,
+                force_full=True,
+            )
+        local_doc = json.loads(
+            Path(local_bundle["manifest_path"]).read_text(encoding="utf-8")
+        )
+        self.assertEqual(local_doc.get("repo_dir"), os.fspath(studio_base.resolve()))
+        with pushd(unrelated_cwd):
+            self.assertEqual(
+                resolve_manifest_commit_dialect(local_doc).dialect.value,
+                "studio_bracket",
+            )
+
+        # Unexpandable ~user / NUL repo_dir raises ValueError before calling git.
+        for bad_repo in ("~nosuchuser_999_xyz", "/tmp/bad\x00repo"):
+            with self.subTest(bad_repo=bad_repo):
+                with self.assertRaises(ValueError):
+                    prepare_review_swarm_bundle(
+                        commit="HEAD",
+                        repo_dir=bad_repo,
+                        cache_root=cache_root,
+                    )
+
+    def test_stage0_drops_unused_dialect_and_sorts_case_insensitively(self) -> None:
+        stage0_outputs = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": "aemu_semantic",
+            "commit_message": "bad subject",
+            "changed_files": [],
+            "file_patches": {},
+        })
+        self.assertTrue(stage0_outputs[0]["findings"])
+        for finding in stage0_outputs[0]["findings"]:
+            self.assertNotIn("dialect", finding)
+
+        agg = filter_and_aggregate_findings(
+            [
+                {
+                    "specialist": "stage0-deterministic",
+                    "findings": [
+                        {
+                            "file": "COMMIT_MSG",
+                            "line": 1,
+                            "category": "Commit",
+                            "code": "Z_CODE",
+                            "severity": "warning",
+                            "message": "Late alphabetically.",
+                            "suggested_fix": "Fix Z.",
+                        },
+                        {
+                            "file": "COMMIT_MSG",
+                            "line": 1,
+                            "category": "commit",
+                            "code": "b_code",
+                            "severity": "warning",
+                            "message": "Early alphabetically.",
+                            "suggested_fix": "Fix b.",
+                        },
+                        {
+                            "file": "COMMIT_MSG",
+                            "line": 1,
+                            "category": "COMMIT",
+                            "code": "B_CODE",
+                            "severity": "blocking",
+                            "message": "Mixed-case duplicate wins.",
+                            "suggested_fix": "Fix B.",
+                        },
+                    ],
+                }
+            ],
+            {},
+        )
+        self.assertEqual(agg["dropped_duplicates"], 1)
+        self.assertEqual([f["code"] for f in agg["findings"]], ["B_CODE", "Z_CODE"])
+        self.assertEqual(agg["findings"][0]["severity"], "blocking")
+
+    def _init_committed_studio_repo(self, path: Path) -> Path:
+        path.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=str(path), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "remote", "add", "origin", "https://android.googlesource.com/platform/tools/base"],
+            cwd=str(path),
+            check=True,
+            capture_output=True,
+        )
+        (path / "Foo.kt").write_text("class Foo\n", encoding="utf-8")
+        subprocess.run(["git", "add", "Foo.kt"], cwd=str(path), check=True, capture_output=True)
+        subprocess.run(
+            [
+                "git",
+                "commit",
+                "-m",
+                "[Pairing] Add local studio file with sixty-char subject ok\n\n"
+                "Body explaining the local commit.\n\n"
+                "Bug: 485291270\nTest: bazel test //tools/base/...\n",
+            ],
+            cwd=str(path),
+            env=GIT_TEST_ENV,
+            check=True,
+            capture_output=True,
+        )
+        return path
+
+    def test_prepare_review_swarm_bundle_coerces_str_repo_dir_without_preloaded_target(
+        self,
+    ) -> None:
+        local_repo = self._init_committed_studio_repo(
+            self.base_path / "live_studio" / "tools" / "base"
+        )
+        spaced_repo = self._init_committed_studio_repo(
+            self.base_path / "live_studio_spaced "
+        )
+        unicode_repo = self._init_committed_studio_repo(
+            self.base_path / "répo 日本 "
+        )
+        cache_root = self.base_path / "live_swarm_cache"
+
+        # Plain str, trailing-space str/Path, and non-ASCII trailing-space repo_dir preserve exact names.
+        for label, raw_repo, expected_dir in (
+            ("str", str(local_repo), local_repo.resolve()),
+            ("trailing_space_str", str(spaced_repo), spaced_repo.resolve()),
+            ("trailing_space_path", spaced_repo, spaced_repo.resolve()),
+            ("unicode_trailing_space_str", str(unicode_repo), unicode_repo.resolve()),
+        ):
+            with self.subTest(case=label):
+                out_dir = self.base_path / f"live_out_{label}"
+                bundle = prepare_review_swarm_bundle(
+                    commit="HEAD",
+                    repo_dir=raw_repo,
+                    output_dir=out_dir,
+                    cache_root=cache_root,
+                    force_full=True,
+                )
+                self.assertEqual(bundle["target_type"], "git_commit")
+                manifest_doc = json.loads(
+                    Path(bundle["manifest_path"]).read_text(encoding="utf-8")
+                )
+                self.assertEqual(Path(manifest_doc["repo_dir"]).resolve(), expected_dir)
+                self.assertEqual(
+                    resolve_manifest_commit_dialect(manifest_doc).dialect.value,
+                    "studio_bracket",
+                )
+                briefs = json.loads(
+                    Path(bundle["swarm_briefs_path"]).read_text(encoding="utf-8")
+                )
+                auditor = next(
+                    b for b in briefs if b["name"] == "commit-and-bug-auditor"
+                )
+                self.assertIn("`studio_bracket`", auditor["brief"])
+                self.assertIn('dialect="studio_bracket"', auditor["brief"])
+
+        # Direct fetch_git_commit_target + JSON reload round-trip for trailing-space dir.
+        fetched = review_swarm.fetch_git_commit_target("HEAD", repo_dir=spaced_repo)
+        self.assertEqual(fetched["repo_dir"], str(spaced_repo.resolve()))
+        reloaded = json.loads(json.dumps(fetched))
+        self.assertEqual(
+            resolve_manifest_commit_dialect(reloaded).dialect.value,
+            "studio_bracket",
+        )
+
+        # Blank str and non-str/non-PathLike repo_dir normalize to None cleanly (no AttributeError).
+        with pushd(local_repo):
+            bad_repo: Any = 123
+            for label, raw_repo in (("blank_str", "   "), ("non_path", bad_repo)):
+                with self.subTest(case=label):
+                    out_dir = self.base_path / f"live_out_{label}"
+                    bundle = prepare_review_swarm_bundle(
+                        commit="HEAD",
+                        repo_dir=raw_repo,
+                        output_dir=out_dir,
+                        cache_root=cache_root,
+                        force_full=True,
+                    )
+                    self.assertEqual(bundle["target_type"], "git_commit")
+                    manifest_doc = json.loads(
+                        Path(bundle["manifest_path"]).read_text(encoding="utf-8")
+                    )
+                    self.assertEqual(
+                        Path(manifest_doc["repo_dir"]).resolve(),
+                        local_repo.resolve(),
+                    )
+
+    def test_stage0_handles_compact_trailers_and_offsets_gerrit_commit_msg_lines(
+        self,
+    ) -> None:
+        compact_msg = "feat: Add widget\n\nBody.\n\nBug:123\nTest:unit\n"
+        stage0_clean = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": "aemu_semantic",
+            "commit_message": compact_msg,
+            "changed_files": [],
+            "file_patches": {},
+        })
+        self.assertEqual(stage0_clean[0]["findings"], [])
+
+        # Prepare swarm bundle on a live git commit with compact trailers (no IndexError).
+        compact_repo = self.base_path / "compact_trailer_repo"
+        compact_repo.mkdir(parents=True, exist_ok=True)
+        subprocess.run(["git", "init"], cwd=str(compact_repo), check=True, capture_output=True)
+        (compact_repo / "file.py").write_text("x = 1\n", encoding="utf-8")
+        subprocess.run(["git", "add", "file.py"], cwd=str(compact_repo), check=True, capture_output=True)
+        subprocess.run(
+            ["git", "commit", "-m", compact_msg],
+            cwd=str(compact_repo),
+            env=GIT_TEST_ENV,
+            check=True,
+            capture_output=True,
+        )
+        bundle = prepare_review_swarm_bundle(
+            commit="HEAD",
+            repo_dir=compact_repo,
+            output_dir=self.base_path / "compact_out",
+            cache_root=self.base_path / "compact_cache",
+            force_full=True,
+        )
+        self.assertEqual(bundle["target_type"], "git_commit")
+
+        # Gerrit /COMMIT_MSG payload offsets bare commit-message lines by the 6 header lines.
+        tagged_msg = (
+            "feat: Add widget\n\n"
+            "Line 3.\nLine 4.\nLine 5.\n\n"
+            "TAG=agy\nBug: 123\nTest: unit\n"
+        )
+        stage0_tag = run_deterministic_stage0({
+            "target_type": "git_commit",
+            "dialect": "aemu_semantic",
+            "commit_message": tagged_msg,
+            "changed_files": [],
+            "file_patches": {},
+        })
+        self.assertEqual(len(stage0_tag[0]["findings"]), 1)
+        self.assertEqual(stage0_tag[0]["findings"][0]["line"], 7)
+
+        agg = filter_and_aggregate_findings(stage0_tag, {})
+        self.assertEqual(agg["findings"][0]["line"], 7)
+        self.assertEqual(
+            agg["gerrit_review_payload"]["comments"]["/COMMIT_MSG"][0]["line"],
+            13,
+        )
+        agg_merge = filter_and_aggregate_findings(
+            stage0_tag, {}, commit_msg_header_lines=7
+        )
+        self.assertEqual(
+            agg_merge["gerrit_review_payload"]["comments"]["/COMMIT_MSG"][0]["line"],
+            14,
+        )
+        agg_bare = filter_and_aggregate_findings(
+            stage0_tag, {}, commit_msg_header_lines=0
+        )
+        self.assertEqual(
+            agg_bare["gerrit_review_payload"]["comments"]["/COMMIT_MSG"][0]["line"],
+            7,
+        )
 
 
 if __name__ == "__main__":

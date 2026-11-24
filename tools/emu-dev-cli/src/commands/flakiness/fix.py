@@ -16,15 +16,20 @@
 
 import argparse
 import logging
+from pathlib import Path
 import re
 from typing import Any
 
 from clients.buganizer_service import BuganizerService
+from core.actor_policy import ActorPolicy
 from core.command import Command, CommandResult, STATUS_ERROR, STATUS_SUCCESS
 from core.context import ExecutionContext
-from core.errors import ExecutionError, ExitCode, UsageError
+from core.errors import EmuCliError, ExecutionError, ExitCode, UsageError
+from core.git import GitService
 from core.process import ProcessRunner
 from lib.ath_api import SUPPORTED_TARGET_PLATFORMS
+from lib.gerrit_api import upload_cl
+from lib.git_transaction import resolve_git_repo_for_target
 from lib.output import format_markdown_table, print_status
 from . import options
 from .common import is_json_mode, require_positive_int
@@ -196,8 +201,18 @@ class FlakinessFixCommand(Command[argparse.Namespace, dict[str, Any]]):
         uploaded = False
         upload_ok = True
         if upload and passed:
+            repo_path = ctx.git_service.top_level()
+            if repo_path is None:
+                repo_path = resolve_git_repo_for_target(
+                    test_target,
+                    git_service=ctx.git_service,
+                    process_runner=ctx.process_runner,
+                )
             upload_desc, upload_badge, uploaded = self._upload_fix_cl(
-                ctx.process_runner, bug_id
+                ctx.git_service,
+                bug_id,
+                repo_path=repo_path,
+                actor_policy=ctx.actor_policy,
             )
             rows.append(["4. Gerrit CL Submission", upload_desc, upload_badge])
             upload_ok = uploaded
@@ -255,21 +270,35 @@ class FlakinessFixCommand(Command[argparse.Namespace, dict[str, Any]]):
         return ("No uncommitted local file modifications detected", "ℹ️ CLEAN", False)
 
     @staticmethod
-    def _upload_fix_cl(runner: ProcessRunner, bug_id: str) -> tuple[str, str, bool]:
-        """Executes `repo upload` to submit the verified fix to Gerrit."""
-        res = runner.run(
-            ["repo", "upload", "--br=.", "-y", "--no-verify"],
-            check=False,
-        )
-        if res.ok:
+    def _upload_fix_cl(
+        git_service: GitService,
+        bug_id: str,
+        *,
+        repo_path: Path | None = None,
+        actor_policy: ActorPolicy | None = None,
+    ) -> tuple[str, str, bool]:
+        """Executes `repo upload` via `upload_cl` to submit the verified fix."""
+        target_repo = repo_path or git_service.top_level() or Path.cwd()
+        try:
+            upload_cl(
+                target_repo,
+                presubmit=False,
+                git_service=git_service,
+                actor_policy=actor_policy,
+                branch_current_only=True,
+                no_verify=True,
+            )
             return (f"Uploaded CL for b/{bug_id}", "✅ UPLOADED", True)
-        detail = (res.stderr or res.stdout or f"exit code {res.returncode}").strip()
-        first_line = detail.splitlines()[0] if detail else f"exit code {res.returncode}"
-        return (
-            f"Failed to upload CL for b/{bug_id}: {first_line}",
-            "❌ UPLOAD FAILED",
-            False,
-        )
+        except EmuCliError:
+            raise
+        except RuntimeError as exc:
+            detail_lines = [ln.strip() for ln in str(exc).splitlines() if ln.strip()]
+            summary = " - ".join(detail_lines[:2]) if detail_lines else "repo upload failed"
+            return (
+                f"Failed to upload CL for b/{bug_id}: {summary}",
+                "❌ UPLOAD FAILED",
+                False,
+            )
 
     def _resolve_test_target(
         self, buganizer: BuganizerService, bug_id: str, component_id: str

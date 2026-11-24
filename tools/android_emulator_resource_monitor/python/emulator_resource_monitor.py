@@ -6,13 +6,14 @@ Requires: pip install psutil
 Optional: pip install GPUtil plotille (for discrete GPU tracking and ASCII charts)
 """
 
+from __future__ import annotations
+
+import contextlib
 import os
 import sys
 import signal
 
-# Enable ANSI escape color codes natively for Windows CMD/PowerShell BEFORE any printing
 if os.name == 'nt':
-    os.system("")
     try:
         # Enforce UTF-8 to prevent Plotille Braille characters from crashing Windows terminals
         sys.stdout.reconfigure(encoding='utf-8')
@@ -36,8 +37,9 @@ import stat
 import traceback
 import dataclasses
 from collections import deque, namedtuple
-from typing import (Any, Dict, Iterable, List, Mapping, NamedTuple, Optional,
-                    Set, Tuple)
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from enum import Enum
+from typing import (Any, Dict, List, NamedTuple, Optional, Set, Tuple)
 
 missing_deps = []
 
@@ -54,10 +56,12 @@ except ImportError:
 
 if missing_deps:
     print(
-        f"\033[91m[Error] Missing strictly required package: {', '.join(missing_deps)}\033[0m"
+        f"\033[91m[Error] Missing strictly required package: {', '.join(missing_deps)}\033[0m",
+        file=sys.stderr,
     )
     print(
-        f"\033[93mPlease install it via pip:\033[0m pip install {' '.join(missing_deps)}"
+        f"\033[93mPlease install it via pip:\033[0m pip install {' '.join(missing_deps)}",
+        file=sys.stderr,
     )
     sys.exit(1)
 
@@ -84,8 +88,21 @@ RE_GUEST_ERRS = re.compile(r'(\d+)\s*errs', re.IGNORECASE)
 RE_GUEST_PCT_EXTRACT = re.compile(r'(\d+)%')
 
 
+_WINDOWS_VT_ENABLED = False
+
+
+def _enable_windows_vt_mode():
+    """Enables ANSI escape sequences on Windows consoles when entering TTY text mode."""
+    global _WINDOWS_VT_ENABLED
+    if os.name == 'nt' and not _WINDOWS_VT_ENABLED and sys.stdout.isatty():
+        os.system("")
+        _WINDOWS_VT_ENABLED = True
+
+
 def setup_alt_screen(is_once, headless):
     """Enters TUI alternate buffer and hides cursor to prevent terminal scrollback pollution."""
+    if not headless:
+        _enable_windows_vt_mode()
     if not is_once and not headless and sys.stdout.isatty():
         sys.stdout.write('\033[?1049h\033[?25l\033[H')
         sys.stdout.flush()
@@ -108,14 +125,32 @@ def _validate_sudo_user(raw):
     return u
 
 
-def find_adb():
+def _path_is_runnable_if_stat_available(path, is_windows=False):
+    """Checks regular-file + execute bit when `os.stat` succeeds (rejects dirs/non-exec)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return True
+    if not stat.S_ISREG(st.st_mode):
+        return False
+    if is_windows:
+        return True
+    return bool(stat.S_IMODE(st.st_mode) & 0o111)
+
+
+def discover_adb_path(is_windows: Optional[bool] = None) -> Optional[str]:
+    """Discovers an existing `adb` binary from PATH or SDK locations, or returns None."""
+    if is_windows is None:
+        is_windows = (os.name == 'nt')
     if adb_path := shutil.which("adb"):
-        return adb_path
+        if _path_is_runnable_if_stat_available(adb_path, is_windows=is_windows):
+            return adb_path
     for env in ['ANDROID_HOME', 'ANDROID_SDK_ROOT']:
         if env_path := os.environ.get(env):
             adb_exe = os.path.join(env_path, "platform-tools",
-                                   "adb" + (".exe" if os.name == 'nt' else ""))
-            if os.path.exists(adb_exe):
+                                   "adb" + (".exe" if is_windows else ""))
+            if os.path.exists(adb_exe) and _path_is_runnable_if_stat_available(
+                    adb_exe, is_windows=is_windows):
                 return adb_exe
 
     home = pathlib.Path.home()
@@ -128,7 +163,7 @@ def find_adb():
 
     s_user = (_validate_sudo_user(os.environ.get('SUDO_USER'))
               if hasattr(os, 'geteuid') and os.geteuid() == 0 else None)
-    if s_user and platform.system() != "Windows":
+    if s_user and not is_windows and platform.system() != "Windows":
         try:
             import pwd
             user_home = pathlib.Path(pwd.getpwnam(s_user).pw_dir)
@@ -136,48 +171,137 @@ def find_adb():
                 user_home / "Library" / "Android" / "sdk" / "platform-tools" /
                 "adb", user_home / "Android" / "Sdk" / "platform-tools" / "adb"
             ])
-        except Exception:
+        except (ImportError, KeyError, OSError):
+            # pwd may be unavailable or SUDO_USER absent from the passwd DB.
             pass
 
     for p in defaults:
-        if p.exists():
+        if p.exists() and _path_is_runnable_if_stat_available(
+                str(p), is_windows=is_windows):
             return str(p)
-    return "adb"
+    return None
 
 
-ADB_PATH = find_adb()
+def find_adb():
+    return discover_adb_path() or "adb"
+
+
+ADB_PATH: Optional[str] = None
 sudo_user = _validate_sudo_user(os.environ.get('SUDO_USER'))
 
+_ACTIVE_CHILD_PROCS_LOCK = threading.Lock()
+_ACTIVE_CHILD_PROCS: set[Any] = set()
+_SHUTDOWN_CHILD_PROCS = False
 
-def run_cmd(cmd, timeout=5, stderr_devnull=False):
+
+def _reset_child_proc_shutdown() -> None:
+    global _SHUTDOWN_CHILD_PROCS
+    with _ACTIVE_CHILD_PROCS_LOCK:
+        _SHUTDOWN_CHILD_PROCS = False
+
+
+def _terminate_active_child_procs(*, block_workers: bool = True) -> None:
+    """Terminates and reaps any in-flight `run_cmd` child processes on shutdown."""
+    global _SHUTDOWN_CHILD_PROCS
+    with _ACTIVE_CHILD_PROCS_LOCK:
+        if block_workers:
+            _SHUTDOWN_CHILD_PROCS = True
+        procs = list(_ACTIVE_CHILD_PROCS)
+    for proc in procs:
+        try:
+            if proc.poll() is None:
+                proc.kill()
+        except OSError:
+            # Child process may have already exited before kill().
+            pass
+    for proc in procs:
+        try:
+            proc.wait(timeout=0.2)
+        except (OSError, subprocess.SubprocessError):
+            # Best-effort reaping during shutdown; child may exit after timeout.
+            pass
+
+
+class _CmdOutput(str):
+    """`str` subclass preserving whether `run_cmd` hit `subprocess.TimeoutExpired`."""
+
+    timed_out: bool = False
+
+    def __new__(cls, text: str = "", *, timed_out: bool = False) -> _CmdOutput:
+        obj = super().__new__(cls, text)
+        obj.timed_out = bool(timed_out)
+        return obj
+
+
+def _run_popen_tracked(cmd: list[str], timeout: float | None,
+                       stderr_target: Any, kwargs: dict[str, Any]) -> str:
+    is_worker = threading.current_thread() is not threading.main_thread()
+    with _ACTIVE_CHILD_PROCS_LOCK:
+        if is_worker and _SHUTDOWN_CHILD_PROCS:
+            return ""
+    proc = subprocess.Popen(cmd,
+                            stdout=subprocess.PIPE,
+                            stderr=stderr_target,
+                            text=True,
+                            errors='replace',
+                            **kwargs)
+    with _ACTIVE_CHILD_PROCS_LOCK:
+        if is_worker and _SHUTDOWN_CHILD_PROCS:
+            abort_now = True
+        else:
+            abort_now = False
+            _ACTIVE_CHILD_PROCS.add(proc)
+    if abort_now:
+        try:
+            proc.kill()
+            proc.wait(timeout=0.2)
+        except (OSError, subprocess.SubprocessError):
+            # Child may already have exited while aborting during shutdown.
+            pass
+        return ""
+    try:
+        try:
+            out, _ = proc.communicate(timeout=timeout)
+            return out or ""
+        except subprocess.TimeoutExpired as e:
+            proc.kill()
+            try:
+                tail, _ = proc.communicate(timeout=0.5)
+            except (OSError, subprocess.SubprocessError):
+                # Partial output drain after kill is best-effort.
+                tail = None
+            out = e.stdout if e.stdout is not None else tail
+            if isinstance(out, bytes):
+                out = out.decode('utf-8', errors='replace')
+            return _CmdOutput(out or "", timed_out=True)
+    finally:
+        with _ACTIVE_CHILD_PROCS_LOCK:
+            _ACTIVE_CHILD_PROCS.discard(proc)
+
+
+def run_cmd(cmd, timeout=5, stderr_devnull=False, adb_path=None):
     try:
         cmd = list(cmd)
-        kwargs = {'stdin': subprocess.DEVNULL}
+        kwargs: dict[str, Any] = {'stdin': subprocess.DEVNULL}
         if platform.system() == "Windows":
             kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW',
                                               0x08000000)
 
         if cmd[0] == 'adb':
-            cmd[0] = ADB_PATH
+            if adb_path is not None:
+                cmd[0] = adb_path
+            else:
+                global ADB_PATH
+                if ADB_PATH is None:
+                    ADB_PATH = find_adb()
+                cmd[0] = ADB_PATH
             valid_sudo = _validate_sudo_user(sudo_user)
             if valid_sudo and hasattr(os, 'geteuid') and os.geteuid() == 0:
-                cmd = ['sudo', '-n', '-u', valid_sudo] + cmd
+                cmd = ['sudo', '-n', '-u', valid_sudo, '--'] + cmd
 
-        stderr_target = subprocess.DEVNULL if stderr_devnull else subprocess.STDOUT
-        result = subprocess.run(cmd,
-                                stdout=subprocess.PIPE,
-                                stderr=stderr_target,
-                                text=True,
-                                errors='replace',
-                                timeout=timeout,
-                                **kwargs)
-        return result.stdout
-    except subprocess.TimeoutExpired as e:
-        out = e.stdout
-        # Hardened safety decode fixes a known Py3.8 bug where timeouts bypass text=True bounds
-        if isinstance(out, bytes):
-            out = out.decode('utf-8', errors='replace')
-        return out or ""
+        stderr_target = (subprocess.DEVNULL
+                         if stderr_devnull else subprocess.STDOUT)
+        return _run_popen_tracked(cmd, timeout, stderr_target, kwargs)
     except Exception:
         return ""
 
@@ -263,8 +387,8 @@ def get_static_hardware_info():
     return f"{os_str} | {cpu_str} | {ram_str} RAM | GPU: {gpu_str}"
 
 
-def get_devices():
-    out = run_cmd(['adb', 'devices'], timeout=5)
+def get_devices(adb_path=None):
+    out = run_cmd(['adb', 'devices'], timeout=5, adb_path=adb_path)
     devices = {}
     for line in out.splitlines():
         line = line.strip()
@@ -1562,18 +1686,46 @@ def _json_whole_seconds(value):
     return int(value)
 
 
+def _is_placeholder_avd(name):
+    return not name or str(name).strip().lower() == 'dummy'
+
+
+def _prefer_authoritative_avd(*candidates):
+    """Returns the first non-placeholder AVD label, else the first truthy one."""
+    for cand in candidates:
+        if cand and not _is_placeholder_avd(cand):
+            return cand
+    for cand in candidates:
+        if cand:
+            return cand
+    return None
+
+
+def _resolve_group_avd(avd_id, avd_name, display_name):
+    """Resolves final group AVD identity matching Rust's finalize_port_group precedence."""
+    norm_display = (display_name.replace(' ', '_')
+                    if display_name and not _is_placeholder_avd(display_name)
+                    else None)
+    return _prefer_authoritative_avd(avd_id, avd_name, norm_display)
+
+
 def _merge_discovery_ini(disc, port, avd_id, display_name, grpc_endpoint):
     """Fills fields the cmdline lacks from a pid_<pid>.ini dict.
 
     As in Rust, the display name comes only from avd.name, with '_' shown as
-    a space, and port.serial is a u16 above 0.
+    a space, and port.serial is a u16 above 0. Final fallback from display_name
+    to avd_id happens after hierarchy/group merging via `_resolve_group_avd`.
     """
     if not port:
         port = _parse_decimal(disc.get('port.serial'), _U16_MAX) or port
-    if not avd_id and disc.get('avd.id'):
-        avd_id = disc['avd.id']
-    if not display_name and disc.get('avd.name'):
-        display_name = disc['avd.name'].replace('_', ' ')
+    disc_avd_id = disc.get('avd.id')
+    disc_avd_name = disc.get('avd.name')
+    if (_is_placeholder_avd(avd_id) and disc_avd_id and
+            not _is_placeholder_avd(disc_avd_id)):
+        avd_id = disc_avd_id
+    if (_is_placeholder_avd(display_name) and disc_avd_name and
+            not _is_placeholder_avd(disc_avd_name)):
+        display_name = disc_avd_name.replace('_', ' ')
     if not grpc_endpoint and disc.get('netsim.endpoint'):
         grpc_endpoint = disc['netsim.endpoint']
     return port, avd_id, display_name, grpc_endpoint
@@ -1760,18 +1912,19 @@ class _EmuSample:
         if self.port is None and src.port is not None:
             self.port = src.port
             changed = True
-        if not self.avd_id and src.avd_id:
-            self.avd_id = src.avd_id
+        best_avd_id = _prefer_authoritative_avd(self.avd_id, src.avd_id)
+        if best_avd_id != self.avd_id:
+            self.avd_id = best_avd_id
             changed = True
-        if self.avd_id:
-            if self.avd_name != self.avd_id:
-                self.avd_name = self.avd_id
-                changed = True
-        elif not self.avd_name and src.avd_name:
-            self.avd_name = src.avd_name
+        best_avd_name = _prefer_authoritative_avd(self.avd_id, self.avd_name,
+                                                  src.avd_name)
+        if best_avd_name != self.avd_name:
+            self.avd_name = best_avd_name
             changed = True
-        if not self.display_name and src.display_name:
-            self.display_name = src.display_name
+        best_display = _prefer_authoritative_avd(self.display_name,
+                                                 src.display_name)
+        if best_display != self.display_name:
+            self.display_name = best_display
             changed = True
         if not self.grpc_endpoint and src.grpc_endpoint:
             self.grpc_endpoint = src.grpc_endpoint
@@ -1872,7 +2025,8 @@ def _accumulate_emu_sample(accumulated_emus: Dict[str, Dict[str, Any]],
             'max_rss': sample.rss,
             'avd_id': sample.avd_id,
             'display_name': sample.display_name,
-            'avd_name': sample.avd_id or sample.avd_name,
+            'avd_name': _prefer_authoritative_avd(sample.avd_id,
+                                                  sample.avd_name),
             'grpc_endpoint': sample.grpc_endpoint,
             'no_netsim': sample.no_netsim,
             'pids': {sample.pid} if sample.pid is not None else set(),
@@ -1918,16 +2072,16 @@ def _accumulate_emu_sample(accumulated_emus: Dict[str, Dict[str, Any]],
         entry['primary_pid'] = sample.pid
         entry['primary_ctime'] = sample.ctime
 
-    if sample.avd_id and not entry['avd_id']:
-        entry['avd_id'] = sample.avd_id
-    if sample.display_name and not entry['display_name']:
-        entry['display_name'] = sample.display_name
+    entry['avd_id'] = _prefer_authoritative_avd(entry['avd_id'], sample.avd_id)
+    entry['display_name'] = _prefer_authoritative_avd(entry['display_name'],
+                                                      sample.display_name)
     if sample.grpc_endpoint and not entry['grpc_endpoint']:
         entry['grpc_endpoint'] = sample.grpc_endpoint
     if sample.no_netsim:
         entry['no_netsim'] = True
-    entry['avd_name'] = (entry['avd_id'] or entry['avd_name'] or
-                         sample.avd_name)
+    entry['avd_name'] = _prefer_authoritative_avd(entry['avd_id'],
+                                                  entry['avd_name'],
+                                                  sample.avd_name)
 
 
 def get_process_stats():
@@ -2140,8 +2294,9 @@ def get_process_stats():
                          cmd_grpc_endpoint,
                          cmd_no_netsim) = _parse_cmdline_details(cmdline)
                         port = port if port is not None else cmd_port
-                        avd_id = avd_id or cmd_avd_id
-                        avd_name = avd_id or avd_name or cmd_avd_name
+                        avd_id = _prefer_authoritative_avd(avd_id, cmd_avd_id)
+                        avd_name = _prefer_authoritative_avd(
+                            avd_id, avd_name, cmd_avd_name)
                         grpc_endpoint = grpc_endpoint or cmd_grpc_endpoint
                         no_netsim = no_netsim or cmd_no_netsim
                 # The emulator writes pid_<pid>.ini after the worker starts,
@@ -2153,7 +2308,7 @@ def get_process_stats():
                         (port, avd_id, display_name,
                          grpc_endpoint) = _merge_discovery_ini(
                              disc, port, avd_id, display_name, grpc_endpoint)
-                        avd_name = avd_id or avd_name
+                        avd_name = _prefer_authoritative_avd(avd_id, avd_name)
                         ini_resolved = True
                 if not port and not unmapped_timeout:
                     port = _find_listening_console_port(cached_proc)
@@ -2185,7 +2340,7 @@ def get_process_stats():
                     (port, avd_id, display_name,
                      grpc_endpoint) = _merge_discovery_ini(
                          disc, port, avd_id, display_name, grpc_endpoint)
-                    avd_name = avd_id or avd_name
+                    avd_name = _prefer_authoritative_avd(avd_id, avd_name)
 
                 if not port:
                     port = _find_listening_console_port(cached_proc)
@@ -2243,9 +2398,13 @@ def get_process_stats():
         qemu_pids[serial] = entry['primary_pid']
         primary_proc_id[serial] = (entry['primary_pid'], entry['primary_ctime'])
         group_pids[serial] = set(entry['pids'])
-        # As in Rust, a cmdline avd_name= is the AVD id when nothing better
-        # is known.
-        entry['avd_id'] = entry['avd_id'] or entry['avd_name']
+        # Match Rust finalize_port_group precedence: authoritative avd_id,
+        # authoritative cmdline avd_name=, normalized display_name, then
+        # non-empty placeholder fallback.
+        resolved_avd = _resolve_group_avd(entry['avd_id'], entry['avd_name'],
+                                          entry['display_name'])
+        entry['avd_id'] = resolved_avd
+        entry['avd_name'] = resolved_avd
         group_info[serial] = entry
         if entry['avd_name']:
             qemu_avds[serial] = entry['avd_name']
@@ -2371,30 +2530,14 @@ def _parse_mac_vm_stat_used_bytes(out: Optional[str]) -> Optional[int]:
     return used_pages * page_size
 
 
-def get_host_stats():
-    global _LAST_DISK_IO, _LAST_DISK_TIME, _LAST_PAGING_SAMPLE_TIME
-    os_name = platform.system()
-    host_total = f"{host_cpu_percent():.1f}%"
-
-    mem = psutil.virtual_memory()
-    host_ram = f"{mem.percent:.1f}% ({mem.used / (1024**3):.1f}GB/{mem.total / (1024**3):.1f}GB)"
-
-    swap = psutil.swap_memory()
-    host_swap = f"{swap.percent:.1f}% ({swap.used / (1024**3):.1f}GB/{swap.total / (1024**3):.1f}GB)"
-
-    qemu_stats, unmapped_qemu, netsim_str, netsim_ram_str, qemu_pids, qemu_avds = get_process_stats(
-    )
-
+def _read_paging_counters(os_name: str,
+                          vm_stat_out: str | None = None) -> tuple[int, int]:
+    """Reads cumulative OS paging counters from vm_stat or /proc/vmstat."""
     pgin, pgout = 0, 0
     if os_name == "Darwin":
-        vm_stat_out = run_cmd(['vm_stat'], timeout=2)
-        mac_used = _parse_mac_vm_stat_used_bytes(vm_stat_out)
-        if mac_used is not None and mem.total > 0:
-            mac_pct = (mac_used / mem.total) * 100.0
-            host_ram = (f"{mac_pct:.1f}% "
-                        f"({mac_used / (1024**3):.1f}GB/"
-                        f"{mem.total / (1024**3):.1f}GB)")
-        for line in vm_stat_out.splitlines():
+        out = (run_cmd(['vm_stat'], timeout=2)
+               if vm_stat_out is None else vm_stat_out)
+        for line in out.splitlines():
             if ("Pages paged in:" in line or
                     "Pageins:" in line) and (m := RE_FLOAT.search(line)):
                 pgin = int(float(m.group(1)))
@@ -2409,8 +2552,82 @@ def get_host_stats():
                 pgin = int(m_in.group(1))
             if m_out := re.search(r'pgpgout\s+(\d+)', content):
                 pgout = int(m_out.group(1))
-        except Exception:
+        except (OSError, ValueError):
+            # /proc/vmstat may be unreadable in restricted containers.
             pass
+    return pgin, pgout
+
+
+def _prime_host_baseline(os_name: str,
+                         wait_secs: float = 0.2) -> tuple[int, int, float]:
+    """Primes CPU, disk, process, paging, and GPU caches before Tick 1."""
+    global _LAST_CPU_TIMES, _LAST_DISK_IO, _LAST_DISK_TIME
+    gpu_thread = None
+    if os_name == "Darwin" and not _MAC_GPU_CACHE.get(
+            "failed") and _MAC_GPU_CACHE.get(
+                "time", 0) == 0 and not _MAC_GPU_CACHE.get("fetching"):
+        _MAC_GPU_CACHE["fetching"] = True
+        _MAC_GPU_CACHE["time"] = time.monotonic()
+        gpu_thread = threading.Thread(target=update_mac_gpu, daemon=True)
+        gpu_thread.start()
+    elif os_name == "Windows" and not _WIN_GPU_CACHE.get(
+            "failed") and _WIN_GPU_CACHE.get(
+                "time", 0) == 0 and not _WIN_GPU_CACHE.get("fetching"):
+        _WIN_GPU_CACHE["fetching"] = True
+        _WIN_GPU_CACHE["time"] = time.monotonic()
+        gpu_thread = threading.Thread(target=update_win_gpu, daemon=True)
+        gpu_thread.start()
+
+    try:
+        _LAST_CPU_TIMES = psutil.cpu_times()
+    except (OSError, psutil.Error):
+        # Host CPU baseline priming is best-effort.
+        pass
+    try:
+        _LAST_DISK_IO = read_disk_io(os_name)
+        _LAST_DISK_TIME = time.monotonic()
+    except (OSError, psutil.Error, ValueError):
+        # Host disk I/O counters may be unavailable on some platforms.
+        pass
+    try:
+        get_process_stats()
+    except (OSError, psutil.Error, ValueError):
+        # Initial process baseline scan is best-effort.
+        pass
+    pgin, pgout = _read_paging_counters(os_name)
+    paging_ts = time.monotonic()
+
+    if wait_secs > 0:
+        time.sleep(wait_secs)
+    if gpu_thread is not None:
+        gpu_thread.join(timeout=1.5)
+    return pgin, pgout, paging_ts
+
+
+def get_host_stats():
+    global _LAST_DISK_IO, _LAST_DISK_TIME, _LAST_PAGING_SAMPLE_TIME
+    os_name = platform.system()
+    host_total = f"{host_cpu_percent():.1f}%"
+
+    mem = psutil.virtual_memory()
+    host_ram = f"{mem.percent:.1f}% ({mem.used / (1024**3):.1f}GB/{mem.total / (1024**3):.1f}GB)"
+
+    swap = psutil.swap_memory()
+    host_swap = f"{swap.percent:.1f}% ({swap.used / (1024**3):.1f}GB/{swap.total / (1024**3):.1f}GB)"
+
+    qemu_stats, unmapped_qemu, netsim_str, netsim_ram_str, qemu_pids, qemu_avds = get_process_stats(
+    )
+
+    vm_stat_out = None
+    if os_name == "Darwin":
+        vm_stat_out = run_cmd(['vm_stat'], timeout=2)
+        mac_used = _parse_mac_vm_stat_used_bytes(vm_stat_out)
+        if mac_used is not None and mem.total > 0:
+            mac_pct = (mac_used / mem.total) * 100.0
+            host_ram = (f"{mac_pct:.1f}% "
+                        f"({mac_used / (1024**3):.1f}GB/"
+                        f"{mem.total / (1024**3):.1f}GB)")
+    pgin, pgout = _read_paging_counters(os_name, vm_stat_out=vm_stat_out)
     _LAST_PAGING_SAMPLE_TIME = time.monotonic()
 
     gpu_load, gpu_ram = get_gpu_stats()
@@ -2486,22 +2703,164 @@ def get_host_stats():
     return host_total, qemu_stats, netsim_str, host_ram, host_swap, pgin, pgout, unmapped_qemu, netsim_ram_str, qemu_pids, gpu_load, gpu_ram, emu_gpu_stats, temp_str, disk_str, read_mb, write_mb, batt_str, qemu_avds
 
 
-def get_guest_stats(serial, known_model, is_booting, status):
+def _has_adb_transport_error(text: str, *, structured: bool) -> bool:
+    """Returns True if `text` contains ADB transport error markers."""
+    lower = text.lower()
+    if any(m in lower for m in ("adb:", "error:", "device offline",
+                                "unauthorized", "no devices")):
+        return True
+    return (not structured) and ("offline" in lower)
+
+
+def _top_output_has_adb_error(clean_top: str) -> bool:
+    """Checks `top` output for ADB transport errors without scanning procs."""
+    lines = clean_top.splitlines()
+    header_idx = None
+    for idx, line in enumerate(lines):
+        low = line.lower()
+        if ('%cpu' in low or '%idle' in low or 'tasks:' in low or
+                RE_GUEST_TOOLBOX_TICKS.search(line)):
+            header_idx = idx
+            break
+    if header_idx is not None:
+        preamble = '\n'.join(lines[:header_idx])
+        return bool(preamble and
+                    _has_adb_transport_error(preamble, structured=True))
+    return _has_adb_transport_error(clean_top, structured=False)
+
+
+class _GuestStatsTuple(tuple):
+    """6-tuple guest sample with explicit `shell_failed` and boot flag."""
+
+    shell_failed: bool = False
+    boot_state_known: bool = False
+
+    def __new__(
+        cls,
+        items: Iterable[Any],
+        *,
+        shell_failed: bool = False,
+        boot_state_known: bool | None = None,
+    ) -> _GuestStatsTuple:
+        obj = super().__new__(cls, items)
+        obj.shell_failed = bool(shell_failed)
+        obj.boot_state_known = (not obj.shell_failed
+                                if boot_state_known is None else
+                                bool(boot_state_known))
+        return obj
+
+
+class DaemonStatus(str, Enum):
+    RUNNING = "running"
+    ORPHANED = "orphaned"
+    EXITED = "exited"
+
+
+@dataclasses.dataclass(frozen=True)
+class ChipAttachSummary:
+    kind: str
+    attach_s: float
+    approximate: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class DaemonSummaryRecord:
+    pid: int
+    spawner: str
+    version: Optional[str]
+    grpc_port: Optional[int]
+    ready_s: Optional[float]
+    status: DaemonStatus
+    exit_reason: Optional[str]
+
+
+@dataclasses.dataclass(frozen=True)
+class EmulatorNetsimSummaryRecord:
+    key: str
+    serial: str
+    device_label: str
+    ambiguous: bool
+    state: str
+    ready_s: Optional[float]
+    connect_s: Optional[float]
+    chips: tuple[ChipAttachSummary, ...]
+    unknown_chip_count: int
+    wifi_associated_s: Optional[float]
+    disconnect_count: int
+    connected_time_s: float
+
+
+@dataclasses.dataclass(frozen=True)
+class PcapFileSummary:
+    path: str
+    bytes: int
+
+
+@dataclasses.dataclass(frozen=True)
+class PcapSummaryRecord:
+    enabled: bool = False
+    files: tuple[PcapFileSummary, ...] = ()
+    notes: tuple[str, ...] = ()
+
+
+@dataclasses.dataclass(frozen=True)
+class NetsimSummarySnapshot:
+    daemons: tuple[DaemonSummaryRecord, ...] = ()
+    restart_count: int = 0
+    stale_inis: tuple[str, ...] = ()
+    emulators: tuple[EmulatorNetsimSummaryRecord, ...] = ()
+    pcap: PcapSummaryRecord = dataclasses.field(
+        default_factory=PcapSummaryRecord)
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceSummaryMeta:
+    serial: str
+    avd_name: Optional[str] = None
+    avd_display_name: Optional[str] = None
+    model: Optional[str] = None
+    pid: Optional[int] = None
+    boot_state_known: bool = False
+    boot_observed_booting: bool = False
+    boot_completed: bool = False
+    boot_duration_secs: Optional[float] = None
+
+
+@dataclasses.dataclass(frozen=True)
+class HostEnvironmentInfo:
+    host_os: str
+    host_specs: str
+    host_cores: int
+    host_virtualization: bool
+    adb_version: str
+
+
+def get_guest_stats(serial, known_model, is_booting, status, adb_path=None):
     if status != 'device':
-        return known_model if known_model else f"Unknown ({status})", bool(
-            is_booting
-        ), f"N/A ({status})", f"N/A ({status})", f"N/A ({status})", f"N/A ({status})"
+        label = known_model if known_model else f"Unknown ({status})"
+        na = f"N/A ({status})"
+        return _GuestStatsTuple(
+            (label, bool(is_booting), na, na, na, na),
+            shell_failed=False,
+            boot_state_known=False,
+        )
+
+    def _run_adb(cmd, timeout):
+        return run_cmd(cmd, timeout=timeout, adb_path=adb_path)
 
     model = known_model
+    probe_boot_state_known = False
     if not model or "android" not in model.lower(
     ) or "unknown model" in model.lower() or "error:" in model.lower(
     ) or "adb:" in model.lower() or "offline" in model.lower() or (
             "Res: N/A" in model and (is_booting is None or is_booting)):
         script = 'm=$(getprop ro.product.model); v=$(getprop ro.build.version.release); a=$(getprop ro.build.version.sdk); b=$(getprop ro.build.id); w=$(wm size 2>/dev/null); c=$(getprop sys.boot_completed); echo "$m|!|$v|!|$a|!|$b|!|$w|!|$c"'
-        m_out = run_cmd(['adb', '-s', serial, 'shell', script],
-                        timeout=2).strip()
-        if m_out and not any(err in m_out.lower()
-                             for err in ("error:", "adb:", "offline")):
+        m_raw = _run_adb(['adb', '-s', serial, 'shell', script], timeout=2)
+        m_timed_out = bool(getattr(m_raw, 'timed_out', False))
+        m_out = m_raw.strip()
+        if (m_out and not m_timed_out and
+                not any(err in m_out.lower()
+                        for err in ("error:", "adb:", "offline"))):
             parts = m_out.split('|!|')
             # Empty getprop output early in boot is not a model.
             if len(parts) >= 6 and parts[0].strip():
@@ -2509,6 +2868,7 @@ def get_guest_stats(serial, known_model, is_booting, status):
                 ) if "size:" in parts[4].lower() else "N/A"
                 model = f"{parts[0]} | Android {parts[1]} (API {parts[2]}) | Build: {parts[3]} | Res: {res}"
                 is_booting = (parts[5].strip() != "1")
+                probe_boot_state_known = True
         else:
             model = known_model or "Unknown Model"
 
@@ -2523,12 +2883,22 @@ def get_guest_stats(serial, known_model, is_booting, status):
     # getprop (still booting) is not mistaken for a truncated reply.
     batch_script += "; echo '===ADB_MON_SPLIT==='"
 
-    out = run_cmd(['adb', '-s', serial, 'shell', batch_script], timeout=2.5)
+    out = _run_adb(['adb', '-s', serial, 'shell', batch_script], timeout=2.5)
+    batch_timed_out = bool(getattr(out, 'timed_out', False))
+    batch_readable = bool(
+        out and not _has_adb_transport_error(
+            out, structured=('===ADB_MON_SPLIT===' in out)))
+    batch_parts = out.split('===ADB_MON_SPLIT===') if batch_readable else []
+    # Require complete 4-separator framing and no subprocess timeout so
+    # mid-stream truncation after the 1st, 2nd, or 3rd marker flags
+    # shell_failed while still allowing parts[0] RAM parsing below.
+    batch_ok = (batch_readable and not batch_timed_out and
+                (len(batch_parts) >= 5 or
+                 (len(batch_parts) == 4 and bool(batch_parts[3].strip()))))
 
-    if out and not any(err in out.lower(
-    ) for err in ["no devices", "offline", "unauthorized", "error:", "adb:"]):
+    if batch_readable:
         try:
-            parts = out.split('===ADB_MON_SPLIT===')
+            parts = batch_parts
             mem_total, mem_avail, used, err_count = 0, 0, 0, 0
             data_space = "N/A"
 
@@ -2581,7 +2951,7 @@ def get_guest_stats(serial, known_model, is_booting, status):
                     err_count = int(err_str)
 
             # Five parts means the trailing separator arrived (see batch_script).
-            if len(parts) >= 5 or (len(parts) == 4 and parts[3].strip()):
+            if batch_ok:
                 is_booting = (parts[3].strip() != "1")
 
             if mem_total > 0:
@@ -2594,14 +2964,19 @@ def get_guest_stats(serial, known_model, is_booting, status):
     # rejects `-b`, so the guest shell falls back to an integer delay. Toolbox
     # top also dies of a divide-by-zero when its first frame spans no clock
     # ticks, so the fallback gets a second try.
-    out = run_cmd([
+    out = _run_adb([
         'adb', '-s', serial, 'shell',
         'top -b -n 2 -d 0.2 || top -n 2 -d 1 || top -n 2 -d 1'
     ],
-                  timeout=3)
+                   timeout=3)
+    top_timed_out = bool(getattr(out, 'timed_out', False))
+    clean_top = RE_ANSI.sub('', out) if out else ''
+    top_ok = bool(clean_top and not top_timed_out and
+                  not _top_output_has_adb_error(clean_top))
 
-    if out:
-        out = RE_ANSI.sub('', out)
+    boot_state_known = batch_ok or probe_boot_state_known
+    if top_ok:
+        out = clean_top
         # Toolbox top prints each frame's tick deltas instead of a %cpu line.
         # Its first frame spans only a few ticks, so a reply needs both `-n 2`
         # frames and the last one is used. The kernel's iowait counter can go
@@ -2610,7 +2985,12 @@ def get_guest_stats(serial, known_model, is_booting, status):
         if len(frames) >= 2 and int(frames[-1][1]) > 0:
             idle, total = map(int, frames[-1])
             busy = min(100.0, max(0.0, (total - idle) * 100.0 / total))
-            return model, is_booting, f"{busy:.1f}%", f"{busy:.1f}% (Cores unknown)", guest_ram, guest_swap
+            return _GuestStatsTuple(
+                (model, is_booting, f"{busy:.1f}%",
+                 f"{busy:.1f}% (Cores unknown)", guest_ram, guest_swap),
+                shell_failed=(not batch_ok),
+                boot_state_known=boot_state_known,
+            )
         target_block = out.split('Tasks:')[-1]
         for line in target_block.splitlines():
             line = line.strip()
@@ -2622,14 +3002,30 @@ def get_guest_stats(serial, known_model, is_booting, status):
                 if t_val >= 90:
                     diff, cores = max(0, t_val - i_val), max(
                         1, round(t_val / 100.0))
-                    return model, is_booting, f"{diff}%", f"{diff / cores:.1f}% (over {cores} cores)", guest_ram, guest_swap
+                    return _GuestStatsTuple(
+                        (model, is_booting, f"{diff}%",
+                         f"{diff / cores:.1f}% (over {cores} cores)",
+                         guest_ram, guest_swap),
+                        shell_failed=(not batch_ok),
+                        boot_state_known=boot_state_known,
+                    )
 
             elif (idle_match := RE_GUEST_CPU_ID.search(line)):
                 real_pct = max(
                     0.0, 100.0 - float(idle_match.group(1).replace(',', '.')))
-                return model, is_booting, f"{real_pct:.1f}%", f"{real_pct:.1f}% (Cores unknown)", guest_ram, guest_swap
+                return _GuestStatsTuple(
+                    (model, is_booting, f"{real_pct:.1f}%",
+                     f"{real_pct:.1f}% (Cores unknown)", guest_ram,
+                     guest_swap),
+                    shell_failed=(not batch_ok),
+                    boot_state_known=boot_state_known,
+                )
 
-    return model, is_booting, guest_diff, guest_real, guest_ram, guest_swap
+    return _GuestStatsTuple(
+        (model, is_booting, guest_diff, guest_real, guest_ram, guest_swap),
+        shell_failed=(not batch_ok or not top_ok),
+        boot_state_known=boot_state_known,
+    )
 
 
 def get_val(s, for_ts=False):
@@ -6127,16 +6523,9 @@ class NetsimTracker:
                                                  now_mono=now_mono)
 
     def _format_chip_summary(self, rec):
-        if rec['chip_attach_s']:
-            parts = []
-            for k in sorted(rec['chip_attach_s'].keys()):
-                val_s, is_approx = rec['chip_attach_s'][k]
-                prefix = '~' if is_approx else ''
-                parts.append(f"{k}:{prefix}{val_s:.1f}s")
-            return ','.join(parts)
-        if rec.get('unknown_chip_count', 0) > 0:
-            return f"chips={rec['unknown_chip_count']}"
-        return 'no-chips'
+        entries = ((k, rec['chip_attach_s'][k][0], rec['chip_attach_s'][k][1])
+                   for k in sorted(rec['chip_attach_s'].keys()))
+        return _format_chip_entries(entries, rec.get('unknown_chip_count', 0))
 
     def get_dashboard_snapshot(self, now_wall=None):
         if now_wall is None:
@@ -6244,71 +6633,130 @@ class NetsimTracker:
             fields[f'netsim_state_{key}'] = rec['state']
         return fields
 
-    def format_summary_sections(self, now_mono=None):
+    def _stale_ini_names(self) -> tuple[str, ...]:
+        return tuple(sorted(os.path.basename(p) for p in self.stale_inis))
+
+    def build_summary_snapshot(
+        self,
+        now_mono: float | None = None,
+        device_filter: DeviceTarget | None = None,
+    ) -> NetsimSummarySnapshot:
+        """Builds a typed, deterministically sorted netsim summary snapshot."""
         if now_mono is None:
             now_mono = time.monotonic()
-        lines = ["Netsim daemon lifecycle:"]
-        if not self.timeline and not self.daemons:
-            lines.append("  No netsimd daemon activity observed.")
-        else:
-            for d in self.daemons.values():
-                status = (f"EXITED({d.get('exit_reason')})" if d.get('exited')
-                          else ('ORPHANED' if d.get('orphaned') else 'RUNNING'))
-                ready_s = (f"{d['netsim_daemon_ready_s']:.2f}s"
-                           if d.get('netsim_daemon_ready_s') is not None else
-                           'N/A')
-                lines.append(
-                    f"  Daemon pid={d['pid']} spawner={d['spawner']} "
-                    f"version={d.get('version') or 'N/A'} port={d.get('grpc_port') or 'N/A'} "
-                    f"ready_s={ready_s} status={status} restarts={self.restart_count}"
-                )
-            for ts, ev in self.timeline:
-                t_str = time.strftime('%H:%M:%S', time.localtime(ts))
-                lines.append(f"  [{t_str}] {ev}")
-        lines.append("")
 
-        lines.append("Netsim attach:")
-        if not self.emulator_records:
-            lines.append("  No emulator netsim sessions recorded.")
-        else:
-            for key, rec in self.emulator_records.items():
-                ready_s = (f"{rec['netsim_daemon_ready_s']:.2f}s"
-                           if rec.get('netsim_daemon_ready_s') is not None else
-                           'N/A')
-                conn_s = (f"{rec['netsim_connect_s']:.2f}s"
-                          if rec.get('netsim_connect_s') is not None else 'N/A')
-                chips = self._format_chip_summary(rec)
-                wifi_s = (f"{rec['wifi_associated_s']:.2f}s" if
-                          rec.get('wifi_associated_s') is not None else 'N/A')
-                tot_conn = rec.get('connected_total_s', 0.0)
-                if rec.get('connected_start_mono') is not None:
-                    end = rec.get('missing_since_mono')
-                    if end is None:
-                        end = now_mono
-                    tot_conn += max(0.0, end - rec['connected_start_mono'])
-                amb = ' (ambiguous)' if rec.get('ambiguous') else ''
-                lines.append(
-                    f"  {key} ({rec.get('device_name') or rec['serial']}){amb}: "
-                    f"state={rec['state']} ready_s={ready_s} connect_s={conn_s} "
-                    f"chips=[{chips}] wifi_assoc_s={wifi_s} "
-                    f"disconnects={rec['disconnect_count']} connected_time={tot_conn:.1f}s"
-                )
-        lines.append("")
-
-        lines.append("Netsim pcap manifest:")
-        if not self.pcap_mgr.enabled:
-            lines.append("  Pcap collection disabled (pass --netsim-pcap).")
-        else:
-            if not self.pcap_mgr.copied_files:
-                lines.append("  No pcap files copied.")
+        raw_daemons = [
+            d for d in self.daemons.values()
+            if not d.get('client_mode_recorded')
+        ]
+        raw_daemons.sort(
+            key=lambda d: (d.get('create_time', 0.0), d.get('pid', 0)))
+        daemons = []
+        for d in raw_daemons:
+            if d.get('exited'):
+                status = DaemonStatus.EXITED
+                exit_reason = d.get('exit_reason') or 'unknown'
+            elif d.get('orphaned'):
+                status = DaemonStatus.ORPHANED
+                exit_reason = None
             else:
-                for path, meta in sorted(self.pcap_mgr.copied_files.items()):
-                    sz = meta[0] if isinstance(meta, tuple) else meta
-                    lines.append(f"  {path} ({sz} bytes)")
-            for note in self.pcap_mgr.skipped_notes:
-                lines.append(f"  Note: {note}")
-        lines.append("")
-        return lines
+                status = DaemonStatus.RUNNING
+                exit_reason = None
+            daemons.append(
+                DaemonSummaryRecord(
+                    pid=int(d['pid']),
+                    spawner=str(d.get('spawner', '')),
+                    version=d.get('version'),
+                    grpc_port=d.get('grpc_port'),
+                    ready_s=d.get('netsim_daemon_ready_s'),
+                    status=status,
+                    exit_reason=exit_reason,
+                ))
+
+        emulators = []
+        for key, rec in sorted(self.emulator_records.items()):
+            serial = rec['serial']
+            avd_id = rec.get('avd_id')
+            if not avd_id:
+                suffix = f'_{serial}'
+                if key.endswith(suffix) and len(key) > len(suffix):
+                    avd_id = key[:-len(suffix)]
+            if device_filter is not None and not device_filter.matches_identity(
+                    serial, avd_id, rec.get('device_name')):
+                continue
+            tot_conn = float(rec.get('connected_total_s', 0.0))
+            if rec.get('connected_start_mono') is not None:
+                end = rec.get('missing_since_mono')
+                if end is None:
+                    end = now_mono
+                tot_conn += max(0.0, end - rec['connected_start_mono'])
+            chips = tuple(
+                ChipAttachSummary(
+                    kind=str(k),
+                    attach_s=float(val_s),
+                    approximate=bool(is_approx),
+                ) for k, (
+                    val_s,
+                    is_approx) in sorted(rec.get('chip_attach_s', {}).items()))
+            emulators.append(
+                EmulatorNetsimSummaryRecord(
+                    key=str(key),
+                    serial=str(serial),
+                    device_label=str(rec.get('device_name') or serial),
+                    ambiguous=bool(rec.get('ambiguous', False)),
+                    state=str(rec['state']),
+                    ready_s=rec.get('netsim_daemon_ready_s'),
+                    connect_s=rec.get('netsim_connect_s'),
+                    chips=chips,
+                    unknown_chip_count=int(rec.get('unknown_chip_count', 0)),
+                    wifi_associated_s=rec.get('wifi_associated_s'),
+                    disconnect_count=int(rec.get('disconnect_count', 0)),
+                    connected_time_s=tot_conn,
+                ))
+
+        files = tuple(
+            PcapFileSummary(
+                path=str(path),
+                bytes=int(meta[0] if isinstance(meta, tuple) else meta),
+            ) for path, meta in sorted(self.pcap_mgr.copied_files.items()))
+        pcap = PcapSummaryRecord(
+            enabled=bool(self.pcap_mgr.enabled),
+            files=files,
+            notes=tuple(str(n) for n in self.pcap_mgr.skipped_notes),
+        )
+        return NetsimSummarySnapshot(
+            daemons=tuple(daemons),
+            restart_count=int(self.restart_count),
+            stale_inis=self._stale_ini_names(),
+            emulators=tuple(emulators),
+            pcap=pcap,
+        )
+
+    def format_summary_sections_for_snapshot(
+            self, snapshot: NetsimSummarySnapshot) -> list[str]:
+        """Formats human summary sections for a precomputed netsim snapshot.
+
+        Args:
+            snapshot: Immutable `NetsimSummarySnapshot` to format.
+
+        Returns:
+            List of rendered text lines for daemon, attach, and pcap sections.
+        """
+        return _format_summary_sections_from_snapshot(snapshot, self.timeline)
+
+    def format_summary_sections(self, now_mono=None, device_filter=None):
+        """Builds a netsim snapshot and formats its human summary sections.
+
+        Args:
+            now_mono: Optional monotonic timestamp override in seconds.
+            device_filter: Optional `DeviceTarget` to filter emulator records.
+
+        Returns:
+            List of rendered text lines for daemon, attach, and pcap sections.
+        """
+        snapshot = self.build_summary_snapshot(now_mono=now_mono,
+                                               device_filter=device_filter)
+        return self.format_summary_sections_for_snapshot(snapshot)
 
     def cleanup(self):
         """Turns off the captures this monitor enabled and harvests pcaps.
@@ -6319,6 +6767,92 @@ class NetsimTracker:
             return
         self._cleaned_up = True
         self.pcap_mgr.cleanup(self.daemons)
+
+
+def _format_chip_entries(
+    chips: Iterable[tuple[str, float, bool]],
+    unknown_chip_count: int = 0,
+) -> str:
+    """Formats chip attach timings shared by dashboard and summary views."""
+    parts = [
+        f"{kind}:{'~' if is_approx else ''}{attach_s:.1f}s"
+        for kind, attach_s, is_approx in chips
+    ]
+    if parts:
+        return ','.join(parts)
+    if unknown_chip_count > 0:
+        return f"chips={unknown_chip_count}"
+    return 'no-chips'
+
+
+def _format_summary_sections_from_snapshot(
+    snapshot: NetsimSummarySnapshot,
+    timeline: Iterable[tuple[float, str]],
+) -> list[str]:
+    """Formats daemon, attach, and pcap summary sections from a snapshot."""
+    timeline_list = list(timeline)
+    lines = ["Netsim daemon lifecycle:"]
+    if not timeline_list and not snapshot.daemons:
+        lines.append("  No netsimd daemon activity observed.")
+    else:
+        for d in snapshot.daemons:
+            if d.status == DaemonStatus.EXITED:
+                status = f"EXITED({d.exit_reason})"
+            elif d.status == DaemonStatus.ORPHANED:
+                status = 'ORPHANED'
+            else:
+                status = 'RUNNING'
+            ready_s = (f"{d.ready_s:.2f}s"
+                       if d.ready_s is not None else 'N/A')
+            lines.append(
+                f"  Daemon pid={d.pid} spawner={d.spawner} "
+                f"version={d.version or 'N/A'} port={d.grpc_port or 'N/A'} "
+                f"ready_s={ready_s} status={status} "
+                f"restarts={snapshot.restart_count}"
+            )
+        for ts, ev in timeline_list:
+            t_str = time.strftime('%H:%M:%S', time.localtime(ts))
+            lines.append(f"  [{t_str}] {ev}")
+    lines.append("")
+
+    lines.append("Netsim attach:")
+    if not snapshot.emulators:
+        lines.append("  No emulator netsim sessions recorded.")
+    else:
+        for rec in snapshot.emulators:
+            ready_s = (f"{rec.ready_s:.2f}s"
+                       if rec.ready_s is not None else 'N/A')
+            conn_s = (f"{rec.connect_s:.2f}s"
+                      if rec.connect_s is not None else 'N/A')
+            chips = _format_chip_entries(
+                ((c.kind, c.attach_s, c.approximate) for c in rec.chips),
+                rec.unknown_chip_count,
+            )
+            wifi_s = (f"{rec.wifi_associated_s:.2f}s"
+                      if rec.wifi_associated_s is not None else 'N/A')
+            amb = ' (ambiguous)' if rec.ambiguous else ''
+            lines.append(
+                f"  {rec.key} ({rec.device_label}){amb}: "
+                f"state={rec.state} ready_s={ready_s} connect_s={conn_s} "
+                f"chips=[{chips}] wifi_assoc_s={wifi_s} "
+                f"disconnects={rec.disconnect_count} "
+                f"connected_time={rec.connected_time_s:.1f}s"
+            )
+    lines.append("")
+
+    lines.append("Netsim pcap manifest:")
+    if not snapshot.pcap.enabled:
+        lines.append("  Pcap collection disabled (pass --netsim-pcap).")
+    else:
+        if not snapshot.pcap.files:
+            lines.append("  No pcap files copied.")
+        else:
+            for f in snapshot.pcap.files:
+                lines.append(f"  {f.path} ({f.bytes} bytes)")
+        for note in snapshot.pcap.notes:
+            lines.append(f"  Note: {note}")
+    lines.append("")
+    return lines
 
 
 def print_dashboard(os_name,
@@ -6631,7 +7165,55 @@ def format_boot_log(entries):
     return lines
 
 
-def _build_summary_lines(summary_data, end_time, ts_data):
+def _collect_host_environment(
+    summary_data: dict[str, Any],
+    adb_path: str | None = None,
+) -> HostEnvironmentInfo:
+    os_info = platform.platform()
+    cpu_cores_raw = os.cpu_count()
+    cpu_cores = int(cpu_cores_raw) if isinstance(cpu_cores_raw, int) else 0
+    adb_ver = summary_data.get('adb_version')
+    if not adb_ver:
+        adb_ver = "N/A"
+        adb_out = run_cmd(['adb', 'version'],
+                          timeout=2,
+                          stderr_devnull=True,
+                          adb_path=adb_path)
+        if adb_out:
+            out_lines = adb_out.splitlines()
+            if out_lines:
+                first_line = out_lines[0].strip()
+                if first_line and not first_line.lower().startswith(
+                    ('error:', 'adb:')):
+                    adb_ver = first_line
+                    summary_data['adb_version'] = adb_ver
+
+    is_vm = False
+    try:
+        if os.path.exists('/proc/cpuinfo'):
+            with open('/proc/cpuinfo', 'r') as f:
+                if 'hypervisor' in f.read():
+                    is_vm = True
+        elif platform.system() == "Darwin":
+            out = run_cmd(['sysctl', '-n', 'kern.hv_vmm_present'],
+                          timeout=2,
+                          stderr_devnull=True)
+            if out and out.strip() == '1':
+                is_vm = True
+    except (OSError, subprocess.SubprocessError):
+        # Virtualization detection is optional and best-effort across OSes.
+        pass
+
+    return HostEnvironmentInfo(
+        host_os=os_info,
+        host_specs=str(summary_data.get('hardware_specs', 'N/A')),
+        host_cores=cpu_cores,
+        host_virtualization=is_vm,
+        adb_version=adb_ver,
+    )
+
+
+def _build_summary_lines(summary_data, end_time, ts_data, adb_path=None):
     duration = max(0.1, end_time - summary_data['start_time'])
 
     def get_p95(col_name):
@@ -6691,35 +7273,11 @@ def _build_summary_lines(summary_data, end_time, ts_data):
     max_w = get_max('host_disk_write_mbs')
     p95_w = get_p95('host_disk_write_mbs')
 
-    os_info = platform.platform()
-    cpu_cores = os.cpu_count() or "Unknown"
-    adb_ver = summary_data.get('adb_version')
-    if not adb_ver:
-        adb_ver = "N/A"
-        adb_out = run_cmd(['adb', 'version'], timeout=2, stderr_devnull=True)
-        if adb_out:
-            out_lines = adb_out.splitlines()
-            if out_lines:
-                first_line = out_lines[0].strip()
-                if first_line and not first_line.lower().startswith(
-                    ('error:', 'adb:')):
-                    adb_ver = first_line
-                    summary_data['adb_version'] = adb_ver
-
-    is_vm = False
-    try:
-        if os.path.exists('/proc/cpuinfo'):
-            with open('/proc/cpuinfo', 'r') as f:
-                if 'hypervisor' in f.read():
-                    is_vm = True
-        elif platform.system() == "Darwin":
-            out = run_cmd(['sysctl', '-n', 'kern.hv_vmm_present'],
-                          timeout=2,
-                          stderr_devnull=True)
-            if out and out.strip() == '1':
-                is_vm = True
-    except Exception:
-        pass
+    env = _collect_host_environment(summary_data, adb_path=adb_path)
+    os_info = env.host_os
+    cpu_cores = env.host_cores if env.host_cores > 0 else "Unknown"
+    adb_ver = env.adb_version
+    is_vm = env.host_virtualization
 
     lines = [
         "Android Emulator & Device Resource Monitor Session Summary", "=" * 60,
@@ -7047,29 +7605,79 @@ def _build_summary_lines(summary_data, end_time, ts_data):
     return lines
 
 
+def _expand_tilde_path(raw: str, home: str | None = None) -> str:
+    """Expands leading tilde paths using os.path.expanduser by default."""
+    if not raw:
+        return raw
+    if home is None:
+        return os.path.expanduser(raw)
+    if not home:
+        return raw
+    if raw == '~':
+        return home
+    if raw.startswith('~/') or raw.startswith('~\\'):
+        rest = raw[2:].lstrip('/\\')
+        if not rest:
+            return home
+        sep = '\\' if ('\\' in home and '/' not in home) else '/'
+        return home.rstrip('/\\') + sep + rest
+    return raw
+
+
+def _resolve_output_dir(raw: str | None, home: str | None = None) -> str:
+    if raw is None or not str(raw).strip():
+        return '.'
+    return _expand_tilde_path(str(raw), home=home) or '.'
+
+
+_SAVE_REMEDIATION_HINT = (
+    "Check --out-dir permissions, open file locks, and available disk space.")
+
+
+def _format_save_error(kind: str, path: str, err: Exception) -> str:
+    return (f"Failed to write {kind} '{path}': {err}. "
+            f"{_SAVE_REMEDIATION_HINT}")
+
+
+class SaveOutcome(NamedTuple):
+    txt_path: str | None = None
+    csv_path: str | None = None
+    errors: tuple[str, ...] = ()
+
+
 def save_summary(summary_data,
                  end_time,
                  save_csv=False,
                  save_txt=True,
                  out_dir='.',
-                 is_autosave=False):
+                 is_autosave=False,
+                 *,
+                 print_console=True,
+                 print_status_lines=True,
+                 adb_path=None):
     if summary_data.get('iterations',
                         0) == 0 and (not save_csv or
                                      not summary_data.get('time_series', [])):
-        return
+        return SaveOutcome()
 
     ts_data = list(summary_data.get('time_series', []))
-    lines = (_build_summary_lines(summary_data, end_time, ts_data) if
-             (save_txt or not is_autosave) else [])
+    should_build_text = save_txt or (print_console and not is_autosave)
+    lines = (_build_summary_lines(
+        summary_data, end_time, ts_data, adb_path=adb_path)
+             if should_build_text else [])
 
-    out_dir_expanded = os.path.expanduser(out_dir) or '.'
+    out_dir_expanded = _resolve_output_dir(out_dir)
     if save_txt or (save_csv and ts_data):
         try:
             os.makedirs(out_dir_expanded, exist_ok=True)
-        except Exception:
+        except OSError:
+            # Write errors are surfaced cleanly per file below.
             pass
 
     file_ts = time.strftime('%Y%m%d_%H%M%S')
+    errors: list[str] = []
+    txt_path: Optional[str] = None
+    csv_path: Optional[str] = None
 
     txt_ok = not save_txt
     if save_txt:
@@ -7080,15 +7688,17 @@ def save_summary(summary_data,
             with open(filename, 'w', encoding='utf-8') as f:
                 f.write('\n'.join(lines))
             txt_ok = True
-            if not is_autosave:
+            txt_path = filename
+            if print_status_lines and not is_autosave:
                 print(
                     f"\n{Colors.GREEN}Session summary saved to {Colors.BOLD}{pathlib.Path(os.path.abspath(filename)).as_uri()}{Colors.RESET}"
                 )
         except Exception as e:
-            print(
-                f"\n{Colors.RED}Failed to save summary file: {e}{Colors.RESET}")
+            msg = _format_save_error('summary file', filename, e)
+            errors.append(msg)
+            print(f"\n{Colors.RED}{msg}{Colors.RESET}", file=sys.stderr)
 
-    if not is_autosave:
+    if print_console and not is_autosave:
         # Print summary to console as requested by user
         print("\n" + "=" * 60)
         print("SESSION SUMMARY (Console Output)")
@@ -7137,26 +7747,34 @@ def save_summary(summary_data,
                     writer.writerow(row_copy)
 
             csv_ok = True
-            if not is_autosave:
+            csv_path = csv_filename
+            if print_status_lines and not is_autosave:
                 print(
                     f"{Colors.GREEN}CSV exported to {Colors.BOLD}{pathlib.Path(os.path.abspath(csv_filename)).as_uri()}{Colors.RESET}"
                 )
         except Exception as e:
-            print(f"\n{Colors.RED}Failed to export CSV file: {e}{Colors.RESET}")
+            msg = _format_save_error('CSV file', csv_filename, e)
+            errors.append(msg)
+            print(f"\n{Colors.RED}{msg}{Colors.RESET}", file=sys.stderr)
 
     if not is_autosave:
-        for ok, cleanup_file in [
-            (txt_ok, "device_monitor_summary_autosave.txt"),
-            (csv_ok, "device_monitor_summary_autosave.csv"),
+        for should_clean, cleanup_file in [
+            (save_txt and txt_ok, "device_monitor_summary_autosave.txt"),
+            (save_csv and bool(ts_data) and
+             csv_ok, "device_monitor_summary_autosave.csv"),
         ]:
-            if not ok:
+            if not should_clean:
                 continue
             target = os.path.join(out_dir_expanded, cleanup_file)
             try:
                 if os.path.exists(target):
                     os.remove(target)
-            except Exception:
+            except OSError:
+                # Best-effort cleanup of superseded autosave file.
                 pass
+    return SaveOutcome(txt_path=txt_path,
+                        csv_path=csv_path,
+                        errors=tuple(errors))
 
 
 def handle_sigterm(signum, frame):
@@ -7179,7 +7797,52 @@ def _combined_bare_entry(active_entry, prior_bare):
     return combined
 
 
+_PER_EMU_NUMERIC_PREFIXES: tuple[str, ...] = (
+    'emu_cpu_tot_',
+    'emu_cpu_adj_',
+    'emu_ram_',
+    'emu_swap_',
+    'emu_errs_',
+    'emu_disk_pct_',
+    'qemu_cpu_',
+    'qemu_ram_',
+    'qemu_cs_',
+    'qemu_gpu_',
+)
+_PER_EMU_TS_PREFIXES: tuple[str, ...] = _PER_EMU_NUMERIC_PREFIXES + (
+    'netsim_state_',)
+_GUEST_TIME_SERIES_PREFIXES: tuple[str, ...] = _PER_EMU_TS_PREFIXES
+_GUEST_EXTRA_SERIES_PREFIXES: tuple[str, ...] = (
+    'qemu_threads_',
+    'qemu_cs_opt_',
+    'qemu_gpu_opt_',
+    'qemu_gpu_mem_',
+)
+
+
+def _has_unmigrated_bare_entries(summary_data: Mapping[str, Any],
+                                 serial: str) -> bool:
+    emu = summary_data.get('emulators', {}).get(serial)
+    if emu and emu.get('boot_log'):
+        return True
+    ns_col = f'netsim_state_{serial}'
+    for row in summary_data.get('time_series', ()):
+        if row.get(ns_col):
+            return True
+        for prefix in _PER_EMU_NUMERIC_PREFIXES:
+            val = row.get(f'{prefix}{serial}')
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                return True
+    for row in summary_data.get('extra_series', ()):
+        for prefix in _GUEST_EXTRA_SERIES_PREFIXES:
+            val = row.get(f'{prefix}{serial}')
+            if isinstance(val, (int, float)) and math.isfinite(val):
+                return True
+    return False
+
+
 def _retire_bare_entry_in_place(e_cur, summary_data):
+    serial = e_cur.get('current_serial', '')
     prior = e_cur.pop('_retired_prior_bare', None)
     has_samples = (bool(e_cur.get('boot_log')) or any(
         e_cur.get(f'{m}_iterations', 0) > 0
@@ -7188,6 +7851,8 @@ def _retire_bare_entry_in_place(e_cur, summary_data):
         snap = _combined_bare_entry(e_cur, prior) if prior else dict(e_cur)
         snap.pop('_retired_prior_bare', None)
         snap.pop('_series_start_iter', None)
+        snap.pop('_start_guest_timeouts', None)
+        snap.pop('_prior_device_meta', None)
         snap['boot_log'] = list(snap.get('boot_log', ()))
         snap['retired'] = True
         snap['host_exited'] = True
@@ -7203,21 +7868,11 @@ def _retire_bare_entry_in_place(e_cur, summary_data):
         e_cur[f'{metric}_max'] = 0.0
     e_cur['boot_log'] = []
     e_cur['_series_start_iter'] = summary_data.get('iterations', 0) + 1
-
-
-_PER_EMU_NUMERIC_PREFIXES = (
-    'emu_cpu_tot_',
-    'emu_cpu_adj_',
-    'emu_ram_',
-    'emu_swap_',
-    'emu_errs_',
-    'emu_disk_pct_',
-    'qemu_cpu_',
-    'qemu_ram_',
-    'qemu_cs_',
-    'qemu_gpu_',
-)
-_PER_EMU_TS_PREFIXES = _PER_EMU_NUMERIC_PREFIXES + ('netsim_state_',)
+    e_cur['_start_guest_timeouts'] = summary_data.get('guest_timeout_ticks',
+                                                      {}).get(serial, 0)
+    if serial in summary_data.get('device_metadata', {}):
+        e_cur['_prior_device_meta'] = summary_data['device_metadata'].pop(
+            serial)
 
 
 def _per_emulator_col_key(col):
@@ -7330,14 +7985,40 @@ def _can_migrate_bare_serial(summary_data,
     return True
 
 
+def _migrate_series_rows(
+    rows: Iterable[dict[str, Any]],
+    col_pairs: list[tuple[str, str]],
+    skip_rows: int,
+    *,
+    blank_is_missing: bool = False,
+) -> None:
+    for idx, row in enumerate(rows):
+        if idx < skip_rows:
+            continue
+        for old_col, new_col in col_pairs:
+            if old_col in row:
+                val = row.pop(old_col)
+                existing = row.get(new_col)
+                is_missing = (
+                    new_col not in row or
+                    (blank_is_missing and existing == "") or
+                    (isinstance(existing, float) and math.isnan(existing)))
+                if is_missing:
+                    row[new_col] = val
+
+
 def _migrate_summary_keys(summary_data, serial, storage_key):
     bare_entry = summary_data['emulators'].pop(serial, None)
     prior_bare = None
     start_iter = 0
+    start_guest_timeouts = 0
+    prior_device_meta = None
     if bare_entry is not None:
         bare_entry.pop('evicted', None)
         prior_bare = bare_entry.pop('_retired_prior_bare', None)
         start_iter = bare_entry.pop('_series_start_iter', 0)
+        start_guest_timeouts = bare_entry.pop('_start_guest_timeouts', 0)
+        prior_device_meta = bare_entry.pop('_prior_device_meta', None)
         if storage_key not in summary_data['emulators']:
             summary_data['emulators'][storage_key] = bare_entry
         else:
@@ -7356,8 +8037,8 @@ def _migrate_summary_keys(summary_data, serial, storage_key):
             dst.pop('evicted', None)
             for field in ('current_serial', 'current_pid', 'current_proc_id',
                           'first_seen', 'last_boot_log_time', 'is_booting',
-                          'boot_state_known', 'track_boot_stats',
-                          'boot_completed', 'last_status',
+                          'boot_state_known', 'boot_observed_booting',
+                          'track_boot_stats', 'boot_completed', 'last_status',
                           'online_indicator_until', 'last_seen', 'host_exited'):
                 if field in bare_entry and bare_entry[field] is not None:
                     dst[field] = bare_entry[field]
@@ -7373,28 +8054,46 @@ def _migrate_summary_keys(summary_data, serial, storage_key):
                 dst.pop('boot_finished_time', None)
         if prior_bare is not None:
             summary_data['emulators'][serial] = prior_bare
-    col_pairs = [
-        (f"{prefix}{serial}", f"{prefix}{storage_key}")
-        for prefix in ('emu_cpu_tot_', 'emu_cpu_adj_', 'emu_ram_', 'emu_swap_',
-                       'emu_errs_', 'emu_disk_pct_', 'qemu_cpu_', 'qemu_ram_',
-                       'qemu_cs_', 'qemu_gpu_', 'netsim_state_')
-    ]
+    col_pairs = [(f"{prefix}{serial}", f"{prefix}{storage_key}")
+                 for prefix in _GUEST_TIME_SERIES_PREFIXES]
     ts_rows = summary_data.get('time_series', ())
     skip_rows = 0
     if start_iter > 0 and ts_rows:
         total_iters = summary_data.get('iterations', len(ts_rows))
         first_iter = total_iters - len(ts_rows) + 1
         skip_rows = max(0, start_iter - first_iter)
-    for idx, row in enumerate(ts_rows):
-        if idx < skip_rows:
-            continue
-        for old_col, new_col in col_pairs:
-            if old_col in row:
-                val = row.pop(old_col)
-                existing = row.get(new_col)
-                if (new_col not in row or existing == "" or
-                    (isinstance(existing, float) and math.isnan(existing))):
-                    row[new_col] = val
+    _migrate_series_rows(ts_rows, col_pairs, skip_rows, blank_is_missing=True)
+
+    extra_pairs = [(f"{prefix}{serial}", f"{prefix}{storage_key}")
+                   for prefix in _GUEST_EXTRA_SERIES_PREFIXES]
+    _migrate_series_rows(summary_data.get('extra_series', ()),
+                         extra_pairs,
+                         skip_rows,
+                         blank_is_missing=False)
+
+    has_remaining = _has_unmigrated_bare_entries(summary_data, serial)
+    guest_timeouts = summary_data.get('guest_timeout_ticks')
+    if isinstance(guest_timeouts, dict) and serial in guest_timeouts:
+        total_to = guest_timeouts.pop(serial, 0)
+        prior_to = min(start_guest_timeouts, total_to)
+        migrated_to = max(0, total_to - prior_to)
+        if migrated_to > 0:
+            guest_timeouts[storage_key] = guest_timeouts.get(storage_key,
+                                                             0) + migrated_to
+        if prior_to > 0 and has_remaining:
+            guest_timeouts[serial] = prior_to
+
+    dev_meta = summary_data.get('device_metadata')
+    if isinstance(dev_meta, dict):
+        if not has_remaining:
+            if serial in dev_meta:
+                moved = dev_meta.pop(serial)
+                dev_meta.setdefault(storage_key, moved)
+        elif prior_device_meta is not None:
+            if serial in dev_meta:
+                moved = dev_meta.pop(serial)
+                dev_meta.setdefault(storage_key, moved)
+            dev_meta[serial] = prior_device_meta
 
 
 def compute_paging_stats(pgin, pgout, last_pgin, last_pgout, elapsed, os_name,
@@ -7761,6 +8460,8 @@ def _new_emulator_entry(*,
         'boot_log': [],
         'boot_state_known':
             bool(known_boot) if adb_seen else False,
+        'boot_observed_booting':
+            bool(is_booting) if (adb_seen and known_boot) else False,
         'is_booting':
             bool(is_booting) if (adb_seen and known_boot) else False,
         'track_boot_stats':
@@ -7816,6 +8517,7 @@ def _reset_restarted_emulator_entry(*,
     entry['last_boot_log_time'] = 0
     entry.pop('boot_finished_time', None)
     entry['boot_state_known'] = False
+    entry['boot_observed_booting'] = False
     entry['boot_completed'] = False
     entry['is_booting'] = False
     entry['track_boot_stats'] = bool(track_boot_stats)
@@ -7844,11 +8546,33 @@ def _update_emulator_display_name(*, entry: Dict[str, Any], name: str,
         entry['name'] = f"{effective_avd} | {entry['name'].split(' | ', 1)[1]}"
 
 
+def _try_migrate_bare_serial(
+    summary_data: dict[str, Any],
+    netsim_tracker: NetsimTracker,
+    bare_key_serials: set[str],
+    serial: str,
+    storage_key: str,
+    host_group: _HostGroupIdentity,
+) -> bool:
+    """Migrates a bare serial key to `storage_key` when `host_group` owns it."""
+    if not _can_migrate_bare_serial(summary_data,
+                                    netsim_tracker,
+                                    serial,
+                                    host_group.pid,
+                                    host_group.group_pids,
+                                    live_group_procs=host_group.group_procs):
+        return False
+    bare_key_serials.discard(serial)
+    _migrate_summary_keys(summary_data, serial, storage_key)
+    netsim_tracker.migrate_bare_record(serial, storage_key, time.monotonic())
+    return True
+
+
 def _reconcile_emulator_session_entry(
     *,
-    summary_data: Dict[str, Any],
+    summary_data: dict[str, Any],
     netsim_tracker: NetsimTracker,
-    bare_key_serials: Set[str],
+    bare_key_serials: set[str],
     serial: str,
     avd_name: Optional[str],
     model_part: str,
@@ -7930,16 +8654,10 @@ def _reconcile_emulator_session_entry(
     elif (not pid_changed and
           (existing_key == serial or serial in bare_key_serials or
            serial in netsim_tracker.emulator_records) and
-          _can_migrate_bare_serial(summary_data,
-                                   netsim_tracker,
-                                   serial,
-                                   host_group.pid,
-                                   host_group.group_pids,
-                                   live_group_procs=host_group.group_procs)):
-        bare_key_serials.discard(serial)
-        _migrate_summary_keys(summary_data, serial, storage_key)
-        netsim_tracker.migrate_bare_record(serial, storage_key,
-                                           time.monotonic())
+          _try_migrate_bare_serial(summary_data, netsim_tracker,
+                                   bare_key_serials, serial, storage_key,
+                                   host_group)):
+        pass
     else:
         bare_key_serials.discard(serial)
 
@@ -8036,21 +8754,274 @@ def _reconcile_emulator_session_entry(
                                       effective_avd=effective_avd)
 
 
-def main():
-    exit_code = 0
-    orig_sigterm = signal.getsignal(signal.SIGTERM)
-    orig_sigint = signal.getsignal(signal.SIGINT)
-    signal.signal(signal.SIGTERM, handle_sigterm)
-    signal.signal(signal.SIGINT, handle_sigterm)
+_GUEST_METRIC_INVALID_MARKERS = ("N/A", "Error", "Timeout", "Hang",
+                                 "Calculating")
+_HOST_METRIC_INVALID_MARKERS = ("Calculating", "N/A", "Unsupported", "Error",
+                                "Timeout")
 
+
+def _is_valid_metric_str(value: str,
+                         markers: tuple[str, ...] = _GUEST_METRIC_INVALID_MARKERS,
+                         *,
+                         first_segment: bool = False) -> bool:
+    """Returns True when `value` contains none of the placeholder/error `markers`."""
+    target = value.split(',', 1)[0] if first_segment else value
+    return not any(marker in target for marker in markers)
+
+
+class ExitReason(str, Enum):
+    ONCE_COMPLETED = "once_completed"
+    DURATION_ELAPSED = "duration_elapsed"
+    INTERRUPTED = "interrupted"
+
+
+class AgentErrorCode(str, Enum):
+    INVALID_ARGUMENT = "invalid_argument"
+    ADB_NOT_FOUND = "adb_not_found"
+    DEVICE_NOT_FOUND = "device_not_found"
+    OUTPUT_WRITE_FAILED = "output_write_failed"
+    INTERNAL_ERROR = "internal_error"
+
+
+_MAX_DURATION_SECS = 365.0 * 86_400.0
+
+
+class CliValidationError(Exception):
+
+    def __init__(self, code: AgentErrorCode, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+_ADB_PATH_REMEDIATION_HINT = (
+    "Pass a path to an executable 'adb' binary or omit --adb-path to use "
+    "PATH/ANDROID_HOME discovery.")
+_OUTPUT_DIR_REMEDIATION_HINT = (
+    "Pass a writable directory via --out-dir/--netsim-pcap or pass "
+    "--no-summary.")
+
+
+@dataclasses.dataclass(frozen=True)
+class DeviceTarget:
+    """Validated target specifier for `--device <serial|avd|display_name>`."""
+
+    raw: str
+
+    @classmethod
+    def parse(cls, raw: str) -> DeviceTarget:
+        trimmed = raw.strip() if isinstance(raw, str) else ""
+        if not trimmed:
+            raise CliValidationError(
+                AgentErrorCode.INVALID_ARGUMENT,
+                f"Invalid --device '{raw}': must not be empty "
+                "(pass a serial such as 'emulator-5554' or an AVD name "
+                "such as 'Pixel_8')",
+            )
+        return cls(trimmed)
+
+    def matches_serial(self, serial: str) -> bool:
+        return serial == self.raw
+
+    def matches_identity(
+        self,
+        serial: str,
+        avd_id: str | None = None,
+        display_name: str | None = None,
+    ) -> bool:
+        return (self.matches_serial(serial) or
+                (bool(avd_id) and avd_id == self.raw) or
+                (bool(display_name) and display_name == self.raw))
+
+
+class PcapOutputMode(str, Enum):
+    DISABLED = 'disabled'
+    IN_TARGET_DIR = 'in_target_dir'
+    CUSTOM_DIR = 'custom_dir'
+
+
+class OutputWritePlan(NamedTuple):
+    target_dir: str
+    save_txt: bool
+    save_csv: bool
+    pcap_mode: PcapOutputMode = PcapOutputMode.DISABLED
+    custom_pcap_dir_path: Optional[str] = None
+
+    @classmethod
+    def from_args(cls,
+                  args: argparse.Namespace,
+                  home: Optional[str] = None) -> OutputWritePlan:
+        raw_pcap = getattr(args, 'netsim_pcap', None)
+        if raw_pcap is None:
+            pcap_mode = PcapOutputMode.DISABLED
+            custom_pcap: Optional[str] = None
+        elif not str(raw_pcap).strip():
+            pcap_mode = PcapOutputMode.IN_TARGET_DIR
+            custom_pcap = None
+        else:
+            pcap_mode = PcapOutputMode.CUSTOM_DIR
+            custom_pcap = _expand_tilde_path(str(raw_pcap).strip(), home=home)
+        return cls(
+            target_dir=_resolve_output_dir(getattr(args, 'out_dir', None),
+                                           home=home),
+            save_txt=not bool(getattr(args, 'no_summary', False)),
+            save_csv=bool(getattr(args, 'csv', False)),
+            pcap_mode=pcap_mode,
+            custom_pcap_dir_path=custom_pcap,
+        )
+
+    def writes_target_dir(self) -> bool:
+        return (self.save_txt or self.save_csv or
+                self.pcap_mode == PcapOutputMode.IN_TARGET_DIR)
+
+    def custom_pcap_dir(self) -> Optional[str]:
+        return (self.custom_pcap_dir_path
+                if self.pcap_mode == PcapOutputMode.CUSTOM_DIR else None)
+
+    def netsim_pcap_arg(self) -> Optional[str]:
+        """Adapts typed pcap mode for NetsimTracker(pcap_dir=...), which uses '' for default dir."""
+        if self.pcap_mode == PcapOutputMode.DISABLED:
+            return None
+        if self.pcap_mode == PcapOutputMode.IN_TARGET_DIR:
+            return ''
+        return self.custom_pcap_dir_path
+
+
+class ValidatedCliConfig(NamedTuple):
+    adb_path: Optional[str]
+    device_filter: Optional[DeviceTarget]
+    duration: Optional[float]
+    output_plan: OutputWritePlan
+
+
+class SessionOutcome(NamedTuple):
+    summary_data: dict[str, Any]
+    exit_code: int
+    exit_reason: ExitReason
+    target_device_seen: bool
+    save_outcome: SaveOutcome
+    error_message: Optional[str] = None
+
+
+def _is_windows_abs_or_drive_prefixed(raw: str) -> bool:
+    if raw.startswith('/') or raw.startswith('\\'):
+        return True
+    return len(raw) >= 2 and raw[0].isascii() and raw[0].isalpha() and raw[1] == ':'
+
+
+def _resolve_adb_path_for_os(
+    raw: str,
+    cwd: str,
+    home: Optional[str] = None,
+    is_windows: bool = False,
+) -> str:
+    """Resolves `--adb-path` against `cwd`/`home` without `$PATH` lookup or `\\\\?\\` prefixes."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise CliValidationError(
+            AgentErrorCode.INVALID_ARGUMENT,
+            f"Invalid --adb-path '{raw}': must not be empty "
+            "(pass a path such as '/path/to/adb' or omit --adb-path)",
+        )
+    expanded = _expand_tilde_path(raw, home=home)
+    if is_windows:
+        if _is_windows_abs_or_drive_prefixed(expanded):
+            return expanded
+        if '\\' in cwd:
+            base = cwd.rstrip('\\/')
+            rel = expanded
+            if rel.startswith('.\\') or rel.startswith('./'):
+                rel = rel[2:]
+            return f"{base}\\{rel}"
+        return os.path.join(cwd, expanded)
+    if os.path.isabs(expanded):
+        return expanded
+    return os.path.join(cwd, expanded)
+
+
+def _validate_adb_binary(path: str, is_windows: Optional[bool] = None) -> str:
+    if is_windows is None:
+        is_windows = (os.name == 'nt')
+    try:
+        st = os.stat(path)
+    except OSError as err:
+        raise CliValidationError(
+            AgentErrorCode.ADB_NOT_FOUND,
+            f"Invalid --adb-path '{path}': {err}. "
+            f"{_ADB_PATH_REMEDIATION_HINT}",
+        ) from err
+    if not stat.S_ISREG(st.st_mode):
+        raise CliValidationError(
+            AgentErrorCode.ADB_NOT_FOUND,
+            f"Invalid --adb-path '{path}': path is not a regular file. "
+            f"{_ADB_PATH_REMEDIATION_HINT}",
+        )
+    if not is_windows and not (stat.S_IMODE(st.st_mode) & 0o111):
+        raise CliValidationError(
+            AgentErrorCode.ADB_NOT_FOUND,
+            f"Invalid --adb-path '{path}': file is not executable. "
+            f"{_ADB_PATH_REMEDIATION_HINT}",
+        )
+    return path
+
+
+def _validate_duration(raw: float) -> float:
+    if not isinstance(raw, (int, float)) or not math.isfinite(
+            raw) or raw <= 0.0 or raw > _MAX_DURATION_SECS:
+        raise CliValidationError(
+            AgentErrorCode.INVALID_ARGUMENT,
+            f"Invalid --duration '{raw}': must be a finite number > 0 and <= {_MAX_DURATION_SECS}"
+        )
+    return float(raw)
+
+
+def _probe_output_dir_writable(target_dir: str) -> None:
+    if os.path.exists(target_dir) and not os.path.isdir(target_dir):
+        raise CliValidationError(
+            AgentErrorCode.OUTPUT_WRITE_FAILED,
+            f"Output path '{target_dir}' exists and is not a directory. "
+            f"{_OUTPUT_DIR_REMEDIATION_HINT}",
+        )
+    try:
+        os.makedirs(target_dir, exist_ok=True)
+    except OSError as err:
+        raise CliValidationError(
+            AgentErrorCode.OUTPUT_WRITE_FAILED,
+            f"Cannot create output directory '{target_dir}': {err}. "
+            f"{_OUTPUT_DIR_REMEDIATION_HINT}",
+        ) from err
+    probe_name = f".erm_write_probe_{os.getpid()}_{time.time_ns()}"
+    probe_path = os.path.join(target_dir, probe_name)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(probe_path, flags, 0o600)
+        os.close(fd)
+    except OSError as err:
+        raise CliValidationError(
+            AgentErrorCode.OUTPUT_WRITE_FAILED,
+            f"Output directory '{target_dir}' is not writable: {err}. "
+            f"{_OUTPUT_DIR_REMEDIATION_HINT}",
+        ) from err
+    try:
+        os.remove(probe_path)
+    except OSError:
+        # Best-effort cleanup of the temporary write-probe file.
+        pass
+
+
+def parse_cli_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Cross-platform Android Emulator & Device Resource Monitor."
     )
-
-    parser.add_argument('-1',
-                        '--once',
-                        action='store_true',
-                        help="Print metrics once and exit")
+    bound_group = parser.add_mutually_exclusive_group()
+    bound_group.add_argument('-1',
+                             '--once',
+                             action='store_true',
+                             help="Print metrics once and exit")
+    bound_group.add_argument(
+        '--duration',
+        type=float,
+        default=None,
+        help="Stop automatically after monitoring for the specified seconds")
     parser.add_argument('--no-summary',
                         action='store_true',
                         help="Disable saving the session summary file")
@@ -8060,7 +9031,7 @@ def main():
     parser.add_argument(
         '-o',
         '--out-dir',
-        default='.',
+        default=None,
         help="Directory to save session summaries and CSV files")
     parser.add_argument('-i',
                         '--interval',
@@ -8096,854 +9067,1619 @@ def main():
         help=
         "Disable tailing netsimd stderr logs (process, ini, lock, and socket tracking continue)"
     )
-    args = parser.parse_args()
-    args.interval = max(1.0, min(10.0, args.interval))
+    parser.add_argument(
+        '--adb-path',
+        default=None,
+        help="Explicit path to the adb executable, bypassing PATH/SDK discovery"
+    )
+    parser.add_argument(
+        '--device',
+        default=None,
+        help="Scope monitoring to one device serial, AVD ID, or AVD display name"
+    )
+    return parser.parse_args(argv)
 
-    os_name = platform.system()
-    hardware_specs = get_static_hardware_info()
-    iter_count, last_pgin, last_pgout, prev_term_width = 0, 0, 0, 0
-    paging_str, paging_in_rate, paging_out_rate = "Calculating...", 0.0, 0.0
-    last_time = time.monotonic()
-    prev_paging_sample = _LAST_PAGING_SAMPLE_TIME
-    last_auto_save = time.time()
-    prev_stats, device_names = {}, {}
-    disconnect_times, serial_pids, serial_group_pids = {}, {}, {}
-    serial_group_procs = {}
-    seen_offline_without_host, host_exited_serials = set(), set()
-    bare_key_serials = set()
-    _LAST_NETSIMD_PROCS.clear()
-    _LAST_EMU_GROUP_PIDS.clear()
-    _LAST_EMU_GROUP_INFO.clear()
-    _LAST_PRIMARY_PROC_ID.clear()
 
-    netsim_tracker = NetsimTracker(
-        pcap_dir=getattr(args, 'netsim_pcap', None),
-        pcap_max_mb=getattr(args, 'netsim_pcap_max_mb', 500),
-        enable_log=not getattr(args, 'no_netsim_log', False),
-        out_dir=args.out_dir,
+def validate_cli_args(
+    args: argparse.Namespace,
+    *,
+    cwd: Optional[str] = None,
+    home: Optional[str] = None,
+    is_windows: Optional[bool] = None,
+    discover_adb=None,
+) -> ValidatedCliConfig:
+    if cwd is None:
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = '.'
+    if is_windows is None:
+        is_windows = (os.name == 'nt')
+    if discover_adb is None:
+        discover_adb = discover_adb_path
+
+    # Pure argument validation strictly precedes filesystem side effects.
+    duration = (_validate_duration(args.duration) if getattr(
+        args, 'duration', None) is not None else None)
+    device_filter = (DeviceTarget.parse(args.device) if getattr(
+        args, 'device', None) is not None else None)
+
+    raw_adb = getattr(args, 'adb_path', None)
+    if raw_adb is not None:
+        resolved_adb = _resolve_adb_path_for_os(raw_adb,
+                                                cwd,
+                                                home=home,
+                                                is_windows=is_windows)
+        adb_path = _validate_adb_binary(resolved_adb, is_windows=is_windows)
+    else:
+        discovered = discover_adb()
+        if discovered is None and device_filter is not None:
+            raise CliValidationError(
+                AgentErrorCode.ADB_NOT_FOUND,
+                "adb executable not found on PATH or in Android SDK; pass --adb-path <path>"
+            )
+        adb_path = None
+
+    output_plan = OutputWritePlan.from_args(args, home=home)
+    if output_plan.writes_target_dir():
+        _probe_output_dir_writable(output_plan.target_dir)
+    custom_pcap = output_plan.custom_pcap_dir()
+    if custom_pcap is not None and (not output_plan.writes_target_dir() or
+                                    custom_pcap != output_plan.target_dir):
+        _probe_output_dir_writable(custom_pcap)
+
+    return ValidatedCliConfig(adb_path=adb_path,
+                               device_filter=device_filter,
+                               duration=duration,
+                               output_plan=output_plan)
+
+
+def _emulator_identity(
+        serial: str, qemu_avds: Mapping[str, Any],
+        emu_group_info: Mapping[str,
+                                Any]) -> Tuple[Optional[str], Optional[str]]:
+    info = emu_group_info.get(serial)
+    avd_id = None
+    display_name = None
+    if isinstance(info, dict):
+        avd_id = info.get('avd_id') or None
+        display_name = info.get('display_name') or None
+    if not avd_id:
+        avd_id = qemu_avds.get(serial) or None
+    return avd_id, display_name
+
+
+def _sanitize_interval(interval: float) -> float:
+    if not isinstance(interval, (int, float)) or not math.isfinite(interval):
+        return 2.0
+    return max(1.0, min(10.0, float(interval)))
+
+
+@dataclasses.dataclass(frozen=True)
+class _HostSample:
+    """Typed container for the 19-element tuple returned by `get_host_stats()`."""
+
+    host_total: str = "Calculating..."
+    qemu_stats: dict[str, Any] = dataclasses.field(default_factory=dict)
+    netsim_cpu: str = "N/A"
+    host_ram: str = "N/A"
+    host_swap: str = "N/A"
+    pgin: int = 0
+    pgout: int = 0
+    unmapped_qemu: list[Any] = dataclasses.field(default_factory=list)
+    netsim_ram: str = "N/A"
+    qemu_pids: dict[str, Any] = dataclasses.field(default_factory=dict)
+    gpu_load: str = "N/A"
+    gpu_ram: str = "N/A"
+    emu_gpu_stats: dict[str, Any] = dataclasses.field(default_factory=dict)
+    temp_str: str = "N/A"
+    disk_str: str = "N/A"
+    read_mb: float = 0.0
+    write_mb: float = 0.0
+    batt_str: str = "N/A"
+    qemu_avds: dict[str, Any] = dataclasses.field(default_factory=dict)
+
+    @classmethod
+    def initial(cls) -> _HostSample:
+        return cls()
+
+    @classmethod
+    def error(cls, exc: BaseException) -> _HostSample:
+        return cls(host_total=f"Error: {exc}")
+
+    @classmethod
+    def from_tuple(cls, raw: tuple[Any, ...]) -> _HostSample:
+        return cls(
+            host_total=raw[0] if len(raw) > 0 else "N/A",
+            qemu_stats=raw[1] if len(raw) > 1 else {},
+            netsim_cpu=raw[2] if len(raw) > 2 else "N/A",
+            host_ram=raw[3] if len(raw) > 3 else "N/A",
+            host_swap=raw[4] if len(raw) > 4 else "N/A",
+            pgin=raw[5] if len(raw) > 5 else 0,
+            pgout=raw[6] if len(raw) > 6 else 0,
+            unmapped_qemu=raw[7] if len(raw) > 7 else [],
+            netsim_ram=raw[8] if len(raw) > 8 else "N/A",
+            qemu_pids=raw[9] if len(raw) > 9 else {},
+            gpu_load=raw[10] if len(raw) > 10 else "N/A",
+            gpu_ram=raw[11] if len(raw) > 11 else "N/A",
+            emu_gpu_stats=raw[12] if len(raw) > 12 else {},
+            temp_str=raw[13] if len(raw) > 13 else "N/A",
+            disk_str=raw[14] if len(raw) > 14 else "N/A",
+            read_mb=raw[15] if len(raw) > 15 else 0.0,
+            write_mb=raw[16] if len(raw) > 16 else 0.0,
+            batt_str=raw[17] if len(raw) > 17 else "N/A",
+            qemu_avds=raw[18] if len(raw) > 18 else {},
+        )
+
+    def with_timeout_marker(self) -> _HostSample:
+        ht = self.host_total
+        if "Timeout" not in ht and "Calculating" not in ht:
+            return dataclasses.replace(self, host_total=f"{ht} (Timeout)")
+        return self
+
+
+@dataclasses.dataclass
+class _ActiveTasks:
+    """In-flight background futures managed by `_MonitorSession`."""
+
+    host: Optional[concurrent.futures.Future[Any]] = None
+    devices: Optional[concurrent.futures.Future[dict[str, str]]] = None
+    guests: dict[str, concurrent.futures.Future[Any]] = dataclasses.field(
+        default_factory=dict)
+
+
+@dataclasses.dataclass(frozen=True)
+class _GuestTickResult:
+    """Per-tick guest metric strings and freshness flags keyed by ADB serial."""
+
+    metrics: dict[str, tuple[str, str, str, str]]
+    fresh: dict[str, bool]
+
+
+@dataclasses.dataclass(frozen=True)
+class _TickContext:
+    """Immutable per-tick snapshot passed across `_MonitorSession` pipeline stages."""
+
+    loop_start: float
+    has_deadline: bool
+    raw_devices: dict[str, str]
+    devices: dict[str, str]
+    connected: set[str]
+    host: _HostSample
+    host_fresh: bool
+    host_scan_pending: bool
+    clean_spawned_guests: set[str]
+    last_emu_group_pids: dict[str, Any]
+    last_emu_group_info: dict[str, Any]
+    last_primary_proc_id: dict[str, Any]
+
+
+def _update_device_summary_meta(
+    summary_data: dict[str, Any],
+    storage_key: str,
+    serial: str,
+    avd_name: Optional[str],
+    avd_display_name: Optional[str],
+    model: Optional[str],
+    e_data: Mapping[str, Any],
+) -> None:
+    dev_meta = summary_data.setdefault('device_metadata', {})
+    prev = dev_meta.get(storage_key)
+    clean_model = (model if
+                   (model and not str(model).startswith('Unknown')) else
+                   (prev.model if prev else None))
+    clean_avd = avd_name or (prev.avd_name if prev else None)
+    clean_disp = avd_display_name or (prev.avd_display_name if prev else None)
+    pid_raw = e_data.get('current_pid')
+    pid = int(pid_raw) if pid_raw else (prev.pid if prev else None)
+    boot_known = bool(e_data.get('boot_state_known', False))
+    boot_obs = bool(e_data.get('boot_observed_booting', False))
+    boot_done = bool(e_data.get('boot_completed', False))
+    boot_dur = None
+    if (e_data.get('first_seen') is not None and
+            e_data.get('boot_finished_time') is not None):
+        boot_dur = max(
+            0.0,
+            float(e_data['boot_finished_time']) - float(e_data['first_seen']))
+    dev_meta[storage_key] = DeviceSummaryMeta(
+        serial=serial,
+        avd_name=clean_avd,
+        avd_display_name=clean_disp,
+        model=clean_model,
+        pid=pid,
+        boot_state_known=boot_known,
+        boot_observed_booting=boot_obs,
+        boot_completed=boot_done,
+        boot_duration_secs=boot_dur,
     )
 
-    summary_data = {
-        'start_time': time.time(),
-        'start_time_monotonic': time.monotonic(),
-        'iterations': 0,
-        'hardware_specs': hardware_specs,
-        'host_cpu_iterations': 0,
-        'host_cpu_sum': 0.0,
-        'host_cpu_max': 0.0,
-        'host_ram_iterations': 0,
-        'host_ram_sum': 0.0,
-        'host_ram_max': 0.0,
-        'netsim_cpu_iterations': 0,
-        'netsim_cpu_sum': 0.0,
-        'netsim_cpu_max': 0.0,
-        'netsim_ram_iterations': 0,
-        'netsim_ram_sum': 0.0,
-        'netsim_ram_max': 0.0,
-        'emulators': {},
-        'time_series': deque(maxlen=43200)
-    }
 
-    executor = concurrent.futures.ThreadPoolExecutor(max_workers=40)
-    timeout_bound = args.interval + 1.0
+class _MonitorSession:
+    """Stateful monitoring session mirroring Rust's `Monitor` tick pipeline."""
 
-    # State Dictionaries securely resolve the critical Thread Pool Starvation bugs
-    active_tasks = {'host': None, 'devices': None, 'guests': {}}
-    last_devices = {}
-    last_host_res = ("Calculating...", {}, "N/A", "N/A", "N/A", 0, 0, [], "N/A",
-                     {}, "N/A", "N/A", {}, "N/A", "N/A", 0.0, 0.0, "N/A", {})
-    last_guest_res = {}
+    def __init__(self, args: argparse.Namespace,
+                 config: ValidatedCliConfig) -> None:
+        self.args = args
+        self.config = config
+        self.interval: float = _sanitize_interval(args.interval)
+        self.device_filter = config.device_filter
+        self.explicit_adb = config.adb_path
+        self.output_plan = config.output_plan
+        self.out_dir_resolved = self.output_plan.target_dir
+        self.end_deadline: Optional[float] = None
 
-    try:
-        if not args.headless:
-            setup_alt_screen(args.once, args.headless)
-        while True:
-            loop_start = time.monotonic()
-            has_deadline = iter_count > 0 and not args.once
+        self.exit_code = 0
+        self.exit_reason: ExitReason = ExitReason.INTERRUPTED
+        self.target_device_seen = False
+        self.save_outcome = SaveOutcome()
+        self.error_message: Optional[str] = None
 
-            # Asynchronously deduce host-level states strictly separated from main rendering thread
-            if active_tasks['host'] is None:
-                active_tasks['host'] = executor.submit(get_host_stats)
+        self.os_name = platform.system()
+        self.hardware_specs = 'N/A'
+        self.netsim_tracker: Optional[NetsimTracker] = None
+        self.executor: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        self._runtime_ready = False
+        self._alt_screen_entered = False
 
-            # Poll active devices attached to host asynchronously, but give
-            # this tick's query until the tick deadline so new guests are
-            # queried on the tick adb first lists them.
-            if active_tasks['devices'] is None:
-                active_tasks['devices'] = executor.submit(get_devices)
-            if not active_tasks['devices'].done():
-                devices_timeout = (max(
-                    0.0, args.interval -
-                    (time.monotonic() - loop_start)) if has_deadline else None)
-                concurrent.futures.wait([active_tasks['devices']],
-                                        timeout=devices_timeout)
-            if active_tasks['devices'].done():
-                try:
-                    last_devices = active_tasks['devices'].result()
-                except Exception:
-                    pass
-                active_tasks['devices'] = None
+        self.iter_count = 0
+        self.last_pgin = 0
+        self.last_pgout = 0
+        self.prev_term_width = 0
+        self.paging_str = "Calculating..."
+        self.paging_in_rate = 0.0
+        self.paging_out_rate = 0.0
+        self.last_time = time.monotonic()
+        self.prev_paging_sample = _LAST_PAGING_SAMPLE_TIME
+        self.last_auto_save = time.time()
 
-            devices = last_devices
-            connected = set(devices.keys())
+        self.prev_stats: dict[str, float] = {}
+        self.device_names: dict[str, str] = {}
+        self.disconnect_times: dict[str, float] = {}
+        self.serial_pids: dict[str, Any] = {}
+        self.serial_group_pids: dict[str, Any] = {}
+        self.serial_group_procs: dict[str, Any] = {}
+        self.seen_offline_without_host: set[str] = set()
+        self.host_exited_serials: set[str] = set()
+        self.bare_key_serials: set[str] = set()
+        self.matched_serials: set[str] = set()
 
-            for s, e_data in summary_data['emulators'].items():
-                if e_data.get('current_serial', s) not in connected:
-                    e_data['last_status'] = 'offline'
-                    e_data['online_indicator_until'] = 0
+        self.summary_data: dict[str, Any] = {
+            'start_time': time.time(),
+            'start_time_monotonic': time.monotonic(),
+            'iterations': 0,
+            'hardware_specs': self.hardware_specs,
+            'host_cpu_iterations': 0,
+            'host_cpu_sum': 0.0,
+            'host_cpu_max': 0.0,
+            'host_ram_iterations': 0,
+            'host_ram_sum': 0.0,
+            'host_ram_max': 0.0,
+            'netsim_cpu_iterations': 0,
+            'netsim_cpu_sum': 0.0,
+            'netsim_cpu_max': 0.0,
+            'netsim_ram_iterations': 0,
+            'netsim_ram_sum': 0.0,
+            'netsim_ram_max': 0.0,
+            'emulators': {},
+            'time_series': deque(maxlen=43200),
+            'netsim_summary': None,
+            'exit_reason': ExitReason.INTERRUPTED,
+            'host_timeout_ticks': 0,
+            'guest_timeout_ticks': {},
+            'device_metadata': {},
+        }
 
-            for s in list(active_tasks['guests'].keys()):
-                if s not in devices:
-                    active_tasks['guests'][s].cancel()
-                    del active_tasks['guests'][s]
+        self.active_tasks = _ActiveTasks()
+        self.last_devices: dict[str, str] = {}
+        self.last_host_sample: _HostSample = _HostSample.initial()
+        self.last_guest_res: dict[str, Any] = {}
 
-            # Submits tasks cleanly while avoiding uncompleted background threads from compounding latency
-            clean_spawned_guests = set()
-            for s in devices:
-                if s not in active_tasks['guests']:
-                    storage_key = _storage_key_for_serial(
-                        summary_data.get('emulators', {}), s) or s
-                    e_entry = summary_data.get('emulators',
-                                               {}).get(storage_key, {})
-                    stale_prior = bool(
-                        e_entry.get('evicted') or
-                        ((e_entry.get('host_exited') or s in host_exited_serials
-                          or s in seen_offline_without_host) and
-                         (devices[s] == 'device' or s in disconnect_times)))
-                    known_model = "" if stale_prior else device_names.get(s, "")
-                    is_booting = (None if stale_prior else
-                                  (e_entry.get('is_booting', False) if
-                                   e_entry.get('boot_state_known') else None))
-                    if stale_prior:
-                        clean_spawned_guests.add(s)
-                    active_tasks['guests'][s] = executor.submit(
-                        get_guest_stats, s, known_model, is_booting,
-                        devices[s])
+    def _emit_non_tui_warning(self, message: str) -> None:
+        if not self._alt_screen_entered:
+            print(message, file=sys.stderr)
 
-            futures_to_wait = [active_tasks['host']] + [
-                active_tasks['guests'][s]
-                for s in devices
-                if s in active_tasks['guests']
-            ]
+    def _init_runtime(self) -> None:
+        _LAST_NETSIMD_PROCS.clear()
+        _LAST_EMU_GROUP_PIDS.clear()
+        _LAST_EMU_GROUP_INFO.clear()
+        _LAST_PRIMARY_PROC_ID.clear()
 
-            # Ensures absolute UI refresh pacing natively without abandoning lingering threads
-            pending_futures = [f for f in futures_to_wait if not f.done()]
-            if pending_futures:
-                wait_timeout = (max(
-                    0.1, args.interval -
-                    (time.monotonic() - loop_start)) if has_deadline else None)
-                concurrent.futures.wait(pending_futures, timeout=wait_timeout)
+        self.hardware_specs = get_static_hardware_info()
+        self.summary_data['hardware_specs'] = self.hardware_specs
+        self.netsim_tracker = NetsimTracker(
+            pcap_dir=self.output_plan.netsim_pcap_arg(),
+            pcap_max_mb=getattr(self.args, 'netsim_pcap_max_mb', 500),
+            enable_log=not getattr(self.args, 'no_netsim_log', False),
+            out_dir=self.out_dir_resolved,
+        )
+        self.executor = concurrent.futures.ThreadPoolExecutor(max_workers=40)
+        if self.config.duration is not None:
+            prime_wait = 0.0 if self.config.duration < 0.2 else 0.2
+            self.last_pgin, self.last_pgout, self.last_time = (
+                _prime_host_baseline(self.os_name, wait_secs=prime_wait))
+        self.end_deadline = (time.monotonic() + self.config.duration
+                             if self.config.duration is not None else None)
+        self._runtime_ready = True
 
-            host_fresh = False
-            if active_tasks['host'].done():
-                try:
-                    last_host_res = active_tasks['host'].result()
-                    host_fresh = True
-                except Exception as e:
-                    last_host_res = (f"Error: {e}", {}, "N/A", "N/A", "N/A", 0,
-                                     0, [], "N/A", {}, "N/A", "N/A", {}, "N/A",
-                                     "N/A", 0.0, 0.0, "N/A", {})
-                active_tasks['host'] = None
-                host_res = last_host_res
-            else:
-                ht = last_host_res[0]
-                if "Timeout" not in ht and "Calculating" not in ht:
-                    ht += " (Timeout)"
-                host_res = (ht,) + last_host_res[1:]
+    def _submit_devices(self) -> concurrent.futures.Future[dict[str, str]]:
+        assert self.executor is not None
+        if self.explicit_adb is not None:
+            return self.executor.submit(get_devices, adb_path=self.explicit_adb)
+        return self.executor.submit(get_devices)
 
-            host_scan_pending = bool(not host_fresh and
-                                     active_tasks['host'] is not None)
-            qemu_pids = host_res[9] if len(host_res) > 9 else {}
-            (_, last_emu_group_pids, last_emu_group_info,
-             last_primary_proc_id) = _snapshot_process_state()
-            if host_fresh:
-                for e_ex in summary_data['emulators'].values():
-                    if e_ex.get('retired'):
-                        continue
-                    curr_s = e_ex.get('current_serial')
-                    if curr_s not in qemu_pids:
-                        e_ex.pop('_pending_host_scan', None)
-                    if e_ex.get('current_pid') and curr_s not in qemu_pids:
-                        e_ex['host_exited'] = True
-                        e_ex['group_pids'] = set()
-                        e_ex['group_procs'] = {}
-            live_group_procs_map = {
-                s_k:
-                    _build_live_group_procs(
-                        qemu_pids.get(s_k),
-                        last_primary_proc_id.get(s_k,
-                                                 (qemu_pids.get(s_k), None)),
-                        last_emu_group_pids.get(s_k),
-                        last_emu_group_info.get(s_k),
-                    ) for s_k in (set(qemu_pids) | set(last_emu_group_pids))
+    def _submit_guest(
+        self,
+        serial: str,
+        known_model: str,
+        is_booting: Optional[bool],
+        status: str,
+    ) -> concurrent.futures.Future[Any]:
+        assert self.executor is not None
+        if self.explicit_adb is not None:
+            return self.executor.submit(get_guest_stats,
+                                        serial,
+                                        known_model,
+                                        is_booting,
+                                        status,
+                                        adb_path=self.explicit_adb)
+        return self.executor.submit(get_guest_stats, serial, known_model,
+                                    is_booting, status)
+
+    def _spawn_guest_for_serial(self, serial: str, status_map: dict[str, str],
+                                clean_set: set[str]) -> None:
+        storage_key = _storage_key_for_serial(
+            self.summary_data.get('emulators', {}), serial) or serial
+        e_entry = self.summary_data.get('emulators', {}).get(storage_key, {})
+        stale_prior = bool(
+            e_entry.get('evicted') or
+            ((e_entry.get('host_exited') or
+              serial in self.host_exited_serials or
+              serial in self.seen_offline_without_host) and
+             (status_map[serial] == 'device' or
+              serial in self.disconnect_times)))
+        known_model = "" if stale_prior else self.device_names.get(serial, "")
+        is_booting = (None if stale_prior else (e_entry.get(
+            'is_booting', False) if e_entry.get('boot_state_known') else None))
+        if stale_prior:
+            clean_set.add(serial)
+        self.active_tasks.guests[serial] = self._submit_guest(
+            serial, known_model, is_booting, status_map[serial])
+
+    def _serial_matches_filter(self, serial: Optional[str],
+                               tick: _TickContext) -> bool:
+        if serial is None:
+            return False
+        if self.device_filter is None:
+            return True
+        avd_id, disp_name = _emulator_identity(serial, tick.host.qemu_avds,
+                                               tick.last_emu_group_info)
+        return (serial in self.matched_serials or
+                self.device_filter.matches_identity(serial, avd_id, disp_name))
+
+    def _tick_deadline(self, loop_start: float,
+                       has_deadline: bool) -> float | None:
+        if not has_deadline:
+            return None
+        deadline = loop_start + self.interval
+        if self.end_deadline is not None:
+            deadline = min(deadline, self.end_deadline)
+        return deadline
+
+    def _remaining_tick_wait(self,
+                             tick: _TickContext,
+                             *,
+                             floor: float = 0.05) -> float | None:
+        deadline = self._tick_deadline(tick.loop_start, tick.has_deadline)
+        if deadline is None:
+            return None
+        rem = deadline - time.monotonic()
+        if self.end_deadline is not None:
+            return max(0.0, rem)
+        return max(floor, rem)
+
+    def _collect_tick_samples(self, loop_start: float,
+                              has_deadline: bool) -> _TickContext:
+        assert self.executor is not None
+        if self.active_tasks.host is None:
+            self.active_tasks.host = self.executor.submit(get_host_stats)
+
+        tick_deadline = self._tick_deadline(loop_start, has_deadline)
+
+        if self.active_tasks.devices is None:
+            self.active_tasks.devices = self._submit_devices()
+        if not self.active_tasks.devices.done():
+            devices_timeout = (max(0.0, tick_deadline - time.monotonic())
+                               if tick_deadline is not None else None)
+            concurrent.futures.wait([self.active_tasks.devices],
+                                    timeout=devices_timeout)
+        if self.active_tasks.devices.done():
+            try:
+                self.last_devices = self.active_tasks.devices.result()
+            except (OSError, subprocess.SubprocessError) as exc:
+                self._emit_non_tui_warning(
+                    f"[Warning] Device poll failed: {exc}")
+            except Exception as exc:
+                self._emit_non_tui_warning(
+                    f"[Warning] Unexpected error polling devices: {exc}")
+            self.active_tasks.devices = None
+
+        raw_devices = self.last_devices
+        if self.device_filter is None:
+            speculative_devices = raw_devices
+        else:
+            speculative_devices = {
+                s: st
+                for s, st in raw_devices.items()
+                if (self.device_filter.matches_serial(s) or
+                    s in self.matched_serials)
             }
-            forgotten = update_device_cache(
-                device_names,
-                disconnect_times,
-                serial_pids,
-                connected,
-                qemu_pids,
-                time.monotonic(),
-                serial_group_pids=serial_group_pids,
-                live_group_pids=last_emu_group_pids,
-                serial_group_procs=serial_group_procs,
-                live_group_procs=live_group_procs_map,
-                host_fresh=host_fresh,
-                devices=devices,
-                seen_offline_without_host=seen_offline_without_host,
-                host_exited_serials=host_exited_serials)
-            respawned_guests = []
-            for s in forgotten:
-                # A query started for the previous emulator on this serial
-                # must not be shown or recorded for the one there now.
-                if s not in connected or s not in qemu_pids:
-                    for e_ev in summary_data['emulators'].values():
-                        if (not e_ev.get('retired') and
-                                e_ev.get('current_serial') == s):
-                            e_ev['evicted'] = True
-                last_guest_res.pop(s, None)
-                if s not in qemu_pids or s in devices:
-                    bare_key_serials.discard(s)
-                prev_stats.pop(f'{s}_real', None)
-                prev_stats.pop(f'{s}_ram', None)
-                prev_stats.pop(f'{s}_swap', None)
-                if s not in clean_spawned_guests:
-                    f_old = active_tasks['guests'].pop(s, None)
-                    if f_old is not None:
-                        f_old.cancel()
-                    if s in devices and (not has_deadline or
-                                         (args.interval -
-                                          (time.monotonic() - loop_start))
-                                         > 0.05):
-                        f_new = executor.submit(get_guest_stats, s, "", None,
-                                                devices[s])
-                        active_tasks['guests'][s] = f_new
-                        respawned_guests.append(f_new)
-            if respawned_guests:
-                pending_respawn = [f for f in respawned_guests if not f.done()]
-                if pending_respawn:
-                    respawn_timeout = (max(
-                        0.05, args.interval - (time.monotonic() - loop_start))
-                                       if has_deadline else None)
-                    concurrent.futures.wait(pending_respawn,
-                                            timeout=respawn_timeout)
 
-            guest_results, current_metrics, guest_fresh = {}, {}, {}
-            qemu_avds = host_res[-1] if len(host_res) > 18 else {}
+        for s in list(self.active_tasks.guests.keys()):
+            if s not in speculative_devices:
+                self.active_tasks.guests[s].cancel()
+                del self.active_tasks.guests[s]
 
-            # De-reference dead devices cleanly from tracking memory
-            for s in list(active_tasks['guests'].keys()):
-                if s not in devices and active_tasks['guests'][s].done():
-                    del active_tasks['guests'][s]
+        clean_spawned_guests: set[str] = set()
+        for s in speculative_devices:
+            if s not in self.active_tasks.guests:
+                self._spawn_guest_for_serial(s, speculative_devices,
+                                             clean_spawned_guests)
 
-            for serial in devices:
-                f = active_tasks['guests'].get(serial)
-                is_fresh = False
-                if f and f.done():
-                    active_tasks['guests'].pop(serial, None)
-                    try:
-                        model, is_booting, g_diff, g_real, g_ram, g_swap = f.result(
-                        )
-                        last_guest_res[serial] = (model, is_booting, g_diff,
-                                                  g_real, g_ram, g_swap)
-                        is_fresh = True
-                    except Exception as e:
-                        storage_key = _storage_key_for_serial(
-                            summary_data.get('emulators', {}), serial) or serial
-                        last_b = summary_data.get('emulators', {}).get(
-                            storage_key, {}).get('is_booting', False)
-                        last_guest_res[serial] = (device_names.get(
-                            serial, "Unknown"), last_b, "N/A", f"Error: {e}",
-                                                  "N/A", "N/A")
-                guest_fresh[serial] = is_fresh
+        futures_to_wait = [self.active_tasks.host] + [
+            self.active_tasks.guests[s]
+            for s in speculative_devices
+            if s in self.active_tasks.guests
+        ]
+        pending_futures = [f for f in futures_to_wait if not f.done()]
+        if pending_futures:
+            if tick_deadline is not None:
+                rem = tick_deadline - time.monotonic()
+                wait_timeout = (max(0.0, rem) if self.end_deadline is not None
+                                else max(0.1, rem))
+            else:
+                wait_timeout = None
+            concurrent.futures.wait(pending_futures, timeout=wait_timeout)
 
-                if serial in last_guest_res:
-                    model, is_booting, g_diff, g_real, g_ram, g_swap = last_guest_res[
-                        serial]
-                    if f and not f.done(
-                    ) and "Timeout" not in g_real and "Calculating" not in g_real:
-                        g_real += " (Timeout)"
+        host_fresh = False
+        if self.active_tasks.host.done():
+            try:
+                self.last_host_sample = _HostSample.from_tuple(
+                    self.active_tasks.host.result())
+                host_fresh = True
+            except Exception as e:
+                self.last_host_sample = _HostSample.error(e)
+            self.active_tasks.host = None
+            host_sample = self.last_host_sample
+        else:
+            host_sample = self.last_host_sample.with_timeout_marker()
+
+        host_scan_pending = bool(not host_fresh and
+                                 self.active_tasks.host is not None)
+        (_, last_emu_group_pids, last_emu_group_info,
+         last_primary_proc_id) = _snapshot_process_state()
+        return _TickContext(
+            loop_start=loop_start,
+            has_deadline=has_deadline,
+            raw_devices=raw_devices,
+            devices=raw_devices,
+            connected=set(raw_devices.keys()),
+            host=host_sample,
+            host_fresh=host_fresh,
+            host_scan_pending=host_scan_pending,
+            clean_spawned_guests=clean_spawned_guests,
+            last_emu_group_pids=last_emu_group_pids,
+            last_emu_group_info=last_emu_group_info,
+            last_primary_proc_id=last_primary_proc_id,
+        )
+
+    def _revalidate_device_scope(self, tick: _TickContext) -> _TickContext:
+        if self.device_filter is None:
+            return tick
+
+        qemu_pids = tick.host.qemu_pids
+        qemu_avds = tick.host.qemu_avds
+        new_matched: set[str] = set()
+        for s in tick.raw_devices:
+            avd_id, disp_name = _emulator_identity(s, qemu_avds,
+                                                   tick.last_emu_group_info)
+            if self.device_filter.matches_identity(s, avd_id, disp_name):
+                new_matched.add(s)
+            elif not tick.host_fresh and s in self.matched_serials:
+                new_matched.add(s)
+        self.matched_serials.clear()
+        self.matched_serials.update(new_matched)
+        devices = {
+            s: st
+            for s, st in tick.raw_devices.items()
+            if s in self.matched_serials
+        }
+        # Abort speculative guest tasks on ports reused by a bystander AVD.
+        for s in list(self.active_tasks.guests.keys()):
+            if s not in devices:
+                self.active_tasks.guests[s].cancel()
+                del self.active_tasks.guests[s]
+                self.last_guest_res.pop(s, None)
+        tick_deadline = self._tick_deadline(tick.loop_start, tick.has_deadline)
+        can_spawn = (tick_deadline is None or
+                     time.monotonic() < tick_deadline)
+        newly_spawned = []
+        if can_spawn:
+            for s in devices:
+                if s not in self.active_tasks.guests:
+                    self._spawn_guest_for_serial(s, devices,
+                                                 tick.clean_spawned_guests)
+                    newly_spawned.append(self.active_tasks.guests[s])
+        if newly_spawned:
+            pending_new = [f for f in newly_spawned if not f.done()]
+            if pending_new:
+                new_timeout = self._remaining_tick_wait(tick, floor=0.05)
+                concurrent.futures.wait(pending_new, timeout=new_timeout)
+        if devices:
+            self.target_device_seen = True
+        else:
+            for host_s in (set(qemu_pids) | set(qemu_avds) |
+                           set(tick.last_emu_group_info)):
+                avd_id, disp_name = _emulator_identity(host_s, qemu_avds,
+                                                       tick.last_emu_group_info)
+                if self.device_filter.matches_identity(host_s, avd_id,
+                                                       disp_name):
+                    self.target_device_seen = True
+                    break
+        return dataclasses.replace(tick,
+                                   devices=devices,
+                                   connected=set(devices.keys()))
+
+    def _reconcile_device_cache(self, tick: _TickContext) -> dict[str, Any]:
+        for s, e_data in self.summary_data['emulators'].items():
+            if e_data.get('current_serial', s) not in tick.connected:
+                e_data['last_status'] = 'offline'
+                e_data['online_indicator_until'] = 0
+        qemu_pids = tick.host.qemu_pids
+        if tick.host_fresh:
+            for e_ex in self.summary_data['emulators'].values():
+                if e_ex.get('retired'):
+                    continue
+                curr_s = e_ex.get('current_serial')
+                if curr_s not in qemu_pids:
+                    e_ex.pop('_pending_host_scan', None)
+                if e_ex.get('current_pid') and curr_s not in qemu_pids:
+                    e_ex['host_exited'] = True
+                    e_ex['group_pids'] = set()
+                    e_ex['group_procs'] = {}
+        live_group_procs_map = {
+            s_k:
+                _build_live_group_procs(
+                    qemu_pids.get(s_k),
+                    tick.last_primary_proc_id.get(s_k,
+                                                  (qemu_pids.get(s_k), None)),
+                    tick.last_emu_group_pids.get(s_k),
+                    tick.last_emu_group_info.get(s_k),
+                ) for s_k in (set(qemu_pids) | set(tick.last_emu_group_pids))
+        }
+        forgotten = update_device_cache(
+            self.device_names,
+            self.disconnect_times,
+            self.serial_pids,
+            tick.connected,
+            qemu_pids,
+            time.monotonic(),
+            serial_group_pids=self.serial_group_pids,
+            live_group_pids=tick.last_emu_group_pids,
+            serial_group_procs=self.serial_group_procs,
+            live_group_procs=live_group_procs_map,
+            host_fresh=tick.host_fresh,
+            devices=tick.devices,
+            seen_offline_without_host=self.seen_offline_without_host,
+            host_exited_serials=self.host_exited_serials,
+        )
+        respawned_guests = []
+        for s in forgotten:
+            if s not in tick.connected or s not in qemu_pids:
+                for e_ev in self.summary_data['emulators'].values():
+                    if (not e_ev.get('retired') and
+                            e_ev.get('current_serial') == s):
+                        e_ev['evicted'] = True
+            self.last_guest_res.pop(s, None)
+            if s not in qemu_pids or s in tick.devices:
+                self.bare_key_serials.discard(s)
+            self.prev_stats.pop(f'{s}_real', None)
+            self.prev_stats.pop(f'{s}_ram', None)
+            self.prev_stats.pop(f'{s}_swap', None)
+            if s not in tick.clean_spawned_guests:
+                f_old = self.active_tasks.guests.pop(s, None)
+                if f_old is not None:
+                    f_old.cancel()
+                tick_deadline = self._tick_deadline(tick.loop_start,
+                                                    tick.has_deadline)
+                rem_respawn = (None if tick_deadline is None
+                               else tick_deadline - time.monotonic())
+                if s in tick.devices and (rem_respawn is None or
+                                          rem_respawn > 0.05):
+                    f_new = self._submit_guest(s, "", None, tick.devices[s])
+                    self.active_tasks.guests[s] = f_new
+                    respawned_guests.append(f_new)
+        if respawned_guests:
+            pending_respawn = [f for f in respawned_guests if not f.done()]
+            if pending_respawn:
+                respawn_timeout = self._remaining_tick_wait(tick, floor=0.05)
+                concurrent.futures.wait(pending_respawn,
+                                        timeout=respawn_timeout)
+        return live_group_procs_map
+
+    def _update_boot_latches(self,
+                             e_data: dict[str, Any],
+                             *,
+                             is_fresh: bool,
+                             status: Optional[str],
+                             is_booting: Optional[bool],
+                             boot_state_known: bool = True) -> None:
+        if not is_fresh:
+            return
+        if (boot_state_known and status == 'device' and
+                is_booting is not None):
+            if is_booting:
+                e_data['boot_observed_booting'] = True
+            if not e_data.get('boot_state_known', False):
+                e_data['boot_state_known'] = True
+                e_data['is_booting'] = bool(is_booting)
+                e_data.pop('boot_finished_time', None)
+                if is_booting:
+                    e_data['boot_completed'] = False
+                    e_data['track_boot_stats'] = True
                 else:
-                    storage_key = _storage_key_for_serial(
-                        summary_data.get('emulators', {}), serial) or serial
-                    last_b = summary_data.get('emulators', {}).get(
-                        storage_key, {}).get('is_booting', False)
-                    model, is_booting, g_diff, g_real, g_ram, g_swap = device_names.get(
-                        serial, "Unknown"
-                    ), last_b, "Calculating...", "Calculating...", "Calculating...", "Calculating..."
+                    e_data['boot_completed'] = True
+                    e_data['track_boot_stats'] = False
+            elif e_data.get('boot_completed'):
+                e_data['is_booting'] = False
+            else:
+                was_booting = e_data.get('is_booting', False)
+                e_data['is_booting'] = bool(is_booting)
+                if was_booting and not is_booting:
+                    e_data['boot_finished_time'] = time.monotonic()
+                    e_data['boot_completed'] = True
+                elif not is_booting:
+                    e_data['boot_completed'] = True
+                else:
+                    e_data['track_boot_stats'] = True
+        elif e_data.get('boot_completed'):
+            e_data['is_booting'] = False
+        elif status == 'offline' and not e_data.get('boot_state_known', False):
+            e_data['track_boot_stats'] = True
 
-                current_metrics[serial] = (g_diff, g_real, g_ram, g_swap)
-                if is_fresh and model and (not model.startswith("Unknown") or
-                                           serial not in device_names):
-                    device_names[serial] = model
+    def _record_boot_log_and_guest_totals(self, e_data: dict[str, Any],
+                                          g_real: str, g_ram: str,
+                                          g_swap: str) -> None:
+        if (e_data.get('track_boot_stats') and
+                e_data.get('first_seen') is not None and
+                (time.monotonic() - e_data['first_seen'] < 900)):
+            if not e_data.get('boot_completed') or (
+                    'boot_finished_time' in e_data and
+                    time.monotonic() - e_data['boot_finished_time'] < 300):
+                if (time.monotonic() - e_data.get('last_boot_log_time', 0)
+                        >= 5.0 and _is_valid_metric_str(g_real) and
+                        _is_valid_metric_str(g_ram, first_segment=True)):
+                    elapsed_boot = int(time.monotonic() - e_data['first_seen'])
+                    e_data['boot_log'].append(
+                        (f"+{elapsed_boot}s", g_real, g_ram, g_swap))
+                    e_data['last_boot_log_time'] = time.monotonic()
 
-                avd_name = qemu_avds.get(serial)
-                new_pid = host_res[9].get(serial) if len(host_res) > 9 else None
-                host_group = _HostGroupIdentity.from_scan(
-                    serial=serial,
-                    pid=new_pid,
-                    primary_proc_ids=last_primary_proc_id,
-                    emu_group_pids=last_emu_group_pids,
-                    emu_group_info=last_emu_group_info)
-                has_live_target = bool(new_pid or
-                                       devices.get(serial) == 'device')
-                known_boot = bool(is_fresh and
-                                  devices.get(serial) == 'device' and
-                                  is_booting is not None)
-                model_part = device_names.get(serial, 'Unknown Device')
-                reconciled = _reconcile_emulator_session_entry(
-                    summary_data=summary_data,
-                    netsim_tracker=netsim_tracker,
-                    bare_key_serials=bare_key_serials,
-                    serial=serial,
-                    avd_name=avd_name,
-                    model_part=model_part,
-                    host_group=host_group,
-                    adb_seen=True,
-                    has_live_target=has_live_target,
-                    host_fresh=host_fresh,
-                    known_boot=known_boot,
-                    is_booting=bool(is_booting),
-                    track_boot_stats_on_init=(bool(is_booting)
-                                              if known_boot else
-                                              devices.get(serial) == 'offline'),
-                    track_boot_stats_on_reset=(
-                        devices.get(serial) == 'offline'),
-                    pending_host_scan=(host_scan_pending and
-                                       not has_live_target))
-                e_data = reconciled.entry
-                if not reconciled.created:
-                    if (is_fresh and devices.get(serial) == 'device' and
-                            is_booting is not None):
-                        if not e_data.get('boot_state_known', False):
-                            e_data['boot_state_known'] = True
-                            e_data['is_booting'] = bool(is_booting)
-                            e_data.pop('boot_finished_time', None)
-                            if is_booting:
-                                e_data['boot_completed'] = False
-                                e_data['track_boot_stats'] = True
-                            else:
-                                e_data['boot_completed'] = True
-                                e_data['track_boot_stats'] = False
-                        elif e_data.get('boot_completed'):
-                            e_data['is_booting'] = False
-                        else:
-                            was_booting = e_data.get('is_booting', False)
-                            e_data['is_booting'] = bool(is_booting)
-                            if was_booting and not is_booting:
-                                e_data['boot_finished_time'] = time.monotonic()
-                                e_data['boot_completed'] = True
-                            elif not is_booting:
-                                e_data['boot_completed'] = True
-                            else:
-                                e_data['track_boot_stats'] = True
-                    elif is_fresh:
-                        if e_data.get('boot_completed'):
-                            e_data['is_booting'] = False
-                        elif (devices.get(serial) == 'offline' and
-                              not e_data.get('boot_state_known', False)):
-                            e_data['track_boot_stats'] = True
+        if _is_valid_metric_str(g_real):
+            e_data['cpu_iterations'] += 1
+            g_c = get_val(g_real)
+            e_data['cpu_sum'] += g_c
+            e_data['cpu_max'] = max(e_data['cpu_max'], g_c)
+        if _is_valid_metric_str(g_ram, first_segment=True):
+            e_data['ram_iterations'] += 1
+            g_r = get_val(g_ram)
+            e_data['ram_sum'] += g_r
+            e_data['ram_max'] = max(e_data['ram_max'], g_r)
+        if _is_valid_metric_str(g_swap):
+            e_data['swap_iterations'] += 1
+            g_sw = get_val(g_swap)
+            e_data['swap_sum'] += g_sw
+            e_data['swap_max'] = max(e_data.get('swap_max', 0.0), g_sw)
 
-                if iter_count > 0 and is_fresh:
-                    # Dynamically capture Boot Phase Resource Profiling automatically
-                    if e_data.get('track_boot_stats') and e_data.get(
-                            'first_seen') is not None and (
-                                time.monotonic() - e_data['first_seen'] < 900):
-                        if not e_data.get('boot_completed') or (
+    def _reap_guest_future(
+            self, serial: str) -> tuple[bool, bool, bool, tuple[Any, ...]]:
+        f = self.active_tasks.guests.get(serial)
+        is_fresh = False
+        had_guest_result = False
+        shell_failed = False
+        if f and f.done():
+            self.active_tasks.guests.pop(serial, None)
+            try:
+                raw_guest_res = f.result()
+                model, is_booting, g_diff, g_real, g_ram, g_swap = (
+                    raw_guest_res)
+                shell_failed = bool(
+                    getattr(raw_guest_res, 'shell_failed', False))
+                self.last_guest_res[serial] = raw_guest_res
+                is_fresh = True
+            except Exception as e:
+                storage_key = _storage_key_for_serial(
+                    self.summary_data.get('emulators', {}), serial) or serial
+                last_b = self.summary_data.get('emulators', {}).get(
+                    storage_key, {}).get('is_booting', False)
+                shell_failed = True
+                self.last_guest_res[serial] = _GuestStatsTuple(
+                    (self.device_names.get(serial, "Unknown"), last_b, "N/A",
+                     f"Error: {e}", "N/A", "N/A"),
+                    shell_failed=True,
+                )
+
+        if serial in self.last_guest_res:
+            had_guest_result = True
+            model, is_booting, g_diff, g_real, g_ram, g_swap = (
+                self.last_guest_res[serial])
+            if (f and not f.done() and "Timeout" not in g_real and
+                    "Calculating" not in g_real):
+                g_real += " (Timeout)"
+            return is_fresh, had_guest_result, shell_failed, (
+                model, is_booting, g_diff, g_real, g_ram, g_swap)
+
+        storage_key = _storage_key_for_serial(
+            self.summary_data.get('emulators', {}), serial) or serial
+        last_b = self.summary_data.get('emulators', {}).get(
+            storage_key, {}).get('is_booting', False)
+        return is_fresh, had_guest_result, shell_failed, (
+            self.device_names.get(serial, "Unknown"),
+            last_b,
+            "Calculating...",
+            "Calculating...",
+            "Calculating...",
+            "Calculating...",
+        )
+
+    def _reconcile_guest_tasks(
+        self,
+        tick: _TickContext,
+        *,
+        record_first_tick: bool = False,
+    ) -> _GuestTickResult:
+        current_metrics: dict[str, tuple[str, str, str, str]] = {}
+        guest_fresh: dict[str, bool] = {}
+        for s in list(self.active_tasks.guests.keys()):
+            if s not in tick.devices and self.active_tasks.guests[s].done():
+                del self.active_tasks.guests[s]
+
+        for serial in tick.devices:
+            is_fresh, had_guest_result, shell_failed, (
+                model, is_booting, g_diff, g_real, g_ram,
+                g_swap) = self._reap_guest_future(serial)
+            guest_fresh[serial] = is_fresh
+            current_metrics[serial] = (g_diff, g_real, g_ram, g_swap)
+            if is_fresh and model and (not model.startswith("Unknown") or
+                                       serial not in self.device_names):
+                self.device_names[serial] = model
+
+            avd_name = tick.host.qemu_avds.get(serial)
+            _, avd_disp_name = _emulator_identity(serial, tick.host.qemu_avds,
+                                                  tick.last_emu_group_info)
+            new_pid = tick.host.qemu_pids.get(serial)
+            host_group = _HostGroupIdentity.from_scan(
+                serial=serial,
+                pid=new_pid,
+                primary_proc_ids=tick.last_primary_proc_id,
+                emu_group_pids=tick.last_emu_group_pids,
+                emu_group_info=tick.last_emu_group_info,
+            )
+            has_live_target = bool(new_pid or
+                                   tick.devices.get(serial) == 'device')
+            raw_cached = self.last_guest_res.get(serial)
+            sample_boot_known = bool(
+                getattr(raw_cached, 'boot_state_known', not shell_failed))
+            known_boot = bool(is_fresh and sample_boot_known and
+                              tick.devices.get(serial) == 'device' and
+                              is_booting is not None)
+            model_part = self.device_names.get(serial, 'Unknown Device')
+            reconciled = _reconcile_emulator_session_entry(
+                summary_data=self.summary_data,
+                netsim_tracker=self.netsim_tracker,
+                bare_key_serials=self.bare_key_serials,
+                serial=serial,
+                avd_name=avd_name,
+                model_part=model_part,
+                host_group=host_group,
+                adb_seen=True,
+                has_live_target=has_live_target,
+                host_fresh=tick.host_fresh,
+                known_boot=known_boot,
+                is_booting=bool(is_booting),
+                track_boot_stats_on_init=(bool(is_booting) if known_boot else
+                                          tick.devices.get(serial)
+                                          == 'offline'),
+                track_boot_stats_on_reset=(tick.devices.get(serial)
+                                           == 'offline'),
+                pending_host_scan=(tick.host_scan_pending and
+                                   not has_live_target),
+            )
+            e_data = reconciled.entry
+            if tick.devices.get(serial) == 'device' and (not had_guest_result or
+                                                         not is_fresh or
+                                                         shell_failed):
+                gt_map = self.summary_data['guest_timeout_ticks']
+                gt_map[reconciled.storage_key] = gt_map.get(
+                    reconciled.storage_key, 0) + 1
+            if not reconciled.created:
+                self._update_boot_latches(e_data,
+                                          is_fresh=is_fresh,
+                                          status=tick.devices.get(serial),
+                                          is_booting=is_booting,
+                                          boot_state_known=sample_boot_known)
+            _update_device_summary_meta(
+                self.summary_data,
+                reconciled.storage_key,
+                serial,
+                reconciled.effective_avd,
+                avd_disp_name,
+                model_part,
+                e_data,
+            )
+            if (self.iter_count > 0 or record_first_tick) and is_fresh:
+                self._record_boot_log_and_guest_totals(e_data, g_real, g_ram,
+                                                       g_swap)
+
+        return _GuestTickResult(metrics=current_metrics, fresh=guest_fresh)
+
+    def _reconcile_host_only_emulators(self, tick: _TickContext) -> None:
+        for serial in tick.host.qemu_stats:
+            if serial in tick.devices or not self._serial_matches_filter(
+                    serial, tick):
+                continue
+            avd_name = tick.host.qemu_avds.get(serial)
+            new_pid = tick.host.qemu_pids.get(serial)
+            host_group = _HostGroupIdentity.from_scan(
+                serial=serial,
+                pid=new_pid,
+                primary_proc_ids=tick.last_primary_proc_id,
+                emu_group_pids=tick.last_emu_group_pids,
+                emu_group_info=tick.last_emu_group_info,
+            )
+            host_model_part = self.device_names.get(serial, 'Unknown Device')
+            host_reconciled = _reconcile_emulator_session_entry(
+                summary_data=self.summary_data,
+                netsim_tracker=self.netsim_tracker,
+                bare_key_serials=self.bare_key_serials,
+                serial=serial,
+                avd_name=avd_name,
+                model_part=host_model_part,
+                host_group=host_group,
+                adb_seen=False,
+                has_live_target=bool(new_pid),
+                host_fresh=True,
+            )
+            _, host_disp_name = _emulator_identity(serial, tick.host.qemu_avds,
+                                                   tick.last_emu_group_info)
+            _update_device_summary_meta(
+                self.summary_data,
+                host_reconciled.storage_key,
+                serial,
+                host_reconciled.effective_avd,
+                host_disp_name,
+                host_model_part,
+                host_reconciled.entry,
+            )
+
+    def _record_netsim(self, tick: _TickContext,
+                       live_group_procs_map: dict[str, Any]) -> dict[str, Any]:
+        # Keep NetsimTracker.update strictly host-wide so bystander emulators
+        # never cause active netsimd daemons to be misclassified as orphaned.
+        if self.device_filter is None:
+            netsim_emulators = self.summary_data['emulators']
+        else:
+            netsim_emulators = dict(self.summary_data['emulators'])
+            now_ns_mono = time.monotonic()
+            for h_serial in (set(tick.host.qemu_pids) |
+                             set(tick.host.qemu_stats)):
+                if self._serial_matches_filter(h_serial, tick):
+                    continue
+                h_avd = tick.host.qemu_avds.get(h_serial)
+                h_key = f"{h_avd}_{h_serial}" if h_avd else h_serial
+                if h_key not in netsim_emulators:
+                    netsim_emulators[h_key] = {
+                        'current_serial':
+                            h_serial,
+                        'current_pid':
+                            tick.host.qemu_pids.get(h_serial),
+                        'group_pids':
+                            set(tick.last_emu_group_pids.get(h_serial) or ()),
+                        'group_procs':
+                            live_group_procs_map.get(h_serial, {}),
+                        'first_seen':
+                            now_ns_mono,
+                    }
+        try:
+            self.netsim_tracker.update(netsim_emulators,
+                                       tick.raw_devices,
+                                       now_wall=time.time(),
+                                       now_mono=time.monotonic())
+        except Exception as e:
+            # As in Rust, a failed netsim pass does not end host and guest
+            # sampling. It is kept in the netsim timeline.
+            self.netsim_tracker.record_tracking_failure(time.time(), e)
+        netsim_snapshot = self.netsim_tracker.get_dashboard_snapshot(
+            now_wall=time.time())
+        ns_summary_snap = self.netsim_tracker.build_summary_snapshot(
+            now_mono=time.monotonic(), device_filter=self.device_filter)
+        self.summary_data['netsim_summary'] = ns_summary_snap
+        self.summary_data['netsim_summary_lines'] = (
+            self.netsim_tracker.format_summary_sections_for_snapshot(
+                ns_summary_snap))
+        return netsim_snapshot
+
+    def _build_dashboard_guest_results(
+        self,
+        devices: dict[str, str],
+        connected: set[str],
+        guest_tick: _GuestTickResult,
+    ) -> dict[str, tuple[str, str, str, str, str, str]]:
+        current_metrics = guest_tick.metrics
+        guest_results: dict[str, tuple[str, str, str, str, str, str]] = {}
+        for storage_key, e_data in self.summary_data['emulators'].items():
+            if e_data.get('retired'):
+                continue
+            name = e_data['name']
+            current_serial = e_data.get('current_serial', storage_key)
+            if current_serial in connected:
+                g_diff, g_real, g_ram, g_swap = current_metrics[current_serial]
+                current_status = ('online' if (
+                    devices.get(current_serial) == 'device' and
+                    "No ADB" not in g_diff and
+                    "offline" not in g_diff.lower()) else 'offline')
+
+                if (e_data.get('last_status') == 'offline' and
+                        current_status == 'online'):
+                    e_data['online_indicator_until'] = time.monotonic() + 10
+                elif current_status != 'online':
+                    e_data['online_indicator_until'] = 0
+                e_data['last_status'] = current_status
+
+                tags = (f" {Colors.GREEN}[ONLINE]{Colors.RESET}" if
+                        time.monotonic() < e_data.get('online_indicator_until',
+                                                      0) else "")
+                if e_data.get('track_boot_stats') and (
+                        e_data.get('first_seen') is None or
+                        time.monotonic() - e_data['first_seen'] < 900):
+                    if e_data.get('is_booting') or (
+                            not e_data.get('boot_state_known') and
+                            devices.get(current_serial) == 'offline') or (
                                 'boot_finished_time' in e_data and
-                                time.monotonic() - e_data['boot_finished_time']
-                                < 300):
-                            if time.monotonic() - e_data.get(
-                                    'last_boot_log_time', 0) >= 5.0 and not any(
-                                        x in s
-                                        for s in (g_real,
-                                                  g_ram.split(',', 1)[0])
-                                        for x in ("N/A", "Error", "Timeout",
-                                                  "Hang", "Calculating")):
-                                elapsed_boot = int(time.monotonic() -
-                                                   e_data['first_seen'])
-                                e_data['boot_log'].append(
-                                    (f"+{elapsed_boot}s", g_real, g_ram,
-                                     g_swap))
-                                e_data['last_boot_log_time'] = time.monotonic()
+                                time.monotonic() -
+                                e_data['boot_finished_time'] < 300):
+                        tags += f" {Colors.YELLOW}[RECORDING BOOT STATS]{Colors.RESET}"
+                guest_results[current_serial] = (name, tags, g_diff, g_real,
+                                                 g_ram, g_swap)
+            else:
+                last_seen = e_data.get('last_seen', 0)
+                if e_data.get('adb_seen',
+                              True) and time.monotonic() - last_seen < 120:
+                    tags = f" {Colors.RED}[DISCONNECTED]{Colors.RESET}"
+                    guest_results[current_serial] = (name, tags, "N/A", "N/A",
+                                                     "N/A", "N/A")
 
-                    if not any(x in g_real for x in ("N/A", "Error", "Timeout",
-                                                     "Hang", "Calculating")):
-                        e_data['cpu_iterations'] += 1
-                        g_c = get_val(g_real)
-                        e_data['cpu_sum'] += g_c
-                        e_data['cpu_max'] = max(e_data['cpu_max'], g_c)
-                    if not any(x in g_ram.split(',', 1)[0]
-                               for x in ("N/A", "Error", "Timeout", "Hang",
-                                         "Calculating")):
-                        e_data['ram_iterations'] += 1
-                        g_r = get_val(g_ram)
-                        e_data['ram_sum'] += g_r
-                        e_data['ram_max'] = max(e_data['ram_max'], g_r)
-                    if not any(x in g_swap for x in ("N/A", "Error", "Timeout",
-                                                     "Hang", "Calculating")):
-                        e_data['swap_iterations'] += 1
-                        g_sw = get_val(g_swap)
-                        e_data['swap_sum'] += g_sw
-                        e_data['swap_max'] = max(e_data.get('swap_max', 0.0),
-                                                 g_sw)
+        retired_disc = {}
+        now_disc = time.monotonic()
+        for storage_key, e_data in self.summary_data['emulators'].items():
+            candidates = []
+            if e_data.get('retired'):
+                candidates.append(e_data)
+            if e_data.get('_retired_prior_bare'):
+                candidates.append(e_data['_retired_prior_bare'])
+            for cand in candidates:
+                c_serial = cand.get('current_serial', storage_key)
+                if c_serial in connected or c_serial in guest_results:
+                    continue
+                c_last = cand.get('last_seen', 0)
+                if (cand.get('adb_seen', False) and c_last > 0 and
+                        now_disc - c_last < 120):
+                    prev_best = retired_disc.get(c_serial)
+                    if prev_best is None or c_last >= prev_best[0]:
+                        retired_disc[c_serial] = (c_last, cand['name'])
+        for c_serial, (_, c_name) in retired_disc.items():
+            tags = f" {Colors.RED}[DISCONNECTED]{Colors.RESET}"
+            guest_results[c_serial] = (c_name, tags, "N/A", "N/A", "N/A", "N/A")
+        return guest_results
 
-            host_total, qemu_stats, netsim_cpu, host_ram, host_swap, pgin, pgout, unmapped_qemu, netsim_ram, qemu_pids, gpu_load, gpu_ram, emu_gpu_stats, temp_str, disk_str, read_mb, write_mb, batt_str, qemu_avds = host_res
+    def _update_paging_stats(self, tick: _TickContext) -> None:
+        curr_time = time.monotonic()
+        if not tick.host_fresh:
+            return
+        sample_now = _LAST_PAGING_SAMPLE_TIME
+        if sample_now is not None and sample_now != self.prev_paging_sample:
+            self.prev_paging_sample = sample_now
+            paging_now = sample_now
+        else:
+            paging_now = curr_time
+        elapsed = paging_now - self.last_time
+        (self.paging_str, self.paging_in_rate, self.paging_out_rate,
+         self.last_pgin, self.last_pgout) = compute_paging_stats(
+             tick.host.pgin, tick.host.pgout, self.last_pgin, self.last_pgout,
+             elapsed, self.os_name, self.iter_count)
+        self.last_time = paging_now
 
-            if host_fresh:
-                for serial in qemu_stats:
-                    if serial in devices:
-                        continue
-                    avd_name = qemu_avds.get(serial)
-                    new_pid = qemu_pids.get(serial)
-                    host_group = _HostGroupIdentity.from_scan(
-                        serial=serial,
-                        pid=new_pid,
-                        primary_proc_ids=last_primary_proc_id,
-                        emu_group_pids=last_emu_group_pids,
-                        emu_group_info=last_emu_group_info)
-                    host_model_part = device_names.get(serial, 'Unknown Device')
-                    _reconcile_emulator_session_entry(
-                        summary_data=summary_data,
-                        netsim_tracker=netsim_tracker,
-                        bare_key_serials=bare_key_serials,
-                        serial=serial,
-                        avd_name=avd_name,
-                        model_part=host_model_part,
-                        host_group=host_group,
-                        adb_seen=False,
-                        has_live_target=bool(new_pid),
-                        host_fresh=True)
+    def _update_host_and_qemu_totals(self, tick: _TickContext) -> None:
+        host = tick.host
+        if _is_valid_metric_str(host.host_total, _HOST_METRIC_INVALID_MARKERS):
+            self.summary_data['host_cpu_iterations'] += 1
+            h_c = get_val(host.host_total)
+            self.summary_data['host_cpu_sum'] += h_c
+            self.summary_data['host_cpu_max'] = max(
+                self.summary_data['host_cpu_max'], h_c)
+        if _is_valid_metric_str(host.host_ram, _HOST_METRIC_INVALID_MARKERS):
+            self.summary_data['host_ram_iterations'] += 1
+            h_r = get_val(host.host_ram)
+            self.summary_data['host_ram_sum'] += h_r
+            self.summary_data['host_ram_max'] = max(
+                self.summary_data['host_ram_max'], h_r)
+
+        if host.netsim_cpu != "N/A" and "Calculating" not in host.netsim_cpu:
+            self.summary_data['netsim_cpu_iterations'] += 1
+            n_c = get_val(host.netsim_cpu)
+            self.summary_data['netsim_cpu_sum'] += n_c
+            self.summary_data['netsim_cpu_max'] = max(
+                self.summary_data.get('netsim_cpu_max', 0.0), n_c)
+
+        if host.netsim_ram != "N/A" and "Calculating" not in host.netsim_ram:
+            self.summary_data['netsim_ram_iterations'] += 1
+            n_r = get_val(host.netsim_ram)
+            self.summary_data['netsim_ram_sum'] += n_r
+            self.summary_data['netsim_ram_max'] = max(
+                self.summary_data.get('netsim_ram_max', 0.0), n_r)
+
+        for key, e_data in self.summary_data['emulators'].items():
+            curr_s = (None if (e_data.get('retired') or
+                               e_data.get('evicted')) else
+                      e_data.get('current_serial', key))
+            if (curr_s in host.qemu_stats and
+                    self._serial_matches_filter(curr_s, tick)):
+                q_cpu_val = get_val(host.qemu_stats[curr_s][0])
+                q_ram_val = get_val(host.qemu_stats[curr_s][1])
+                e_data['qemu_cpu_iterations'] += 1
+                e_data['qemu_cpu_sum'] += q_cpu_val
+                e_data['qemu_cpu_max'] = max(
+                    e_data.get('qemu_cpu_max', 0.0), q_cpu_val)
+                e_data['qemu_ram_iterations'] += 1
+                e_data['qemu_ram_sum'] += q_ram_val
+                e_data['qemu_ram_max'] = max(
+                    e_data.get('qemu_ram_max', 0.0), q_ram_val)
+
+    def _build_host_series_entries(self, tick: _TickContext) -> dict[str, Any]:
+        host = tick.host
+        host_fresh = tick.host_fresh
+        nan = float('nan')
+        return {
+            'time':
+                time.monotonic(),
+            'host_cpu':
+                get_val(host.host_total, True) if host_fresh else nan,
+            'host_ram':
+                get_val(host.host_ram, True) if host_fresh else nan,
+            'netsim_cpu':
+                get_val(host.netsim_cpu, True) if host_fresh else nan,
+            'netsim_ram':
+                get_val(host.netsim_ram, True) if host_fresh else nan,
+            'host_gpu':
+                get_val(host.gpu_load, True) if host_fresh else nan,
+            'host_gpu_mem':
+                get_val(host.gpu_ram, True) if host_fresh else nan,
+            'host_swap':
+                get_val(host.host_swap, True) if host_fresh else nan,
+            'host_thermal_c':
+                get_val(host.temp_str, True) if host_fresh else nan,
+            'host_disk_read_mbs':
+                host.read_mb if host_fresh else nan,
+            'host_disk_write_mbs':
+                host.write_mb if host_fresh else nan,
+            'host_paging_in':
+                self.paging_in_rate if host_fresh else nan,
+            'host_paging_out':
+                self.paging_out_rate if host_fresh else nan,
+            'host_battery':
+                get_val(host.batt_str, True) if host_fresh else nan,
+            'host_unmapped_qemu_cpu': (
+                (sum(get_val(c) for p, c, r in host.unmapped_qemu)
+                 if host.unmapped_qemu else 0.0) if host_fresh else nan),
+            'host_unmapped_qemu_ram': (
+                (sum(get_val(r) for p, c, r in host.unmapped_qemu)
+                 if host.unmapped_qemu else 0.0) if host_fresh else nan),
+        }
+
+    def _populate_emulator_series_entries(self, tick: _TickContext,
+                                          ts_entry: dict[str, Any],
+                                          guest_tick: _GuestTickResult) -> None:
+        host = tick.host
+        current_metrics = guest_tick.metrics
+        guest_fresh = guest_tick.fresh
+        nan = float('nan')
+        for key, e_data in self.summary_data['emulators'].items():
+            curr_s = (None if (e_data.get('retired') or
+                               e_data.get('evicted')) else
+                      e_data.get('current_serial', key))
+            if curr_s in current_metrics and guest_fresh.get(curr_s, False):
+                ts_entry[f'emu_cpu_tot_{key}'] = get_val(
+                    current_metrics[curr_s][0], True)
+                ts_entry[f'emu_cpu_adj_{key}'] = get_val(
+                    current_metrics[curr_s][1], True)
+                emu_ram_val = get_val(current_metrics[curr_s][2], True)
+                ts_entry[f'emu_ram_{key}'] = emu_ram_val
+                ts_entry[f'emu_swap_{key}'] = get_val(
+                    current_metrics[curr_s][3], True)
+                if math.isnan(emu_ram_val):
+                    ts_entry[f'emu_errs_{key}'] = nan
+                else:
+                    m_err = RE_GUEST_ERRS.search(current_metrics[curr_s][2])
+                    ts_entry[f'emu_errs_{key}'] = float(
+                        m_err.group(1)) if m_err else 0.0
+                m_pct = None
+                ram_parts = current_metrics[curr_s][2].split(',')
+                if len(ram_parts) >= 3:
+                    m_pct = RE_GUEST_PCT_EXTRACT.search(ram_parts[2])
+                ts_entry[f'emu_disk_pct_{key}'] = float(
+                    m_pct.group(1)) if m_pct else nan
+            else:
+                ts_entry[f'emu_cpu_tot_{key}'] = nan
+                ts_entry[f'emu_cpu_adj_{key}'] = nan
+                ts_entry[f'emu_ram_{key}'] = nan
+                ts_entry[f'emu_swap_{key}'] = nan
+                ts_entry[f'emu_errs_{key}'] = nan
+                ts_entry[f'emu_disk_pct_{key}'] = nan
+
+            if (tick.host_fresh and curr_s in host.qemu_stats and
+                    self._serial_matches_filter(curr_s, tick)):
+                ts_entry[f'qemu_cpu_{key}'] = get_val(
+                    host.qemu_stats[curr_s][0], True)
+                ts_entry[f'qemu_ram_{key}'] = get_val(
+                    host.qemu_stats[curr_s][1], True)
+                m_cs = re.search(r'(\d+)\s*cs', host.qemu_stats[curr_s][1])
+                ts_entry[f'qemu_cs_{key}'] = float(
+                    m_cs.group(1)) if m_cs else 0.0
+                ts_entry[f'qemu_gpu_{key}'] = get_val(
+                    host.emu_gpu_stats.get(curr_s, "0.0%"), True)
+            else:
+                ts_entry[f'qemu_cpu_{key}'] = nan
+                ts_entry[f'qemu_ram_{key}'] = nan
+                ts_entry[f'qemu_cs_{key}'] = nan
+                ts_entry[f'qemu_gpu_{key}'] = nan
+
+    def _attach_netsim_series_entries(self, tick: _TickContext,
+                                      ts_entry: dict[str, Any]) -> None:
+        netsim_fields = self.netsim_tracker.get_csv_fields()
+        if self.device_filter is not None:
+            matched_keys = set(self.summary_data['emulators'].keys())
+            netsim_fields = {
+                k: v
+                for k, v in netsim_fields.items()
+                if (not k.startswith('netsim_state_') or
+                    k[len('netsim_state_'):] in matched_keys)
+            }
+        ts_entry.update(netsim_fields)
+        for ns_col in netsim_fields:
+            if ns_col.startswith('netsim_state_'):
+                ns_key = ns_col[len('netsim_state_'):]
+                if ns_key not in self.summary_data['emulators'] and (
+                        ns_key in tick.host.qemu_pids or
+                        ns_key in tick.connected):
+                    self.bare_key_serials.add(ns_key)
+
+    def _build_tick_series_entries(
+            self, tick: _TickContext,
+            guest_tick: _GuestTickResult) -> dict[str, Any]:
+        ts_entry = self._build_host_series_entries(tick)
+        self._populate_emulator_series_entries(tick, ts_entry, guest_tick)
+        self._attach_netsim_series_entries(tick, ts_entry)
+        return ts_entry
+
+    def _migrate_resolved_bare_keys(self, tick: _TickContext) -> None:
+        assert self.netsim_tracker is not None
+        for bare_s in list(self.bare_key_serials):
+            avd_s = tick.host.qemu_avds.get(bare_s)
+            if avd_s and not self.summary_data['emulators'].get(
+                    bare_s, {}).get('retired'):
+                host_group = _HostGroupIdentity.from_scan(
+                    serial=bare_s,
+                    pid=tick.host.qemu_pids.get(bare_s),
+                    primary_proc_ids=tick.last_primary_proc_id,
+                    emu_group_pids=tick.last_emu_group_pids,
+                    emu_group_info=tick.last_emu_group_info,
+                )
+                _try_migrate_bare_serial(self.summary_data, self.netsim_tracker,
+                                         self.bare_key_serials, bare_s,
+                                         f"{avd_s}_{bare_s}", host_group)
+
+    def _record_tick(self, tick: _TickContext,
+                     guest_tick: _GuestTickResult) -> None:
+        self.summary_data['iterations'] += 1
+        if not tick.host_fresh:
+            self.summary_data['host_timeout_ticks'] = self.summary_data.get(
+                'host_timeout_ticks', 0) + 1
+        if tick.host_fresh:
+            self._update_host_and_qemu_totals(tick)
+        ts_entry = self._build_tick_series_entries(tick, guest_tick)
+        self.summary_data['time_series'].append(ts_entry)
+        self._migrate_resolved_bare_keys(tick)
+
+    def _apply_trend(self, key: str, curr_str: str) -> str:
+        head = curr_str.split(',', 1)[0]
+        if (head.split('(', 1)[0].lstrip().startswith("N/A") or
+                any(x in curr_str for x in [
+                    "Unsupported", "Calculating", "No ADB", "Error", "Timeout",
+                    "Hang"
+                ])):
+            return curr_str
+        curr_val = get_val(curr_str)
+        prev_val = self.prev_stats.get(key, curr_val)
+        self.prev_stats[key] = curr_val
+        arrow = ('↑' if curr_val > prev_val + 0.5 else
+                 '↓' if curr_val < prev_val - 0.5 else '→')
+        return f"{curr_str} {arrow}"
+
+    def _apply_trends_and_render(
+            self, host: _HostSample,
+            guest_results: dict[str, tuple[str, str, str, str, str, str]],
+            netsim_snapshot: dict[str, Any]) -> None:
+        host_total = host.host_total
+        host_ram = host.host_ram
+        host_swap = host.host_swap
+        netsim_cpu = host.netsim_cpu
+
+        if self.iter_count > 0:
+            host_total = self._apply_trend('h_cpu', host_total)
+            host_ram = self._apply_trend('h_ram', host_ram)
+            host_swap = self._apply_trend('h_swap', host_swap)
+            netsim_cpu = self._apply_trend('n_cpu', netsim_cpu)
+            for serial in list(guest_results.keys()):
+                disp, tags, g_diff, g_real, g_ram, g_swap = guest_results[
+                    serial]
+                guest_results[serial] = (
+                    disp, tags, g_diff,
+                    self._apply_trend(f'{serial}_real', g_real),
+                    self._apply_trend(f'{serial}_ram', g_ram),
+                    self._apply_trend(f'{serial}_swap', g_swap),
+                )
+        else:
+            for k, v in zip(['h_cpu', 'h_ram', 'h_swap', 'n_cpu'],
+                            [host_total, host_ram, host_swap, netsim_cpu]):
+                self.prev_stats[k] = get_val(v)
+            for serial, stats in guest_results.items():
+                self.prev_stats[f'{serial}_real'] = get_val(stats[3])
+                self.prev_stats[f'{serial}_ram'] = get_val(stats[4])
+                self.prev_stats[f'{serial}_swap'] = get_val(stats[5])
+
+        term_width = shutil.get_terminal_size(fallback=(86, 24)).columns
+        force_clear = (self.iter_count == 0) or (term_width !=
+                                                 self.prev_term_width)
+
+        if not self.args.headless and (not self.args.once or
+                                       self.iter_count > 0):
+            scoped_qemu_stats = (host.qemu_stats if self.device_filter is None
+                                 else {
+                                     s: v
+                                     for s, v in host.qemu_stats.items()
+                                     if s in guest_results
+                                 })
+            scoped_emu_gpu = (host.emu_gpu_stats if self.device_filter is None
+                              else {
+                                  s: v
+                                  for s, v in host.emu_gpu_stats.items()
+                                  if s in guest_results
+                              })
+            print_dashboard(self.os_name,
+                            host_total,
+                            scoped_qemu_stats,
+                            netsim_cpu,
+                            guest_results,
+                            host_ram,
+                            host_swap,
+                            self.paging_str,
+                            self.iter_count,
+                            term_width,
+                            force_clear,
+                            host.unmapped_qemu,
+                            host.netsim_ram,
+                            host.gpu_load,
+                            host.gpu_ram,
+                            scoped_emu_gpu,
+                            temp_str=host.temp_str,
+                            disk_str=host.disk_str,
+                            is_once=self.args.once,
+                            batt_str=host.batt_str,
+                            hw_specs=self.hardware_specs,
+                            netsim_snapshot=netsim_snapshot)
+
+        self.prev_term_width = term_width
+
+    def _maybe_autosave(self) -> None:
+        if ((self.args.once or self.end_deadline is not None) and
+                self.device_filter is not None and not self.target_device_seen):
+            return
+        if not (self.args.auto_save_interval > 0 and
+                (self.output_plan.save_txt or self.output_plan.save_csv) and
+                (time.time() - self.last_auto_save)
+                >= self.args.auto_save_interval * 60):
+            return
+        try:
+            auto_snap = self.netsim_tracker.build_summary_snapshot(
+                now_mono=time.monotonic(), device_filter=self.device_filter)
+            self.summary_data['netsim_summary'] = auto_snap
+            self.summary_data['netsim_summary_lines'] = (
+                self.netsim_tracker.format_summary_sections_for_snapshot(
+                    auto_snap))
+            autosave_kw = {
+                'save_csv': self.output_plan.save_csv,
+                'save_txt': self.output_plan.save_txt,
+                'out_dir': self.out_dir_resolved,
+                'is_autosave': True,
+            }
+            if self.explicit_adb is not None:
+                autosave_kw['adb_path'] = self.explicit_adb
+            save_res = save_summary(self.summary_data, time.time(),
+                                    **autosave_kw)
+            if isinstance(save_res, SaveOutcome) and save_res.errors:
+                for err_msg in save_res.errors:
+                    self._emit_non_tui_warning(
+                        f"[Warning] Autosave error: {err_msg}")
+        except (OSError, ValueError) as exc:
+            self._emit_non_tui_warning(f"[Warning] Autosave failed: {exc}")
+        self.last_auto_save = time.time()
+
+    def _sleep_until_next_tick(self, loop_start: float) -> bool:
+        sleep_time = max(0.1,
+                         self.interval - (time.monotonic() - loop_start))
+        if self.end_deadline is not None:
+            rem_total = self.end_deadline - time.monotonic()
+            if rem_total <= 0.0:
+                self.exit_reason = ExitReason.DURATION_ELAPSED
+                return True
+            sleep_time = min(sleep_time, rem_total)
+        if self.netsim_tracker.has_any_connecting() and sleep_time > 0.25:
+            deadline = time.monotonic() + sleep_time
+            while time.monotonic() < deadline:
+                rem_dl = deadline - time.monotonic()
+                step = (min(0.25, rem_dl) if self.end_deadline is not None else
+                        min(0.25, max(0.01, rem_dl)))
+                if step <= 0.0:
+                    break
+                t_before = time.monotonic()
+                time.sleep(step)
+                if (self.end_deadline is not None and
+                        time.monotonic() >= self.end_deadline):
+                    break
+                if time.monotonic() - t_before < step * 0.5:
+                    break
+                if self.netsim_tracker.has_any_connecting():
+                    try:
+                        self.netsim_tracker.poll_sockets_fast(
+                            now_wall=time.time())
+                    except Exception as e:
+                        self.netsim_tracker.record_tracking_failure(
+                            time.time(), e)
+                else:
+                    rem = deadline - time.monotonic()
+                    if rem > 0:
+                        time.sleep(rem)
+                    break
+        else:
+            time.sleep(sleep_time)
+
+        if (self.end_deadline is not None and
+                time.monotonic() >= self.end_deadline):
+            self.exit_reason = ExitReason.DURATION_ELAPSED
+            return True
+        return False
+
+    def _finish(self) -> None:
+        try:
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            if hasattr(signal, 'SIGBREAK'):
+                signal.signal(signal.SIGBREAK, signal.SIG_IGN)
+        except (ValueError, OSError):
+            # Signal masking is unavailable off the main interpreter thread.
+            pass
+        if self.executor is not None:
+            self.executor.shutdown(wait=False)
+        _terminate_active_child_procs()
+        if self._alt_screen_entered:
+            restore_screen(self.args.once, self.args.headless)
+            self._alt_screen_entered = False
+
+        self.summary_data['exit_reason'] = ExitReason(self.exit_reason)
+        if self.netsim_tracker is not None:
+            try:
+                self.netsim_tracker.cleanup()
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
 
             try:
-                netsim_tracker.update(summary_data['emulators'],
-                                      devices,
-                                      now_wall=time.time(),
-                                      now_mono=time.monotonic())
-            except Exception as e:
-                # As in Rust, a failed netsim pass does not end host and guest
-                # sampling. It is kept in the netsim timeline.
-                netsim_tracker.record_tracking_failure(time.time(), e)
-            netsim_snapshot = netsim_tracker.get_dashboard_snapshot(
-                now_wall=time.time())
-            summary_data[
-                'netsim_summary_lines'] = netsim_tracker.format_summary_sections(
-                    now_mono=time.monotonic())
+                final_snap = self.netsim_tracker.build_summary_snapshot(
+                    now_mono=time.monotonic(),
+                    device_filter=self.device_filter)
+                self.summary_data['netsim_summary'] = final_snap
+                self.summary_data['netsim_summary_lines'] = (
+                    self.netsim_tracker.format_summary_sections_for_snapshot(
+                        final_snap))
+            except Exception:
+                traceback.print_exc(file=sys.stderr)
+        if not self._runtime_ready:
+            sys.stdout.flush()
+            sys.stderr.flush()
+            return
 
-            for storage_key, e_data in summary_data['emulators'].items():
-                if e_data.get('retired'):
-                    continue
-                name = e_data['name']
-                current_serial = e_data.get('current_serial', storage_key)
-                if current_serial in connected:
-                    g_diff, g_real, g_ram, g_swap = current_metrics[
-                        current_serial]
-                    current_status = ('online' if (
-                        devices.get(current_serial) == 'device' and
-                        "No ADB" not in g_diff and
-                        "offline" not in g_diff.lower()) else 'offline')
-
-                    if e_data.get('last_status'
-                                 ) == 'offline' and current_status == 'online':
-                        e_data['online_indicator_until'] = time.monotonic() + 10
-                    elif current_status != 'online':
-                        e_data['online_indicator_until'] = 0
-                    e_data['last_status'] = current_status
-
-                    tags = f" {Colors.GREEN}[ONLINE]{Colors.RESET}" if time.monotonic(
-                    ) < e_data.get('online_indicator_until', 0) else ""
-                    if e_data.get('track_boot_stats') and (
-                            e_data.get('first_seen') is None or
-                            time.monotonic() - e_data['first_seen'] < 900):
-                        if e_data.get('is_booting') or (
-                                not e_data.get('boot_state_known') and
-                                devices.get(current_serial) == 'offline') or (
-                                    'boot_finished_time' in e_data and
-                                    time.monotonic() -
-                                    e_data['boot_finished_time'] < 300):
-                            tags += f" {Colors.YELLOW}[RECORDING BOOT STATS]{Colors.RESET}"
-                    guest_results[current_serial] = (name, tags, g_diff, g_real,
-                                                     g_ram, g_swap)
-                else:
-                    last_seen = e_data.get('last_seen', 0)
-                    if e_data.get('adb_seen',
-                                  True) and time.monotonic() - last_seen < 120:
-                        tags = f" {Colors.RED}[DISCONNECTED]{Colors.RESET}"
-                        guest_results[current_serial] = (name, tags, "N/A",
-                                                         "N/A", "N/A", "N/A")
-
-            retired_disc = {}
-            now_disc = time.monotonic()
-            for storage_key, e_data in summary_data['emulators'].items():
-                candidates = []
-                if e_data.get('retired'):
-                    candidates.append(e_data)
-                if e_data.get('_retired_prior_bare'):
-                    candidates.append(e_data['_retired_prior_bare'])
-                for cand in candidates:
-                    c_serial = cand.get('current_serial', storage_key)
-                    if c_serial in connected or c_serial in guest_results:
-                        continue
-                    c_last = cand.get('last_seen', 0)
-                    if (cand.get('adb_seen', False) and c_last > 0 and
-                            now_disc - c_last < 120):
-                        prev_best = retired_disc.get(c_serial)
-                        if prev_best is None or c_last >= prev_best[0]:
-                            retired_disc[c_serial] = (c_last, cand['name'])
-            for c_serial, (_, c_name) in retired_disc.items():
-                tags = f" {Colors.RED}[DISCONNECTED]{Colors.RESET}"
-                guest_results[c_serial] = (c_name, tags, "N/A", "N/A", "N/A",
-                                           "N/A")
-
-            curr_time = time.monotonic()
-            if host_fresh:
-                sample_now = _LAST_PAGING_SAMPLE_TIME
-                if sample_now is not None and sample_now != prev_paging_sample:
-                    prev_paging_sample = sample_now
-                    paging_now = sample_now
-                else:
-                    paging_now = curr_time
-                elapsed = paging_now - last_time
-                (paging_str, paging_in_rate, paging_out_rate, last_pgin,
-                 last_pgout) = compute_paging_stats(pgin, pgout, last_pgin,
-                                                    last_pgout, elapsed,
-                                                    os_name, iter_count)
-                last_time = paging_now
-
-            if iter_count > 0:
-                summary_data['iterations'] += 1
-                if host_fresh:
-                    if not any(x in host_total
-                               for x in ("Calculating", "N/A", "Unsupported",
-                                         "Error", "Timeout")):
-                        summary_data['host_cpu_iterations'] += 1
-                        h_c = get_val(host_total)
-                        summary_data['host_cpu_sum'] += h_c
-                        summary_data['host_cpu_max'] = max(
-                            summary_data['host_cpu_max'], h_c)
-                    if not any(x in host_ram
-                               for x in ("Calculating", "N/A", "Unsupported",
-                                         "Error", "Timeout")):
-                        summary_data['host_ram_iterations'] += 1
-                        h_r = get_val(host_ram)
-                        summary_data['host_ram_sum'] += h_r
-                        summary_data['host_ram_max'] = max(
-                            summary_data['host_ram_max'], h_r)
-
-                    if netsim_cpu != "N/A" and "Calculating" not in netsim_cpu:
-                        summary_data['netsim_cpu_iterations'] += 1
-                        n_c = get_val(netsim_cpu)
-                        summary_data['netsim_cpu_sum'] += n_c
-                        summary_data['netsim_cpu_max'] = max(
-                            summary_data.get('netsim_cpu_max', 0.0), n_c)
-
-                    if netsim_ram != "N/A" and "Calculating" not in netsim_ram:
-                        summary_data['netsim_ram_iterations'] += 1
-                        n_r = get_val(netsim_ram)
-                        summary_data['netsim_ram_sum'] += n_r
-                        summary_data['netsim_ram_max'] = max(
-                            summary_data.get('netsim_ram_max', 0.0), n_r)
-
-                    for key, e_data in summary_data['emulators'].items():
-                        curr_s = (None if e_data.get('retired') else e_data.get(
-                            'current_serial', key))
-                        if curr_s in qemu_stats:
-                            q_cpu_val = get_val(qemu_stats[curr_s][0])
-                            q_ram_val = get_val(qemu_stats[curr_s][1])
-                            e_data['qemu_cpu_iterations'] += 1
-                            e_data['qemu_cpu_sum'] += q_cpu_val
-                            e_data['qemu_cpu_max'] = max(
-                                e_data.get('qemu_cpu_max', 0.0), q_cpu_val)
-                            e_data['qemu_ram_iterations'] += 1
-                            e_data['qemu_ram_sum'] += q_ram_val
-                            e_data['qemu_ram_max'] = max(
-                                e_data.get('qemu_ram_max', 0.0), q_ram_val)
-
-                nan = float('nan')
-                ts_entry = {
-                    'time':
-                        time.monotonic(),
-                    'host_cpu':
-                        get_val(host_total, True) if host_fresh else nan,
-                    'host_ram':
-                        get_val(host_ram, True) if host_fresh else nan,
-                    'netsim_cpu':
-                        get_val(netsim_cpu, True) if host_fresh else nan,
-                    'netsim_ram':
-                        get_val(netsim_ram, True) if host_fresh else nan,
-                    'host_gpu':
-                        get_val(gpu_load, True) if host_fresh else nan,
-                    'host_gpu_mem':
-                        get_val(gpu_ram, True) if host_fresh else nan,
-                    'host_swap':
-                        get_val(host_swap, True) if host_fresh else nan,
-                    'host_thermal_c':
-                        get_val(temp_str, True) if host_fresh else nan,
-                    'host_disk_read_mbs':
-                        read_mb if host_fresh else nan,
-                    'host_disk_write_mbs':
-                        write_mb if host_fresh else nan,
-                    'host_paging_in':
-                        paging_in_rate if host_fresh else nan,
-                    'host_paging_out':
-                        paging_out_rate if host_fresh else nan,
-                    'host_battery':
-                        get_val(batt_str, True) if host_fresh else nan,
-                    'host_unmapped_qemu_cpu': (
-                        (sum(get_val(c) for p, c, r in unmapped_qemu)
-                         if unmapped_qemu else 0.0) if host_fresh else nan),
-                    'host_unmapped_qemu_ram': (
-                        (sum(get_val(r) for p, c, r in unmapped_qemu)
-                         if unmapped_qemu else 0.0) if host_fresh else nan),
+        bounded_missing_device = (
+            self.device_filter is not None and
+            self.exit_reason in (ExitReason.ONCE_COMPLETED,
+                                 ExitReason.DURATION_ELAPSED) and
+            not self.target_device_seen)
+        if not bounded_missing_device:
+            try:
+                save_kw = {
+                    'save_csv': self.output_plan.save_csv,
+                    'save_txt': self.output_plan.save_txt,
+                    'out_dir': self.out_dir_resolved,
                 }
+                if self.explicit_adb is not None:
+                    save_kw['adb_path'] = self.explicit_adb
+                save_res = save_summary(self.summary_data, time.time(),
+                                        **save_kw)
+                if isinstance(save_res, SaveOutcome):
+                    self.save_outcome = save_res
+                    if save_res.errors:
+                        self.exit_code = 1
+            except Exception as exc:
+                # Capture save errors into save_outcome so shutdown completes cleanly.
+                self.save_outcome = SaveOutcome(
+                    errors=(f"Failed to save the session summary: {exc}",))
+                print(
+                    f"{Colors.RED}Failed to save the session summary:{Colors.RESET}",
+                    file=sys.stderr)
+                traceback.print_exc(file=sys.stderr)
+                self.exit_code = 1
 
-                for key, e_data in summary_data['emulators'].items():
-                    curr_s = (None if e_data.get('retired') else e_data.get(
-                        'current_serial', key))
-                    if curr_s in current_metrics and guest_fresh.get(
-                            curr_s, False):
-                        ts_entry[f'emu_cpu_tot_{key}'] = get_val(
-                            current_metrics[curr_s][0], True)
-                        ts_entry[f'emu_cpu_adj_{key}'] = get_val(
-                            current_metrics[curr_s][1], True)
-                        emu_ram_val = get_val(current_metrics[curr_s][2], True)
-                        ts_entry[f'emu_ram_{key}'] = emu_ram_val
-                        ts_entry[f'emu_swap_{key}'] = get_val(
-                            current_metrics[curr_s][3], True)
-                        if math.isnan(emu_ram_val):
-                            ts_entry[f'emu_errs_{key}'] = nan
-                        else:
-                            m_err = RE_GUEST_ERRS.search(
-                                current_metrics[curr_s][2])
-                            ts_entry[f'emu_errs_{key}'] = float(
-                                m_err.group(1)) if m_err else 0.0
-                        m_pct = None
-                        ram_parts = current_metrics[curr_s][2].split(',')
-                        if len(ram_parts) >= 3:
-                            m_pct = RE_GUEST_PCT_EXTRACT.search(ram_parts[2])
-                        ts_entry[f'emu_disk_pct_{key}'] = float(
-                            m_pct.group(1)) if m_pct else nan
-                    else:
-                        ts_entry[f'emu_cpu_tot_{key}'] = nan
-                        ts_entry[f'emu_cpu_adj_{key}'] = nan
-                        ts_entry[f'emu_ram_{key}'] = nan
-                        ts_entry[f'emu_swap_{key}'] = nan
-                        ts_entry[f'emu_errs_{key}'] = nan
-                        ts_entry[f'emu_disk_pct_{key}'] = nan
-
-                    if host_fresh and curr_s in qemu_stats:
-                        ts_entry[f'qemu_cpu_{key}'] = get_val(
-                            qemu_stats[curr_s][0], True)
-                        ts_entry[f'qemu_ram_{key}'] = get_val(
-                            qemu_stats[curr_s][1], True)
-                        m_cs = re.search(r'(\d+)\s*cs', qemu_stats[curr_s][1])
-                        ts_entry[f'qemu_cs_{key}'] = float(
-                            m_cs.group(1)) if m_cs else 0.0
-                        ts_entry[f'qemu_gpu_{key}'] = get_val(
-                            emu_gpu_stats.get(curr_s, "0.0%"), True)
-                    else:
-                        ts_entry[f'qemu_cpu_{key}'] = nan
-                        ts_entry[f'qemu_ram_{key}'] = nan
-                        ts_entry[f'qemu_cs_{key}'] = nan
-                        ts_entry[f'qemu_gpu_{key}'] = nan
-
-                netsim_fields = netsim_tracker.get_csv_fields()
-                ts_entry.update(netsim_fields)
-                for ns_col in netsim_fields:
-                    if ns_col.startswith('netsim_state_'):
-                        ns_key = ns_col[len('netsim_state_'):]
-                        if ns_key not in summary_data['emulators'] and (
-                                ns_key in qemu_pids or ns_key in connected):
-                            bare_key_serials.add(ns_key)
-                summary_data['time_series'].append(ts_entry)
-                for bare_s in list(bare_key_serials):
-                    avd_s = qemu_avds.get(bare_s)
-                    if avd_s and not summary_data['emulators'].get(
-                            bare_s, {}).get('retired'):
-                        s_pid = qemu_pids.get(bare_s)
-                        s_raw_grp = set(last_emu_group_pids.get(bare_s) or ())
-                        s_live_grp = (s_raw_grp | {s_pid} if
-                                      (s_pid and s_pid in s_raw_grp) else
-                                      ({s_pid} if s_pid else set()))
-                        s_live_procs = _build_live_group_procs(
-                            s_pid,
-                            last_primary_proc_id.get(bare_s, (s_pid, None)),
-                            s_raw_grp, last_emu_group_info.get(bare_s))
-                        if _can_migrate_bare_serial(
-                                summary_data,
-                                netsim_tracker,
-                                bare_s,
-                                s_pid,
-                                s_live_grp,
-                                live_group_procs=s_live_procs):
-                            bare_key_serials.discard(bare_s)
-                            dst_key = f"{avd_s}_{bare_s}"
-                            _migrate_summary_keys(summary_data, bare_s, dst_key)
-                            netsim_tracker.migrate_bare_record(
-                                bare_s, dst_key, time.monotonic())
-
-            def apply_trend(key, curr_str):
-                head = curr_str.split(',', 1)[0]
-                if (head.split('(', 1)[0].lstrip().startswith("N/A") or
-                        any(x in curr_str for x in [
-                            "Unsupported", "Calculating", "No ADB", "Error",
-                            "Timeout", "Hang"
-                        ])):
-                    return curr_str
-                curr_val, prev_val = get_val(curr_str), prev_stats.get(
-                    key, get_val(curr_str))
-                prev_stats[key] = curr_val
-                return f"{curr_str} {'↑' if curr_val > prev_val + 0.5 else '↓' if curr_val < prev_val - 0.5 else '→'}"
-
-            if iter_count > 0:
-                host_total = apply_trend('h_cpu', host_total)
-                host_ram = apply_trend('h_ram', host_ram)
-                host_swap = apply_trend('h_swap', host_swap)
-                netsim_cpu = apply_trend('n_cpu', netsim_cpu)
-                for serial in list(guest_results.keys()):
-                    disp, tags, g_diff, g_real, g_ram, g_swap = guest_results[
-                        serial]
-                    guest_results[serial] = (disp, tags, g_diff,
-                                             apply_trend(
-                                                 f'{serial}_real', g_real),
-                                             apply_trend(
-                                                 f'{serial}_ram', g_ram),
-                                             apply_trend(
-                                                 f'{serial}_swap', g_swap))
-            else:
-                for k, v in zip(['h_cpu', 'h_ram', 'h_swap', 'n_cpu'],
-                                [host_total, host_ram, host_swap, netsim_cpu]):
-                    prev_stats[k] = get_val(v)
-                for serial, stats in guest_results.items():
-                    prev_stats[f'{serial}_real'] = get_val(stats[3])
-                    prev_stats[f'{serial}_ram'] = get_val(stats[4])
-                    prev_stats[f'{serial}_swap'] = get_val(stats[5])
-
-            term_width = shutil.get_terminal_size(fallback=(86, 24)).columns
-            force_clear = (iter_count == 0) or (term_width != prev_term_width)
-
-            if not args.headless and (not args.once or iter_count > 0):
-                print_dashboard(os_name,
-                                host_total,
-                                qemu_stats,
-                                netsim_cpu,
-                                guest_results,
-                                host_ram,
-                                host_swap,
-                                paging_str,
-                                iter_count,
-                                term_width,
-                                force_clear,
-                                unmapped_qemu,
-                                netsim_ram,
-                                gpu_load,
-                                gpu_ram,
-                                emu_gpu_stats,
-                                temp_str=temp_str,
-                                disk_str=disk_str,
-                                is_once=args.once,
-                                batt_str=batt_str,
-                                hw_specs=hardware_specs,
-                                netsim_snapshot=netsim_snapshot)
-
-            prev_term_width = term_width
-            if args.once and iter_count > 0:
-                break
-            iter_count += 1
-
-            if args.auto_save_interval > 0 and (
-                    time.time() -
-                    last_auto_save) >= args.auto_save_interval * 60:
-                try:
-                    summary_data['netsim_summary_lines'] = (
-                        netsim_tracker.format_summary_sections(
-                            now_mono=time.monotonic()))
-                    save_summary(summary_data,
-                                 time.time(),
-                                 save_csv=args.csv,
-                                 save_txt=not args.no_summary,
-                                 out_dir=args.out_dir,
-                                 is_autosave=True)
-                except Exception:
-                    pass
-                last_auto_save = time.time()
-
-            # Subtly corrects cadence offset natively, ensuring exact timer intervals
-            sleep_time = max(0.1,
-                             args.interval - (time.monotonic() - loop_start))
-            if netsim_tracker.has_any_connecting() and sleep_time > 0.25:
-                deadline = time.monotonic() + sleep_time
-                while time.monotonic() < deadline:
-                    step = min(0.25, max(0.01, deadline - time.monotonic()))
-                    t_before = time.monotonic()
-                    time.sleep(step)
-                    if time.monotonic() - t_before < step * 0.5:
-                        break
-                    if netsim_tracker.has_any_connecting():
-                        try:
-                            netsim_tracker.poll_sockets_fast(
-                                now_wall=time.time())
-                        except Exception as e:
-                            netsim_tracker.record_tracking_failure(
-                                time.time(), e)
-                    else:
-                        rem = deadline - time.monotonic()
-                        if rem > 0:
-                            time.sleep(rem)
-                        break
-            else:
-                time.sleep(sleep_time)
-
-    except KeyboardInterrupt:
-        pass
-    except Exception:
-        # Guarantee trace visibility by dropping out of Alternate Screen Buffer before logging crashes
-        if not args.headless:
-            restore_screen(args.once, args.headless)
-        print(f"\n{Colors.RED}[Fatal Error] Application Crashed:{Colors.RESET}")
-        traceback.print_exc()
-        exit_code = 1  # Safely track the failure
-    finally:
-        signal.signal(signal.SIGINT, signal.SIG_IGN)
-        signal.signal(signal.SIGTERM, signal.SIG_IGN)
-        executor.shutdown(wait=False)
-        if not args.headless:
-            restore_screen(args.once, args.headless)
-
-        # Last-resort guards: report failures, but never let netsim cleanup or
-        # one broken section cost the session summary.
-        try:
-            netsim_tracker.cleanup()
-        except Exception:
-            traceback.print_exc()
-
-        try:
-            summary_data['netsim_summary_lines'] = (
-                netsim_tracker.format_summary_sections(
-                    now_mono=time.monotonic()))
-        except Exception:
-            traceback.print_exc()
-        try:
-            save_summary(summary_data,
-                         time.time(),
-                         save_csv=args.csv,
-                         save_txt=not args.no_summary,
-                         out_dir=args.out_dir)
-        except Exception:
+        if bounded_missing_device and self.error_message is None:
             print(
-                f"{Colors.RED}Failed to save the session summary:{Colors.RESET}",
-                file=sys.stderr)
-            traceback.print_exc()
-            exit_code = 1
+                f"Error: Device '{self.device_filter.raw}' was not found in "
+                "'adb devices' or running host emulators before the run "
+                "completed. Check 'adb devices' or verify the AVD name.",
+                file=sys.stderr,
+            )
+            self.exit_code = 1
 
-        if exit_code == 0:
+        if self.exit_code == 0:
             print(
                 f"{Colors.GREEN}Monitoring stopped cleanly. Goodbye!{Colors.RESET}\033[K"
             )
         sys.stdout.flush()
+        sys.stderr.flush()
 
-        os._exit(exit_code)  # Dispatch the correct state
-        signal.signal(signal.SIGINT, orig_sigint)
-        signal.signal(signal.SIGTERM, orig_sigterm)
+    def run(self) -> SessionOutcome:
+        _reset_child_proc_shutdown()
+        try:
+            self._init_runtime()
+            if not self.args.headless:
+                setup_alt_screen(self.args.once, self.args.headless)
+                self._alt_screen_entered = True
+            while True:
+                if (self.iter_count > 0 and self.end_deadline is not None and
+                        time.monotonic() >= self.end_deadline):
+                    self.exit_reason = ExitReason.DURATION_ELAPSED
+                    break
+
+                loop_start = time.monotonic()
+                has_deadline = self.iter_count > 0 and not self.args.once
+
+                tick = self._collect_tick_samples(loop_start, has_deadline)
+                tick = self._revalidate_device_scope(tick)
+                live_group_procs_map = self._reconcile_device_cache(tick)
+
+                # Bounded --duration runs prime baseline counters before Tick 1
+                # and always record Tick 1 so jitter cannot yield 0 iterations.
+                record_first_tick = (self.config.duration is not None)
+                guest_tick = self._reconcile_guest_tasks(
+                    tick, record_first_tick=record_first_tick)
+
+                if tick.host_fresh:
+                    self._reconcile_host_only_emulators(tick)
+
+                netsim_snapshot = self._record_netsim(tick,
+                                                      live_group_procs_map)
+                guest_results = self._build_dashboard_guest_results(
+                    tick.devices, tick.connected, guest_tick)
+                self._update_paging_stats(tick)
+
+                duration_elapsed_now = (self.end_deadline is not None and
+                                        time.monotonic() >= self.end_deadline)
+                if (self.iter_count > 0 or record_first_tick or
+                        duration_elapsed_now):
+                    self._record_tick(tick, guest_tick)
+
+                self._apply_trends_and_render(tick.host, guest_results,
+                                              netsim_snapshot)
+
+                if self.args.once and self.iter_count > 0:
+                    self.exit_reason = ExitReason.ONCE_COMPLETED
+                    break
+                if (self.end_deadline is not None and
+                        time.monotonic() >= self.end_deadline):
+                    self.exit_reason = ExitReason.DURATION_ELAPSED
+                    break
+                self.iter_count += 1
+                self._maybe_autosave()
+                if self._sleep_until_next_tick(loop_start):
+                    break
+
+        except KeyboardInterrupt:
+            self.exit_reason = ExitReason.INTERRUPTED
+            if not self._runtime_ready:
+                raise
+        except Exception as e:
+            if self._alt_screen_entered:
+                restore_screen(self.args.once, self.args.headless)
+                self._alt_screen_entered = False
+            print(
+                f"\n{Colors.RED}[Fatal Error] Application Crashed:{Colors.RESET}",
+                file=sys.stderr)
+            traceback.print_exc(file=sys.stderr)
+            self.error_message = str(e) or type(e).__name__
+            self.exit_code = 1
+        finally:
+            self._finish()
+
+        return SessionOutcome(
+            summary_data=self.summary_data,
+            exit_code=self.exit_code,
+            exit_reason=self.exit_reason,
+            target_device_seen=self.target_device_seen,
+            save_outcome=self.save_outcome,
+            error_message=self.error_message,
+        )
+
+
+def run_session(args: argparse.Namespace,
+                config: ValidatedCliConfig) -> SessionOutcome:
+    return _MonitorSession(args, config).run()
+
+
+@contextlib.contextmanager
+def _signal_guard() -> Iterator[None]:
+    """Installs clean shutdown signal handlers (incl. Windows SIGBREAK) and always restores them."""
+    handled = [signal.SIGTERM, signal.SIGINT]
+    if hasattr(signal, 'SIGBREAK'):
+        handled.append(signal.SIGBREAK)
+    originals = {}
+    for sig in handled:
+        try:
+            originals[sig] = signal.getsignal(sig)
+            signal.signal(sig, handle_sigterm)
+        except (ValueError, OSError):
+            # Signal registration is unavailable off the main thread.
+            pass
+    try:
+        yield
+    finally:
+        for sig, orig in originals.items():
+            try:
+                signal.signal(sig, orig)
+            except (ValueError, OSError):
+                pass
+
+
+def main() -> None:
+    args = parse_cli_args()
+    try:
+        config = validate_cli_args(args)
+    except CliValidationError as err:
+        print(f"Error: {err.message}", file=sys.stderr)
+        sys.stderr.flush()
+        os._exit(1)
+        return
+
+    with _signal_guard():
+        outcome = run_session(args, config)
+
+    _terminate_active_child_procs()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    os._exit(outcome.exit_code)
 
 
 if __name__ == "__main__":

@@ -25,12 +25,8 @@ import re
 import shutil
 from typing import Any
 
-from core.errors import (
-    ExecutionError,
-    RetryableError,
-    SubprocessError,
-    UsageError,
-)
+from core.actor_policy import ActorPolicy, ROLE_AGENT_PREFIXES, resolve_actor_policy, resolve_host_principal
+from core.errors import ExecutionError, RetryableError, SubprocessError, UsageError
 from core.process import ProcessResult, ProcessRunner
 
 DEFAULT_GCHAT_CLI_BIN = "/google/bin/releases/gemini-agents-gchat/gchat"
@@ -43,20 +39,18 @@ GOOGLE_CORP_EMAIL_RE = re.compile(r"^[a-z0-9._+-]+@google\.com$")
 SIMPLE_LDAP_RE = re.compile(r"^[a-z][a-z0-9._-]{1,31}$")
 
 BOT_OR_AGENT_CHAT_PREFIXES: tuple[str, ...] = (
-    "groupagent-",
-    "ayeaye-",
-    "treehugger",
-    "android-build-",
-    "gmr-",
-    "luci-",
-    "automerger",
-    "copybara",
+    *ROLE_AGENT_PREFIXES, "ayeaye-", "treehugger", "android-build-", "gmr-",
+    "luci-", "automerger", "copybara",
 )
 BOT_OR_AGENT_CHAT_DOMAINS: tuple[str, ...] = (
-    ".gserviceaccount.com",
-    "@prod.google.com",
-    "@twosync-src.google.com",
+    ".gserviceaccount.com", "@prod.google.com", "@twosync-src.google.com",
 )
+
+
+def resolve_default_chat_sender_email() -> str:
+    """Returns verified host human `@google.com` email via `resolve_host_principal`."""
+    principal = resolve_host_principal()
+    return principal.email or "" if principal.is_verified_human else ""
 
 
 def is_bot_or_agent_chat_email(email: str) -> bool:
@@ -243,6 +237,11 @@ def format_stack_review_ping_message(items: Sequence[ReviewPingItem]) -> str:
     return "\n".join(lines)
 
 
+_CHAT_DM_POLICY_REMEDIATION = (
+    "Automated Google Chat DMs require a verified autonomous role-agent "
+    "session; copy the text and send manually.")
+
+
 def execute_gchat_send_dm_command(
     runner: ProcessRunner,
     gchat_bin: str,
@@ -251,9 +250,14 @@ def execute_gchat_send_dm_command(
     cl_id: str = "",
     *,
     timeout_sec: float = GCHAT_DM_TIMEOUT_SEC,
+    actor_policy: ActorPolicy | None = None,
 ) -> ProcessResult:
-    """Executes `gchat mutate send-direct-message` via `runner` and raises structured errors on failure."""
+    """Executes `gchat mutate send-direct-message` via `runner` under `ActorPolicy`."""
     cl_suffix = f" for ag/{cl_id}" if cl_id else ""
+    policy = actor_policy if actor_policy is not None else resolve_actor_policy()
+    policy.require_remote_mutation(
+        f"Google Chat DM to '{recipient_email}'{cl_suffix}",
+        remediation=_CHAT_DM_POLICY_REMEDIATION)
     cmd = [
         gchat_bin,
         "mutate",
@@ -419,11 +423,18 @@ class ProdChatNotificationService(ChatNotificationService):
         gchat_bin: str | None = None,
         binary_resolver: Callable[[], str | None] | None = None,
         timeout_sec: float = GCHAT_DM_TIMEOUT_SEC,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         self._runner = runner
         self._gchat_bin = gchat_bin
         self._binary_resolver = binary_resolver or resolve_gchat_cli_binary
         self._timeout_sec = timeout_sec
+        self._actor_policy = actor_policy
+
+    @property
+    def actor_policy(self) -> ActorPolicy | None:
+        """Returns the bound `ActorPolicy`, or `None` for lazy resolution."""
+        return self._actor_policy
 
     def _resolve_binary(self, recipient_email: str, cl_number: str) -> str:
         """Resolves the `gchat` binary path or raises ExecutionError."""
@@ -434,10 +445,7 @@ class ProdChatNotificationService(ChatNotificationService):
         raise ExecutionError(
             f"Failed to send Google Chat DM to '{recipient_email}'{cl_suffix}: "
             f"Google Chat CLI ('{DEFAULT_GCHAT_CLI_BIN}') was not found on this host.",
-            remediation=(
-                "Run Fast Gerrit UI on gLinux/Cloudtop or click 'Copy Text' "
-                "to paste into Chat."
-            ),
+            remediation="Run Fast Gerrit UI on gLinux/Cloudtop or click 'Copy Text' to paste into Chat.",
         )
 
     def send_direct_message(
@@ -448,33 +456,25 @@ class ProdChatNotificationService(ChatNotificationService):
         cl_number: str = "",
         sender_email: str = "",
     ) -> ChatDmResult:
+        """Enforces `ActorPolicy` fail-closed (`AuthError`) and sends a 1:1 DM."""
         clean_cl = str(cl_number or "").strip()
+        policy = self._actor_policy or resolve_actor_policy()
+        cl_suffix = f" for ag/{clean_cl}" if clean_cl else ""
+        policy.require_remote_mutation(
+            f"Google Chat DM to '{recipient}'{cl_suffix}",
+            remediation=_CHAT_DM_POLICY_REMEDIATION)
         resolved_email = normalize_chat_dm_recipient(
-            recipient, sender_email=sender_email
-        )
+            recipient, sender_email=sender_email)
         msg_text = validate_chat_dm_message(
-            message,
-            recipient_email=resolved_email,
-            cl_number=clean_cl,
-        )
+            message, recipient_email=resolved_email, cl_number=clean_cl)
         gchat_bin = self._resolve_binary(resolved_email, clean_cl)
         proc = execute_gchat_send_dm_command(
-            self._runner,
-            gchat_bin,
-            resolved_email,
-            msg_text,
-            clean_cl,
-            timeout_sec=self._timeout_sec,
-        )
-        space_name, message_name, chat_url = parse_gchat_dm_output(proc.stdout)
+            self._runner, gchat_bin, resolved_email, msg_text, clean_cl,
+            timeout_sec=self._timeout_sec, actor_policy=policy)
+        space, msg_name, url = parse_gchat_dm_output(proc.stdout)
         return ChatDmResult(
-            recipient=resolved_email,
-            space_name=space_name,
-            message_name=message_name,
-            chat_url=chat_url,
-            cl_number=clean_cl,
-            message=msg_text,
-        )
+            recipient=resolved_email, space_name=space, message_name=msg_name,
+            chat_url=url, cl_number=clean_cl, message=msg_text)
 
 
 class FakeChatNotificationService(ChatNotificationService):

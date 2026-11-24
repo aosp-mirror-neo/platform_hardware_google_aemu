@@ -1494,88 +1494,109 @@ setImmediate(() => {
                 stderr="",
             )
 
+        from core.actor_policy import ActorKind, ActorPolicy
+
         unicode_msg = 'Hi Erwin, could you review http://ag/43217292 ("测试_🚀_é")? Thanks!'
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
+
+        # Fail-closed under restricted human/ambiguous ActorPolicy before subprocess call.
         with patch(
+            "clients.chat_service.resolve_actor_policy",
+            return_value=human_policy,
+        ), patch(
             "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
             return_value="/google/bin/releases/gemini-agents-gchat/gchat",
         ), patch("subprocess.run", side_effect=fake_gchat_run):
-            res = service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
-        self.assertEqual(res["status"], "ok")
-        self.assertEqual(res["recipient"], "jansene@google.com")
-        self.assertEqual(res["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
-        self.assertEqual(
-            recorded_cmds[-1],
-            [
-                "/google/bin/releases/gemini-agents-gchat/gchat",
-                "mutate",
-                "send-direct-message",
-                "--usernames",
-                "jansene@google.com",
-                "--text",
-                unicode_msg,
-                "--json",
-            ],
-        )
+            with self.assertRaisesRegex(RuntimeError, "remote mutations are disabled"):
+                service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
+        self.assertEqual(recorded_cmds, [])
 
-        # Reject self-DM, multi-recipient group chat, bot account, and empty message
-        with self.assertRaisesRegex(ValueError, "yourself"):
-            service.send_reviewer_chat_dm(43217292, "joshuaduong@google.com", "Self ping")
-        with self.assertRaisesRegex(ValueError, "multi-recipient"):
-            service.send_reviewer_chat_dm(43217292, "jansene@google.com,rkir@google.com", "Group")
-        with self.assertRaisesRegex(ValueError, "human '@google.com'"):
-            service.send_reviewer_chat_dm(43217292, "treehugger-robot@google.com", "Bot ping")
-        with self.assertRaisesRegex(ValueError, "empty"):
-            service.send_reviewer_chat_dm(43217292, "jansene@google.com", "   ")
-
-        # Actionable error when gchat CLI is unavailable
         with patch(
-            "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
-            return_value=None,
-        ), self.assertRaisesRegex(RuntimeError, "Copy Text"):
-            service.send_reviewer_chat_dm(43217292, "jansene@google.com", unicode_msg)
-
-        # Verify HTTP POST /api/gerrit/chat-dm returns 200 on success and 400 on ValueError
-        handler_cls = make_gerrit_ui_handler(service, ui_token=_TEST_UI_TOKEN)
-        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-        port = httpd.server_address[1]
-        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-        srv_thread.start()
-        try:
+            "clients.chat_service.resolve_actor_policy",
+            return_value=auto_policy,
+        ):
             with patch(
                 "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
                 return_value="/google/bin/releases/gemini-agents-gchat/gchat",
             ), patch("subprocess.run", side_effect=fake_gchat_run):
-                req_ok = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
-                    data=json.dumps({
-                        "cl": 43217292,
-                        "recipient": "jansene@google.com",
-                        "message": unicode_msg,
-                    }).encode("utf-8"),
-                    headers=_JSON_AUTH_HEADERS,
-                    method="POST",
-                )
-                with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
-                    self.assertEqual(resp_ok.status, 200)
-                    body_ok = json.loads(resp_ok.read().decode("utf-8"))
-                self.assertEqual(body_ok["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
+                res = service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
+            self.assertEqual(res["status"], "ok")
+            self.assertEqual(res["recipient"], "jansene@google.com")
+            self.assertEqual(res["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
+            self.assertEqual(
+                recorded_cmds[-1],
+                [
+                    "/google/bin/releases/gemini-agents-gchat/gchat",
+                    "mutate",
+                    "send-direct-message",
+                    "--usernames",
+                    "jansene@google.com",
+                    "--text",
+                    unicode_msg,
+                    "--json",
+                ],
+            )
 
-                req_bad = urllib.request.Request(
-                    f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
-                    data=json.dumps({
-                        "cl": 43217292,
-                        "recipient": "joshuaduong@google.com",
-                        "message": "Self ping",
-                    }).encode("utf-8"),
-                    headers=_JSON_AUTH_HEADERS,
-                    method="POST",
-                )
-                with self.assertRaises(urllib.error.HTTPError) as http_err:
-                    urllib.request.urlopen(req_bad, timeout=5)
-                self.assertEqual(http_err.exception.code, 400)
-        finally:
-            httpd.shutdown()
-            httpd.server_close()
+            # Reject self-DM, multi-recipient group chat, bot account, and empty message
+            with self.assertRaisesRegex(ValueError, "yourself"):
+                service.send_reviewer_chat_dm(43217292, "joshuaduong@google.com", "Self ping")
+            with self.assertRaisesRegex(ValueError, "multi-recipient"):
+                service.send_reviewer_chat_dm(43217292, "jansene@google.com,rkir@google.com", "Group")
+            with self.assertRaisesRegex(ValueError, "human '@google.com'"):
+                service.send_reviewer_chat_dm(43217292, "treehugger-robot@google.com", "Bot ping")
+            with self.assertRaisesRegex(ValueError, "empty"):
+                service.send_reviewer_chat_dm(43217292, "jansene@google.com", "   ")
+
+            # Actionable error when gchat CLI is unavailable
+            with patch(
+                "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
+                return_value=None,
+            ), self.assertRaisesRegex(RuntimeError, "Copy Text"):
+                service.send_reviewer_chat_dm(43217292, "jansene@google.com", unicode_msg)
+
+            # Verify HTTP POST /api/gerrit/chat-dm returns 200 on success and 400 on ValueError
+            handler_cls = make_gerrit_ui_handler(service, ui_token=_TEST_UI_TOKEN)
+            httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+            port = httpd.server_address[1]
+            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+            srv_thread.start()
+            try:
+                with patch(
+                    "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
+                    return_value="/google/bin/releases/gemini-agents-gchat/gchat",
+                ), patch("subprocess.run", side_effect=fake_gchat_run):
+                    req_ok = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
+                        data=json.dumps({
+                            "cl": 43217292,
+                            "recipient": "jansene@google.com",
+                            "message": unicode_msg,
+                        }).encode("utf-8"),
+                        headers=_JSON_AUTH_HEADERS,
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
+                        self.assertEqual(resp_ok.status, 200)
+                        body_ok = json.loads(resp_ok.read().decode("utf-8"))
+                    self.assertEqual(body_ok["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
+
+                    req_bad = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
+                        data=json.dumps({
+                            "cl": 43217292,
+                            "recipient": "joshuaduong@google.com",
+                            "message": "Self ping",
+                        }).encode("utf-8"),
+                        headers=_JSON_AUTH_HEADERS,
+                        method="POST",
+                    )
+                    with self.assertRaises(urllib.error.HTTPError) as http_err:
+                        urllib.request.urlopen(req_bad, timeout=5)
+                    self.assertEqual(http_err.exception.code, 400)
+            finally:
+                httpd.shutdown()
+                httpd.server_close()
 
         html = render_static_gerrit_ui_html()
         self.assertIn("function openChatDmComposer(", html)

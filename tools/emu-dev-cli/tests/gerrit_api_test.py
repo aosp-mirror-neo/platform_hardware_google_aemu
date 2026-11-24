@@ -29,6 +29,10 @@ import unittest
 from unittest import mock
 import urllib.error
 
+from core.actor_policy import ActorKind, ActorPolicy
+from core.errors import AuthError, ExecutionError, UsageError
+from core.git import FakeGitService, ProdGitService
+from core.process import FakeProcessRunner
 from lib.gerrit_api import (
     GerritClient,
     GerritCommentMessage,
@@ -453,24 +457,176 @@ class GerritApiTest(unittest.TestCase):
         with mock.patch.object(client, "_request_raw", return_value=xssi_json_patch):
             self.assertEqual(client.get_revision_patch("43137863"), unified_diff)
 
-    @mock.patch("subprocess.run")
     def test_upload_cl_retries_with_no_verify_and_scopes_notify_owner(
-        self, mock_run: mock.MagicMock
+        self,
     ) -> None:
-        mock_run.side_effect = [
-            mock.MagicMock(returncode=0, stdout="", stderr=""),
-            mock.MagicMock(
-                returncode=1,
-                stdout="",
-                stderr="ERROR: You must allow the pre-upload hook or use --no-verify.",
-            ),
-            mock.MagicMock(returncode=0, stdout="Upload succeeded", stderr=""),
-        ]
-        result = upload_cl(Path("/tmp/repo"))
+        fake_git = FakeGitService(repo_root=Path("/tmp/repo"))
+        fake_git.queue_repo_upload_response(
+            returncode=1,
+            stderr="ERROR: You must allow the pre-upload hook or use --no-verify.",
+        )
+        fake_git.queue_repo_upload_response(
+            returncode=0, stdout="Upload succeeded"
+        )
+        policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        result = upload_cl(
+            Path("/tmp/repo"), git_service=fake_git, actor_policy=policy
+        )
         self.assertEqual(result["status"], "success")
-        retry_cmd = mock_run.call_args_list[2][0][0]
-        self.assertIn("notify=OWNER", retry_cmd)
-        self.assertIn("--no-verify", retry_cmd)
+        self.assertEqual(fake_git.config_values.get("push.negotiate"), "false")
+        self.assertEqual(len(fake_git.repo_upload_calls), 2)
+        first_call, retry_call = fake_git.repo_upload_calls
+        self.assertEqual(
+            first_call.args,
+            (
+                "upload", ".", "--cbr", "-y",
+                "-o", "nokeycheck", "-o", "notify=OWNER",
+                "--label", "Presubmit-Ready+1",
+            ),
+        )
+        self.assertIs(first_call.actor_policy, policy)
+        self.assertIn("notify=OWNER", retry_call.args)
+        self.assertIn("--no-verify", retry_call.args)
+        self.assertIn("--cbr", retry_call.args)
+
+    def test_upload_cl_branch_current_only_false_no_verify_and_upstream_retry(
+        self,
+    ) -> None:
+        repo_path = Path("/tmp/repo_测试_🚀_é")
+        fake_git = FakeGitService(repo_root=repo_path)
+        fake_git.queue_repo_upload_response(
+            returncode=1,
+            stderr="Run git branch --set-upstream-to m/emu-main-next first",
+        )
+        fake_git.queue_repo_upload_response(
+            returncode=0, stdout="Uploaded 测试_🚀_é"
+        )
+        res = upload_cl(
+            repo_path,
+            presubmit=False,
+            git_service=fake_git,
+            branch_current_only=False,
+            no_verify=True,
+        )
+        self.assertEqual(res["status"], "success")
+        self.assertEqual(res["repo_path"], str(repo_path))
+        self.assertFalse(res["presubmit"])
+        self.assertIn("测试_🚀_é", res["output"])
+        self.assertEqual(len(fake_git.repo_upload_calls), 2)
+        first_args = fake_git.repo_upload_calls[0].args
+        self.assertNotIn("--cbr", first_args)
+        self.assertNotIn("--label", first_args)
+        self.assertIn("--no-verify", first_args)
+        self.assertIn(
+            ("git", "branch", "--set-upstream-to", "m/emu-main-next"),
+            fake_git.recorded_commands,
+        )
+
+        # When no_verify=True already, a stderr mentioning --no-verify must not retry again.
+        fail_git = FakeGitService(repo_root=repo_path)
+        fail_git.queue_repo_upload_response(
+            returncode=1, stderr="Use --no-verify failed (测试_🚀_é)"
+        )
+        with self.assertRaisesRegex(RuntimeError, "测试_🚀_é"):
+            upload_cl(repo_path, git_service=fail_git, no_verify=True)
+        self.assertEqual(len(fail_git.repo_upload_calls), 1)
+
+    def test_upload_cl_enforces_prod_git_service_pre_push_hook(self) -> None:
+        runner = FakeProcessRunner()
+        runner.queue_response(returncode=0, stdout="")  # git config push.negotiate
+        policy = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
+
+        def _deny_hook(inv, pol, *, cwd=None) -> None:
+            del inv, pol, cwd
+            raise ExecutionError("blocked by formal proof gate")
+
+        git = ProdGitService(runner, actor_policy=policy, pre_push_hook=_deny_hook)
+        with self.assertRaisesRegex(ExecutionError, "blocked by formal proof gate"):
+            upload_cl(Path("/tmp/repo"), git_service=git, actor_policy=policy)
+        # Only git config ran; repo upload subprocess was blocked by pre_push_hook.
+        self.assertEqual(len(runner.calls), 1)
+        self.assertEqual(runner.calls[0].args[:2], ("git", "config"))
+
+        # Explicit runner with no git_service wraps ProdGitService.run_repo_upload cleanly.
+        ok_runner = FakeProcessRunner()
+        ok_runner.queue_response(returncode=0, stdout="")  # git config
+        ok_runner.queue_response(returncode=0, stdout="done")  # repo upload
+        ok = upload_cl(
+            Path("/tmp/repo"),
+            process_runner=ok_runner,
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+        )
+        self.assertEqual(ok["status"], "success")
+        self.assertEqual(ok_runner.calls[1].args[0:2], ("repo", "upload"))
+
+        # AuthError from ProdGitService pre_push_hook propagates instead of wrapping.
+        def _deny_auth_hook(inv, pol, *, cwd=None) -> None:
+            del inv, pol, cwd
+            raise AuthError("restricted actor denied")
+
+        auth_runner = FakeProcessRunner()
+        auth_runner.queue_response(returncode=0, stdout="")  # git config
+        auth_git = ProdGitService(
+            auth_runner,
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+            pre_push_hook=_deny_auth_hook,
+        )
+        with self.assertRaisesRegex(AuthError, "restricted actor denied"):
+            upload_cl(Path("/tmp/repo"), git_service=auth_git)
+
+    def test_upload_cl_rejects_blank_repo_path(self) -> None:
+        fake_git = FakeGitService(repo_root=Path("/tmp/repo"))
+        for bad_path in ("", "   ", Path("   ")):
+            with self.subTest(bad_path=bad_path):
+                with self.assertRaises(UsageError):
+                    upload_cl(bad_path, git_service=fake_git)
+        self.assertEqual(fake_git.repo_upload_calls, [])
+
+    def test_upload_cl_fails_fast_on_timeout_without_retrying(self) -> None:
+        repo_path = Path("/tmp/repo_测试_🚀_é")
+        # Timed-out result with returncode=0 must raise instead of false green.
+        zero_timeout_git = FakeGitService(repo_root=repo_path)
+        zero_timeout_git.queue_repo_upload_response(
+            returncode=0, timed_out=True, stderr="deadline exceeded"
+        )
+        with self.assertRaisesRegex(RuntimeError, "timed out"):
+            upload_cl(repo_path, git_service=zero_timeout_git)
+        self.assertEqual(len(zero_timeout_git.repo_upload_calls), 1)
+
+        # Timed-out exit with retry hint strings must NOT retry upload.
+        retry_hint_git = FakeGitService(repo_root=repo_path)
+        retry_hint_git.queue_repo_upload_response(
+            returncode=124,
+            timed_out=True,
+            stderr=(
+                "Run git branch --set-upstream-to m/main or pass --no-verify"
+            ),
+        )
+        with self.assertRaisesRegex(RuntimeError, "timed out.*124"):
+            upload_cl(repo_path, git_service=retry_hint_git)
+        self.assertEqual(len(retry_hint_git.repo_upload_calls), 1)
+
+    @mock.patch(
+        "shutil.which",
+        side_effect=lambda cmd: "/usr/bin/gob-curl" if cmd == "gob-curl" else None,
+    )
+    def test_gerrit_client_cli_fallback_via_process_runner_handles_timeout_and_error(
+        self, _mock_which: mock.MagicMock
+    ) -> None:
+        runner = FakeProcessRunner()
+        runner.queue_response(returncode=124, timed_out=True, stderr="timed out")
+        runner.queue_response(returncode=0, stdout=")]}'\n{\"ok\": \"测试_🚀_é\"}")
+        client = GerritClient(token=None, runner=runner)
+        client._urllib_auth_failed = True
+        errors: list[str] = []
+        self.assertIsNone(
+            client._run_cli_request(["/usr/bin/gob-curl"], "gob-curl", errors)
+        )
+        self.assertEqual(errors, ["gob-curl TimeoutExpired"])
+        self.assertEqual(runner.calls[0].input_text, "")
+        resp = client._request_json("/a/changes/43250001")
+        self.assertEqual(resp, {"ok": "测试_🚀_é"})
+        self.assertEqual(runner.calls[1].input_text, "")
 
     @mock.patch("shutil.which", side_effect=lambda cmd: "/usr/bin/gob-curl" if cmd == "gob-curl" else None)
     @mock.patch("subprocess.run")

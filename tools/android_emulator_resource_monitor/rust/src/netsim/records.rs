@@ -1,3 +1,4 @@
+use serde::Serialize;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -5,82 +6,143 @@ use std::path::PathBuf;
 use super::NetsimLogTailer;
 
 /// Identifies a `netsimd` daemon instance by `(pid, start_time)`.
-pub type DaemonKey = (u32, u64);
+pub(crate) type DaemonKey = (u32, u64);
 
 /// Identifies a chip capture enabled by the monitor by `(daemon_key, chip_id)`.
-pub type EnabledChipKey = (DaemonKey, u32);
+pub(crate) type EnabledChipKey = (DaemonKey, u32);
 
 /// Maps normalized chip kind to `(attach_latency_s, is_approximate)`.
-pub type ResolvedChipMap = BTreeMap<String, (f64, bool)>;
+pub(crate) type ResolvedChipMap = BTreeMap<String, (f64, bool)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CaptureRow {
-    pub id: u32,
-    pub device_name: String,
-    pub chip_kind: String,
-    pub raw_chip_kind: String,
-    pub state: String,
-    pub timestamp: String,
-    pub records: u64,
-    pub size_bytes: u64,
+pub(crate) struct CaptureRow {
+    pub(crate) id: u32,
+    pub(crate) device_name: String,
+    pub(crate) chip_kind: String,
+    pub(crate) raw_chip_kind: String,
+    pub(crate) state: String,
+    pub(crate) timestamp: String,
+    pub(crate) records: u64,
+    pub(crate) size_bytes: u64,
 }
 
 #[derive(Debug, Clone)]
-pub struct ChipAddEvent {
-    pub ts: f64,
-    pub chip_id: Option<String>,
-    pub kind: String,
-    pub device_name: String,
-    pub peer_port: Option<u16>,
+pub(crate) struct ChipAddEvent {
+    pub(crate) ts: f64,
+    pub(crate) chip_id: Option<String>,
+    pub(crate) kind: String,
+    pub(crate) device_name: String,
+    pub(crate) peer_port: Option<u16>,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct NetsimDaemonProc {
-    pub pid: u32,
-    pub parent: Option<u32>,
-    pub parent_name: Option<String>,
-    pub start_time: u64,
-    pub exe: Option<PathBuf>,
-    pub cmd: Vec<String>,
-    pub environ: HashMap<String, String>,
-    pub cpu: f32,
-    pub ram_mb: f64,
+pub(crate) struct NetsimDaemonProc {
+    pub(crate) pid: u32,
+    pub(crate) parent: Option<u32>,
+    pub(crate) parent_name: Option<String>,
+    pub(crate) start_time: u64,
+    pub(crate) exe: Option<PathBuf>,
+    pub(crate) cmd: Vec<String>,
+    pub(crate) environ: HashMap<String, String>,
     /// Real UID of the daemon process on Unix (`None` on Windows or synthetic fixtures).
-    pub uid: Option<u32>,
+    pub(crate) uid: Option<u32>,
     /// The daemon runs as the monitor's user (see `host::is_same_user`).
     /// Only such daemons may nominate a sibling `netsim` CLI or have their
     /// artifact directory harvested.
-    pub same_user: bool,
+    pub(crate) same_user: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct EmuGroupNetsimInfo {
-    pub serial: String,
-    pub port: u16,
-    pub primary_pid: u32,
-    pub primary_start_time: u64,
-    pub pids: Vec<u32>,
-    pub member_start_times: BTreeMap<u32, u64>,
-    pub avd_id: Option<String>,
-    pub display_name: Option<String>,
-    pub grpc_endpoint: Option<String>,
-    pub no_netsim: bool,
+pub(crate) struct EmuGroupNetsimInfo {
+    pub(crate) serial: String,
+    pub(crate) primary_pid: u32,
+    pub(crate) primary_start_time: u64,
+    pub(crate) pids: Vec<u32>,
+    pub(crate) member_start_times: BTreeMap<u32, u64>,
+    pub(crate) avd_id: Option<String>,
+    pub(crate) display_name: Option<String>,
+    pub(crate) grpc_endpoint: Option<String>,
+    pub(crate) no_netsim: bool,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct NetsimDashboardSnapshot {
-    pub daemon_rows: Vec<(String, String)>,
-    pub daemon_status_row: Option<String>,
-    pub emulator_rows: HashMap<String, String>,
+pub(crate) struct NetsimDashboardSnapshot {
+    pub(crate) daemon_rows: Vec<(String, String)>,
+    pub(crate) daemon_status_row: Option<String>,
+    pub(crate) emulator_rows: HashMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DaemonStatus {
+    Running,
+    Orphaned,
+    Exited,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct DaemonSummaryRecord {
+    pub(crate) pid: u32,
+    pub(crate) spawner: String,
+    pub(crate) version: Option<String>,
+    pub(crate) grpc_port: Option<u16>,
+    pub(crate) ready_s: Option<f64>,
+    pub(crate) status: DaemonStatus,
+    pub(crate) exit_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct ChipAttachSummary {
+    pub(crate) kind: String,
+    pub(crate) attach_s: f64,
+    pub(crate) approximate: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct EmulatorNetsimSummaryRecord {
+    pub(crate) key: String,
+    pub(crate) serial: String,
+    pub(crate) device_label: String,
+    pub(crate) ambiguous: bool,
+    pub(crate) state: String,
+    pub(crate) ready_s: Option<f64>,
+    pub(crate) connect_s: Option<f64>,
+    pub(crate) chips: Vec<ChipAttachSummary>,
+    pub(crate) unknown_chip_count: usize,
+    pub(crate) wifi_associated_s: Option<f64>,
+    pub(crate) disconnect_count: u32,
+    pub(crate) connected_time_s: f64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct PcapFileSummary {
+    pub(crate) path: String,
+    pub(crate) bytes: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub(crate) struct PcapSummaryRecord {
+    pub(crate) enabled: bool,
+    pub(crate) files: Vec<PcapFileSummary>,
+    pub(crate) notes: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+pub(crate) struct NetsimSummarySnapshot {
+    pub(crate) daemons: Vec<DaemonSummaryRecord>,
+    pub(crate) restart_count: u32,
+    pub(crate) stale_inis: Vec<String>,
+    pub(crate) emulators: Vec<EmulatorNetsimSummaryRecord>,
+    pub(crate) pcap: PcapSummaryRecord,
 }
 
 #[derive(Debug, Clone)]
-pub struct StatsCache {
-    pub mtime: f64,
-    pub parsed: Value,
+pub(crate) struct StatsCache {
+    pub(crate) mtime: f64,
+    pub(crate) parsed: Value,
 }
 
-pub fn normalize_chip_kind(kind_str: &str) -> String {
+pub(crate) fn normalize_chip_kind(kind_str: &str) -> String {
     let k = kind_str.trim().to_uppercase();
     if k.is_empty() {
         return "?".to_string();
@@ -92,96 +154,96 @@ pub fn normalize_chip_kind(kind_str: &str) -> String {
 }
 
 #[derive(Debug, Clone)]
-pub struct DaemonRecord {
-    pub daemon_key: (u32, u64),
-    pub pid: u32,
-    pub create_time: u64,
-    pub start_wall: f64,
-    pub spawner: String,
-    pub instance_num: Option<u32>,
-    pub artifact_dir: PathBuf,
-    pub log_path: PathBuf,
-    pub tailer: Option<NetsimLogTailer>,
-    pub netsim_cli_bin: String,
+pub(crate) struct DaemonRecord {
+    pub(crate) daemon_key: (u32, u64),
+    pub(crate) pid: u32,
+    pub(crate) create_time: u64,
+    pub(crate) start_wall: f64,
+    pub(crate) spawner: String,
+    pub(crate) instance_num: Option<u32>,
+    pub(crate) artifact_dir: PathBuf,
+    pub(crate) log_path: PathBuf,
+    pub(crate) tailer: Option<NetsimLogTailer>,
+    pub(crate) netsim_cli_bin: String,
     /// Copied from `NetsimDaemonProc::same_user`.
-    pub same_user: bool,
+    pub(crate) same_user: bool,
     /// Expected Unix owner UID for this daemon's artifacts, logs, stats, and INIs.
-    pub expected_uid: Option<u32>,
-    pub version: Option<String>,
-    pub ini_path: Option<PathBuf>,
-    pub grpc_port: Option<u16>,
-    pub ready_ts: Option<f64>,
-    pub ready_recorded: bool,
-    pub netsim_daemon_ready_s: Option<f64>,
-    pub frontend_disabled: bool,
-    pub pcap_flag: bool,
-    pub log_available: bool,
-    pub log_unavail_recorded: bool,
-    pub client_mode_recorded: bool,
-    pub exited: bool,
-    pub exit_reason_hint: Option<String>,
-    pub exit_reason: Option<String>,
-    pub orphaned: bool,
-    pub zero_devices_since_mono: Option<f64>,
-    pub stats_cache: Option<StatsCache>,
-    pub pcap_live_bytes: u64,
-    pub pcap_live_files: usize,
-    pub active_socket_conns: usize,
-    pub joined_emulator_count: usize,
+    pub(crate) expected_uid: Option<u32>,
+    pub(crate) version: Option<String>,
+    pub(crate) ini_path: Option<PathBuf>,
+    pub(crate) grpc_port: Option<u16>,
+    pub(crate) ready_ts: Option<f64>,
+    pub(crate) ready_recorded: bool,
+    pub(crate) netsim_daemon_ready_s: Option<f64>,
+    pub(crate) frontend_disabled: bool,
+    pub(crate) pcap_flag: bool,
+    pub(crate) log_available: bool,
+    pub(crate) log_unavail_recorded: bool,
+    pub(crate) client_mode_recorded: bool,
+    pub(crate) exited: bool,
+    pub(crate) exit_reason_hint: Option<String>,
+    pub(crate) exit_reason: Option<String>,
+    pub(crate) orphaned: bool,
+    pub(crate) zero_devices_since_mono: Option<f64>,
+    pub(crate) stats_cache: Option<StatsCache>,
+    pub(crate) pcap_live_bytes: u64,
+    pub(crate) pcap_live_files: usize,
+    pub(crate) active_socket_conns: usize,
+    pub(crate) joined_emulator_count: usize,
 }
 
 #[derive(Debug, Clone, Default)]
-pub struct EmulatorNetsimRecord {
-    pub storage_key: String,
-    pub serial: String,
-    pub avd_id: Option<String>,
-    pub device_name: Option<String>,
-    pub worker_pid: u32,
-    pub worker_create_time: u64,
-    pub group_pids: Vec<u32>,
-    pub group_procs: BTreeMap<u32, u64>,
-    pub worker_start_ts: f64,
-    pub first_seen_mono: f64,
-    pub no_netsim: bool,
-    pub state: String,
-    pub ambiguous: bool,
-    pub daemon_key: Option<(u32, u64)>,
-    pub netsim_daemon_ready_s: Option<f64>,
-    pub first_transport_ts: Option<f64>,
-    pub netsim_connect_s: Option<f64>,
-    pub chip_attach_s: BTreeMap<String, (f64, bool)>,
-    pub chip_ids: BTreeSet<String>,
-    pub unknown_chip_count: usize,
-    pub wifi_associated_s: Option<f64>,
-    pub disconnect_count: u32,
-    pub connected_start_mono: Option<f64>,
-    pub connected_total_s: f64,
-    pub adb_online_since_mono: Option<f64>,
+pub(crate) struct EmulatorNetsimRecord {
+    pub(crate) storage_key: String,
+    pub(crate) serial: String,
+    pub(crate) avd_id: Option<String>,
+    pub(crate) device_name: Option<String>,
+    pub(crate) worker_pid: u32,
+    pub(crate) worker_create_time: u64,
+    pub(crate) group_pids: Vec<u32>,
+    pub(crate) group_procs: BTreeMap<u32, u64>,
+    pub(crate) worker_start_ts: f64,
+    pub(crate) first_seen_mono: f64,
+    pub(crate) no_netsim: bool,
+    pub(crate) state: String,
+    pub(crate) ambiguous: bool,
+    pub(crate) daemon_key: Option<(u32, u64)>,
+    pub(crate) netsim_daemon_ready_s: Option<f64>,
+    pub(crate) first_transport_ts: Option<f64>,
+    pub(crate) netsim_connect_s: Option<f64>,
+    pub(crate) chip_attach_s: BTreeMap<String, (f64, bool)>,
+    pub(crate) chip_ids: BTreeSet<String>,
+    pub(crate) unknown_chip_count: usize,
+    pub(crate) wifi_associated_s: Option<f64>,
+    pub(crate) disconnect_count: u32,
+    pub(crate) connected_start_mono: Option<f64>,
+    pub(crate) connected_total_s: f64,
+    pub(crate) adb_online_since_mono: Option<f64>,
     /// First tick of the current run of host-scan misses.
-    pub missing_since_mono: Option<f64>,
+    pub(crate) missing_since_mono: Option<f64>,
     /// Ticks of that run on which adb did not list the serial either.
-    pub missed_ticks: u32,
+    pub(crate) missed_ticks: u32,
     /// Earliest daemon log timestamp accepted after a same-AVD worker restart.
-    pub min_log_ts: Option<f64>,
+    pub(crate) min_log_ts: Option<f64>,
     /// Settled snapshot of an earlier unnamed bare-serial run on this port,
     /// restored if a replacement worker on the bare key later resolves an AVD name.
-    pub prior_bare_snapshot: Option<Box<EmulatorNetsimRecord>>,
+    pub(crate) prior_bare_snapshot: Option<Box<EmulatorNetsimRecord>>,
 }
 
 impl EmulatorNetsimRecord {
-    pub fn is_settled(&self) -> bool {
+    pub(crate) fn is_settled(&self) -> bool {
         self.state == "DISCONNECTED" || self.state.starts_with("FAILED")
     }
 
     /// Whether the session has finished (settled or an exited `-no-netsim` run).
-    pub fn is_inactive(&self) -> bool {
+    pub(crate) fn is_inactive(&self) -> bool {
         self.is_settled()
             || (self.no_netsim && self.missed_ticks >= super::SETTLE_AFTER_MISSED_TICKS)
     }
 
     /// Returns a settled snapshot of `self` before a new worker replaces it on
     /// a bare-serial key (`storage_key == serial`).
-    pub fn settled_bare_snapshot(&self, prev_exit: Option<&str>, now_mono: f64) -> Self {
+    pub(crate) fn settled_bare_snapshot(&self, prev_exit: Option<&str>, now_mono: f64) -> Self {
         let mut snap = self.clone();
         snap.prior_bare_snapshot = None;
         snap.adb_online_since_mono = None;
@@ -207,7 +269,7 @@ impl EmulatorNetsimRecord {
     /// Carries cumulative connection totals from an earlier run on the same
     /// key into a newly migrated bare-serial record and sets `min_log_ts` so
     /// pre-restart daemon log entries are ignored.
-    pub fn merge_prior_run(&mut self, mut prev: EmulatorNetsimRecord, now_mono: f64) {
+    pub(crate) fn merge_prior_run(&mut self, mut prev: EmulatorNetsimRecord, now_mono: f64) {
         if prev.state == "CONNECTED" || prev.state == "CONNECTED_NO_CHIPS" {
             prev.disconnect_count += 1;
             // A held run stopped counting at its first missed tick.
@@ -224,7 +286,7 @@ impl EmulatorNetsimRecord {
     /// Resets per-run connection and chip state when a new worker PID replaces
     /// a previous worker on the same session key, preserving cumulative
     /// `disconnect_count` and `connected_total_s`.
-    pub fn reset_for_new_worker(
+    pub(crate) fn reset_for_new_worker(
         &mut self,
         worker_pid: u32,
         worker_create_time: u64,

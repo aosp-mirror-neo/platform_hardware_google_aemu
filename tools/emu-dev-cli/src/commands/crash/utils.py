@@ -32,8 +32,8 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+from clients.oauth import OAuthTokenManager
 from core.errors import ExecutionError
-from lib.oauth import OAuthTokenManager
 from lib.security import is_path_secure_user_owned
 from lib.stacktrace import StackTraceParser, extract_top_fault_frame
 

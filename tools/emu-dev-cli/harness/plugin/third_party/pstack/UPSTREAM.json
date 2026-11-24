@@ -1,0 +1,406 @@
+{
+  "schema_version": 1,
+  "upstream": {
+    "repo": "https://github.com/cursor/plugins",
+    "commit": "4dd1d05818d19792e7cd6e818f1667f95f7e1dbe",
+    "version": "0.15.36",
+    "license": "MIT"
+  },
+  "skills": [
+    {
+      "upstream_kebab_dir": "architect",
+      "bundled_snake_dir": "architect",
+      "frontmatter_kebab_name": "architect",
+      "provenance_mode": "upstream_path_adapted",
+      "bundle_sha256": "6f8dcd5dac8045de03946148f8008faf5aa169904bae74224ccaee63946bd182",
+      "files": {
+        "skills/architect/SKILL.md": "38117451737c76826939bd11bfd2c45ac6329fcd1d98414f428485a40b331a40",
+        "skills/architect/references/design-red-flags.md": "d0e639e4cc588ec865f930d3a4111faad60987ae36925917e319d7ceca7c69ce",
+        "skills/architect/references/rationale-template.md": "0cedfccdc7b47fc881febd5a8293eecbc542c20f8df825639904a8102d2eb5d3",
+        "skills/architect/references/runner-prompt.md": "21dd5314aab778c5007228027a4591d97693fbec6ab86524037772b63f40948e"
+      }
+    },
+    {
+      "upstream_kebab_dir": "arena",
+      "bundled_snake_dir": "arena",
+      "frontmatter_kebab_name": "arena",
+      "provenance_mode": "upstream_path_adapted",
+      "bundle_sha256": "d9c7fbddda370a1d60caa55a79d2eb12fa2a13e266d7324f029cf58b6c0e1f0e",
+      "files": {
+        "skills/arena/SKILL.md": "f064c708befdbef92a0c6101739df4d029593b4bddd0f51820ab84643d4c3e88"
+      }
+    },
+    {
+      "upstream_kebab_dir": "automate-me",
+      "bundled_snake_dir": "automate_me",
+      "frontmatter_kebab_name": "automate-me",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "3dc7ec687dbc11085fb5cef493c004e16047b551e5625c626ba027283d95af19",
+      "files": {
+        "skills/automate_me/SKILL.md": "30b35f3628c4fd8c11af0ada06d14cdc3b28901810caca2480f627d4d21acfbe"
+      }
+    },
+    {
+      "upstream_kebab_dir": "benchmark-checklist",
+      "bundled_snake_dir": "benchmark_checklist",
+      "frontmatter_kebab_name": "benchmark-checklist",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "20c22679df0514ce185b84a4fa5e7802e2d7c37ab3ab86e664430741f6d86377",
+      "files": {
+        "skills/benchmark_checklist/SKILL.md": "ba109e96c8f6c1c391baccf19e5d11e14370df7b3f2605e1572cd565a6c0fca0"
+      }
+    },
+    {
+      "upstream_kebab_dir": "blast-radius",
+      "bundled_snake_dir": "blast_radius",
+      "frontmatter_kebab_name": "blast-radius",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "5edcde9e6f2f2a335e91117533d076224858f2db1f048fe2300b0adb76dd23e3",
+      "files": {
+        "skills/blast_radius/SKILL.md": "2e10745b97f5862323dcda3b29ca60d56b5c3c98e37020085d26b48efbe0a436"
+      }
+    },
+    {
+      "upstream_kebab_dir": "bro",
+      "bundled_snake_dir": "bro",
+      "frontmatter_kebab_name": "bro",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "cb76d7941d5039c48efd9abaf12542e901cfbeeb8e04892843fa8de2471f9534",
+      "files": {
+        "skills/bro/SKILL.md": "aa329d0ceeeecb6822a7174ad76bb07a7826a3c52ceb6a588dec4138815084bb"
+      }
+    },
+    {
+      "upstream_kebab_dir": "correct",
+      "bundled_snake_dir": "correct",
+      "frontmatter_kebab_name": "correct",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "a1b907ce96183cc2f6391176d00888398cd22a21fef3ce7a5a6a6cada1692866",
+      "files": {
+        "skills/correct/SKILL.md": "e347045d00c967a0b831ef883cc6ac79d21329aa10b5968637df95de7febf0ba"
+      }
+    },
+    {
+      "upstream_kebab_dir": "create-formal-verification-skill",
+      "bundled_snake_dir": "create_formal_verification_skill",
+      "frontmatter_kebab_name": "create-formal-verification-skill",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "df12cfea7181bec6c0a90f1cdf92bab3a02aeb79a63c6d73f2d4ad4a17ab1877",
+      "files": {
+        "skills/create_formal_verification_skill/SKILL.md": "30ef0ac27612ecd16fdc081112113221d673053cef3f8603db11932193861211"
+      }
+    },
+    {
+      "upstream_kebab_dir": "create-verification-skill",
+      "bundled_snake_dir": "create_verification_skill",
+      "frontmatter_kebab_name": "create-verification-skill",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "cd1a286e32af79dace4a67379adaa51a2518b8d00a2922de387227ea230616dc",
+      "files": {
+        "skills/create_verification_skill/SKILL.md": "d353973547bf8ad8977eca645f4cd4feaed0d32f4b43d1448f906b0a76c4d694",
+        "skills/create_verification_skill/references/feature-map-example/README.md": "cb7bd782cf89968a4ba3d58a5151db837430db92d19a6f52a906973b77b516ba",
+        "skills/create_verification_skill/references/feature-map-example/create-note.md": "644a44c74f35d38c2feb7cd05a0121fdebbb623e8dc376c185b565a581d1ccf7",
+        "skills/create_verification_skill/references/feature-map-example/search.md": "6e87b9e7f2791a7776ba1bb83f371cd285c306c67f19d245cc4dd6ca3015c823"
+      }
+    },
+    {
+      "upstream_kebab_dir": "figure-it-out",
+      "bundled_snake_dir": "figure_it_out",
+      "frontmatter_kebab_name": "figure-it-out",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "ea4565b461a8dcfffd366d004e455ffb7aa580fe490341d7e398efe3f45c9e47",
+      "files": {
+        "skills/figure_it_out/SKILL.md": "bdb23cdbd82a1e6af094b495691c832a6f7f3ab9706ba9edbeb664ef51a726e1"
+      }
+    },
+    {
+      "upstream_kebab_dir": "how",
+      "bundled_snake_dir": "how",
+      "frontmatter_kebab_name": "how",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "f8141f1c9859c3d7a8a2e735b1db8b189af2b81a5f58a4aa36a7eeffcefc38c5",
+      "files": {
+        "skills/how/SKILL.md": "1e38e2f50fb878f5439638a8883424cfa8f35380ac3076daa0415230c0e8d732",
+        "skills/how/references/critic-prompt.md": "0e3470168e8d81d65041c7133111dcee156774be428c982cfa841a0c5956454f",
+        "skills/how/references/critique-rubric.md": "363e7e9836c94ae4e17a9f0ca2f87cfa1775cf5ee6f6880d9c99aa096b57674b",
+        "skills/how/references/explainer-prompt.md": "ddb89cebefc24e2b54517a331aedfe045b6971e101f45c71b8cef4cccff45bff",
+        "skills/how/references/explorer-prompt.md": "6300128385ee940fd42ecb84b0e623435440a2dc283eae54ee4a52ba56947ba1"
+      }
+    },
+    {
+      "upstream_kebab_dir": "in-your-own-words",
+      "bundled_snake_dir": "in_your_own_words",
+      "frontmatter_kebab_name": "in-your-own-words",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "eae8645424f525656cc4a36ffe6a7842636dd259dd299131b219173661222c67",
+      "files": {
+        "skills/in_your_own_words/SKILL.md": "fa8ba74e27d7be371dc270ec78bbf816411477d0dfab185356c861ac8dd413ad"
+      }
+    },
+    {
+      "upstream_kebab_dir": "interrogate",
+      "bundled_snake_dir": "interrogate",
+      "frontmatter_kebab_name": "interrogate",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "2bee1c5c62217b70fdf91383806f445d72adb40c128f901798ed82aa42d56dbd",
+      "files": {
+        "skills/interrogate/SKILL.md": "3f3c2e9b8cf6b180dba9f32a4aff85e5691b09805232468e37a0ba45437a9984"
+      }
+    },
+    {
+      "upstream_kebab_dir": "ketchup",
+      "bundled_snake_dir": "ketchup",
+      "frontmatter_kebab_name": "ketchup",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "ff352cbae4fed8f48a325445e06233fcd6f0276ad5d6596550ced7935e3f4edc",
+      "files": {
+        "skills/ketchup/SKILL.md": "f2923ffd14f6fc778f75a47aaed1f317fb5fd00b5701ca769d6446c74106dead"
+      }
+    },
+    {
+      "upstream_kebab_dir": "maintain-formal-verification-skill",
+      "bundled_snake_dir": "maintain_formal_verification_skill",
+      "frontmatter_kebab_name": "maintain-formal-verification-skill",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "4154b31e5f0120c065033c54564a10c7520423058505b269353fb3cff04a5762",
+      "files": {
+        "skills/maintain_formal_verification_skill/SKILL.md": "0c96f54293542d3818b68754562b338073958781a9684454611dca37592e2d2c"
+      }
+    },
+    {
+      "upstream_kebab_dir": "maintain-verification-skill",
+      "bundled_snake_dir": "maintain_verification_skill",
+      "frontmatter_kebab_name": "maintain-verification-skill",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "8bc315d1e805c5c9369a9d6db4a468a3a8644d52949626723f9990cbc13c0d5c",
+      "files": {
+        "skills/maintain_verification_skill/SKILL.md": "515c0eaa054b3f6be1b1fb06f2c2f173c80fddb58bbcac57576f89c479bc68e8"
+      }
+    },
+    {
+      "upstream_kebab_dir": "no-comments",
+      "bundled_snake_dir": "no_comments",
+      "frontmatter_kebab_name": "no-comments",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "3a7b5a0067f9e9ec510ea5324a0889c3d3b197cf3a1fc6e5195991686372684c",
+      "files": {
+        "skills/no_comments/SKILL.md": "80e909ad43fd886e9f7eb07f68e76b27f468262d7e5caeeeaa3802fac8fbc683",
+        "skills/no_comments/references/comment-sicko-brief.md": "1a0e9423aa526eb1aa1b4017f4278604936bbed53c85edfd9985b5858dc96009"
+      }
+    },
+    {
+      "upstream_kebab_dir": "poteto-help",
+      "bundled_snake_dir": "poteto_help",
+      "frontmatter_kebab_name": "poteto-help",
+      "provenance_mode": "upstream_path_adapted",
+      "bundle_sha256": "818e85793d4cc73ed06470d0f5f7f9991636f6524bba3c223cea4cfd4fee4e49",
+      "files": {
+        "skills/poteto_help/SKILL.md": "62b0ba83bfaf38e0e60edf43db07032638ad754b51158b1f25dc51081a23e768",
+        "skills/poteto_help/references/prompting.md": "463f450c44a60afd001a2f69fdf8a5dea174351f339369b12ec3c41515e564d3",
+        "skills/poteto_help/references/recipes.md": "5323aca73a39a3b607c2bb22cd33551fe893563dfd4b104df838da010e9fc702"
+      }
+    },
+    {
+      "upstream_kebab_dir": "poteto-mode",
+      "bundled_snake_dir": "poteto_mode",
+      "frontmatter_kebab_name": "poteto-mode",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "5254a9ba6b05ef96b753a190da02ea00c27146d0351c3219bce9163a61a90cf3",
+      "files": {
+        "skills/poteto_mode/SKILL.md": "5fbd9e7af81f59becb2c597ff82a9d76883fcdda68ee04ebd563996dc9f3194e",
+        "skills/poteto_mode/playbooks/authoring-a-skill.md": "f6a13a445c360b48d6cd72780ac01955f45b82826476efe0e67c7559329407aa",
+        "skills/poteto_mode/playbooks/autonomous-run.md": "e74323411b5a760ffa7393d908d07fed420c68f8dc2aed1267505eaeadf130f2",
+        "skills/poteto_mode/playbooks/autopilot-full.md": "2da35982565c6cf1dbe25f7a05ccae28f7729389aefc6dbb3e010eb883abdd19",
+        "skills/poteto_mode/playbooks/autopilot-stack.md": "34de4bb101dd56524d8067c73bba5988ead6f93d3ab8f96ac13a6adcb43696cb",
+        "skills/poteto_mode/playbooks/babysit.md": "0eb6f3504498a14693251ca1e9d0ac49b86cf754ef9c647c81371c5d001efe1f",
+        "skills/poteto_mode/playbooks/bug-fix.md": "66e26542dad131cfd7df80ac0cdf81ed4d85e7b5e3f0eb65b933888760c4831f",
+        "skills/poteto_mode/playbooks/eval.md": "a93d449a908236afa6645179651844094b1547dbab4e484cffcdda630e4b90bf",
+        "skills/poteto_mode/playbooks/feature.md": "af8ce700b99953741cb547e34308fde0cf6b98ce67e1652c800d0deedf53aba1",
+        "skills/poteto_mode/playbooks/hillclimb.md": "942c1565b75ad02a2cb6230dd7c1ebd87e19f59a00319ebac2b6616007bf018f",
+        "skills/poteto_mode/playbooks/investigation.md": "dc66bcf6af3a074fc7f67aa5e12b93ef571a4fb4d8e17f2f1af5ae5359f42e46",
+        "skills/poteto_mode/playbooks/multi-phase-plan.md": "6505733567f4edff98b4db4c880cb51c7b46a4b6b16724b9ff90bb3b762aade2",
+        "skills/poteto_mode/playbooks/opening-a-cl.md": "25bb23587eed8d93fb9ae190b0701573a1710915dd88fc7b2b77f1a79c135a0b",
+        "skills/poteto_mode/playbooks/orchestrate.md": "dfd7e53e7ef844ae11394672b2f8e22ced47b977ff6e947fef837953cc95bb86",
+        "skills/poteto_mode/playbooks/pause-safely.md": "77968cfe5f4a71a8cd33e0ae8ffcdbd88dd693a212c240457773e6c40c96c21d",
+        "skills/poteto_mode/playbooks/perf-issue.md": "c12aa2f82de7651a11676a3d5fea168f539b7f0faaa3a501d279255dd2a469c8",
+        "skills/poteto_mode/playbooks/prototype.md": "7aa1f52c691c3d46d5afc527b23f90977fce869ce33573c73c81a4c7f0cde962",
+        "skills/poteto_mode/playbooks/refactoring.md": "0f5dd38113379ea8cf61e2182eca0a7478eea9a869eb40c2dddab3335aeca197",
+        "skills/poteto_mode/playbooks/runtime-forensics.md": "3463372b578c28f27c236f2627f09b5c5b1e85e86db7399fb984f3892fb450f5",
+        "skills/poteto_mode/playbooks/session-pickup.md": "d194f2a7ef392c1598ef3f0e3b561370ca25c2c7a78308007af4aa46ada8ee12",
+        "skills/poteto_mode/playbooks/shipping.md": "cc91325fe8c319e96f1693889092082f74ed1719e37c7ed09031e5332a4d2443",
+        "skills/poteto_mode/playbooks/trace-forensics.md": "ef0bbf79856a4ae1a8993d54c1a1da159cb97623941b652c0069cf75a017e0f5",
+        "skills/poteto_mode/playbooks/visual-parity.md": "950ca51999a6454c98eee6bcbc3d1bbe501a4e3a5d5439b6f6ddc378991b256c",
+        "skills/poteto_mode/playbooks/workspace-cleanup.md": "70caa3958cb63f1ee39bb70da7e6570ad77d74699abf9e6ad683458ac60100dd",
+        "skills/poteto_mode/references/comment-triage.md": "4415db2f82aece1c3fa239b59b2802ba06b17009751513a05d6b8bd8d2c85bfc"
+      }
+    },
+    {
+      "upstream_kebab_dir": "swarm",
+      "bundled_snake_dir": "pstack_swarm",
+      "frontmatter_kebab_name": "pstack-swarm",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "c4f07592f59fd1f8d76e5cbc2f722052cfbc2c0a7a75c2e43e0d6c104fff504a",
+      "files": {
+        "skills/pstack_swarm/SKILL.md": "f27c89ce0b48fd1cb063c2058acc4c0a121f8043dd0bfa318d5e35d88a307374",
+        "skills/pstack_swarm/references/worker-dispatch.md": "e69c68dbf36f6e776cfe09856173ddf23556eeed44bc95d72b3ee2e98207218d"
+      }
+    },
+    {
+      "upstream_kebab_dir": "recall",
+      "bundled_snake_dir": "recall",
+      "frontmatter_kebab_name": "recall",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "517e6c061947a783739d632ce1afa022e6a745d926c61d060b7405f679310b0a",
+      "files": {
+        "skills/recall/SKILL.md": "b0ceb996259c3404532f61e4b010df4e3d80d7ddbed85b3c302895723eb62a89"
+      }
+    },
+    {
+      "upstream_kebab_dir": "reflect",
+      "bundled_snake_dir": "reflect",
+      "frontmatter_kebab_name": "reflect",
+      "provenance_mode": "upstream_path_adapted",
+      "bundle_sha256": "4f02fcfdedc4d6138326b8ea6766b199cd940c3c056084aa55cdaf70a846c93a",
+      "files": {
+        "skills/reflect/SKILL.md": "64d150341db6ba2cdbada3453f06e7427e026622446fd33793193026cfff6de1",
+        "skills/reflect/references/divergent-reviewer.md": "f6030d88e20e906ef5e2d9ba44cb013ce610c49c2fe2ef74c377d32e0dc9e939",
+        "skills/reflect/references/judgment-reviewer.md": "38f917619fbf346062d643e0ad6b12fc952d58678dfcbbf42ffcf6d8b9c08307",
+        "skills/reflect/references/synthesizer.md": "6af816963de74d1a1aef4070273c1ff533d2072732e488e159ddc0b299fec3cd",
+        "skills/reflect/references/tooling-reviewer.md": "f81b8697e7366fbbc18feba52c6e3253a101f751091364ebc4396a1d9b5753b4"
+      }
+    },
+    {
+      "upstream_kebab_dir": "sharpen",
+      "bundled_snake_dir": "sharpen",
+      "frontmatter_kebab_name": "sharpen",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "4a3eb6a362c0544b4349e6beff2d634b1a03e7b91eaf0bc8694dfc7eb471466e",
+      "files": {
+        "skills/sharpen/SKILL.md": "563dfc460c605d311e650726288e2f1cbd61eab817db178d6e7e29643e07e7a2"
+      }
+    },
+    {
+      "upstream_kebab_dir": "show-me-your-work",
+      "bundled_snake_dir": "show_me_your_work",
+      "frontmatter_kebab_name": "show-me-your-work",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "87f65b189be8c1a3cb89a88e7cb16f03647025d8064577b0f56bd86c1ad03b10",
+      "files": {
+        "skills/show_me_your_work/SKILL.md": "920a8217cbb62f92a2222fb81fc9eab17ecd554a0277e444a95a927195139bd1",
+        "skills/show_me_your_work/references/decision-log-template.tsv": "6779378006a2f5225e8c06deb84f1d913fb532041ebbb6e50d94600bfe3f4b76"
+      }
+    },
+    {
+      "upstream_kebab_dir": "statechart",
+      "bundled_snake_dir": "statechart",
+      "frontmatter_kebab_name": "statechart",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "7da4a80e41a7a17cd29f627b98fe2822544b723958a338488726d8b096db114e",
+      "files": {
+        "skills/statechart/SKILL.md": "59e3eec6cefe99fa07ef93a053ea3007fe412289bd78c9c5e6cd5252c5fd0a0a",
+        "skills/statechart/references/formal-engines-and-mapping.md": "d7935e9ebaa52aadc76e5f5963c2f560b13e240eb09dfa5f8df55157552eacfa",
+        "skills/statechart/references/render.md": "8cca446eb0c8f87f2ef7b97c4b149f59aacdc153134b4217c4bcde09b10ac3c4"
+      }
+    },
+    {
+      "upstream_kebab_dir": "tdd",
+      "bundled_snake_dir": "tdd",
+      "frontmatter_kebab_name": "tdd",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "d05d00bc0bd2f1dc4ff1213d05e20cf79fb775ca1f2cf8b0810d5ec4cca7d3d9",
+      "files": {
+        "skills/tdd/SKILL.md": "eeb868e2dfebee528d730a67d7b17498fac4bb85dec2e38bc5c5176aca4d5d2f"
+      }
+    },
+    {
+      "upstream_kebab_dir": "teach",
+      "bundled_snake_dir": "teach",
+      "frontmatter_kebab_name": "teach",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "ae2cc52d5d57c1f93ac85695ea0c6ad6d8fdb5f2bd548fac01f2a0884e27b50b",
+      "files": {
+        "skills/teach/SKILL.md": "bd286e5a6290673be2cd28aef7af2ec7f1fb138e6bce156ea657368c7e7fc8a4"
+      }
+    },
+    {
+      "upstream_kebab_dir": "technical-writing",
+      "bundled_snake_dir": "technical_writing",
+      "frontmatter_kebab_name": "technical-writing",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "be70813cbd2df2bd1b0959656920dd04a82dc2b5e8be2304895aef674b46434d",
+      "files": {
+        "skills/technical_writing/SKILL.md": "61fe9c424a798ebf36ad94941f87be049cb8827bdf86d21474a0dde37b513c43"
+      }
+    },
+    {
+      "upstream_kebab_dir": "typescript-best-practices",
+      "bundled_snake_dir": "typescript_best_practices",
+      "frontmatter_kebab_name": "typescript-best-practices",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "135b779685542b68663cb587a05ec135d77417080efa590005e81def12d71c4f",
+      "files": {
+        "skills/typescript_best_practices/SKILL.md": "ec1dac086d3708e5940d45d250c30a37dd953b4e3cb2ca0692f5851d7a039e27",
+        "skills/typescript_best_practices/references/patterns.md": "12e70c9419a8b3f5d6a1ab80e272c1f00a43ac0b3bbf72d68199033570e5de77"
+      }
+    },
+    {
+      "upstream_kebab_dir": "unslop",
+      "bundled_snake_dir": "unslop",
+      "frontmatter_kebab_name": "unslop",
+      "provenance_mode": "upstream_verbatim",
+      "bundle_sha256": "66977adc8d0f060aad43e50c5ef75dacdb44c1c181360c2ce80e048562b95940",
+      "files": {
+        "skills/unslop/SKILL.md": "ccab208e315ce05e2fab8eeee2f7879f1289b5c6844840b2d307adf31c79144f"
+      }
+    },
+    {
+      "upstream_kebab_dir": "why",
+      "bundled_snake_dir": "why",
+      "frontmatter_kebab_name": "why",
+      "provenance_mode": "aemu_adapted",
+      "bundle_sha256": "4f4ba15dda87977d12fffd6693611c438011b6cb77a4cc3e794bc737f085c7e6",
+      "files": {
+        "skills/why/SKILL.md": "a943f1c8e63413aa3eff4ea2ec1ae7e674cc363ef3749f4f821f38d10a514423",
+        "skills/why/references/epistemics.md": "d54a2361b2d5973bc3fe2edf62f446d87935974d4b40d47f23b9529f956ca758",
+        "skills/why/references/investigator-prompt.md": "c44afba186f899094f3694e6c9d6de5d14ff7c4ce28b787a9f50fc789c9a7fc3",
+        "skills/why/references/source-playbook.md": "60e715672fc70054900e0e2d5bfc1b49bb672a2024fec7256db4528ed9fb42d3",
+        "skills/why/references/synthesizer-prompt.md": "3a45a4df428b1e8f1f00d15203aee8634653d97e8a5b3e1ca69e80dcbfdc848f"
+      }
+    }
+  ],
+  "retired_skill_dirs": [],
+  "files": {
+    "third_party/pstack/LICENSE": "bc957ca6bee02792566a1a028d105e02e247c6e77cf057061674273da77b200e",
+    "third_party/pstack/principles/principle-attack-the-premise.md": "84e885d2e39b52e677a17c97c74ced24fb7907e36d96ba222d8396dae7681ab7",
+    "third_party/pstack/principles/principle-boundary-discipline.md": "62ac2862c2caa22dd14531f51c9c6bb445ceb198ca98a687e25b4d47c1f10a28",
+    "third_party/pstack/principles/principle-build-the-lever.md": "41dc9399b084ad9cad21fbd65f90ccc74c319c19bc40ae57767c6786ee0bff95",
+    "third_party/pstack/principles/principle-encode-lessons-in-structure.md": "228963799189f481827d6f28065f278bc2008ffa37030b1234cbd5814d36b9e9",
+    "third_party/pstack/principles/principle-exhaust-the-design-space.md": "2de83d99f93f60ec6313455b0bc9aa9f0bfb93dd59f414f403691322db00d4db",
+    "third_party/pstack/principles/principle-experience-first.md": "58903529d733b1c1a7c9ccf127d45ef3c7d0d9f0b81164a4dc6b80efe6f2912b",
+    "third_party/pstack/principles/principle-explain-the-number.md": "06fef579aa2c07c8e23a7c64aec71928c2cf9e0a0aeaff4e1a753b9a45f1ac1f",
+    "third_party/pstack/principles/principle-fix-root-causes.md": "8df3c8c3fe57eb0055a5c8efab8ab144557fdf301da70b1cdc77a3a3ef3f3052",
+    "third_party/pstack/principles/principle-foundational-thinking.md": "864b827e8199d946ce58beca0f89c4ed4099ed6e426fb698a3aaa45de2a9eea2",
+    "third_party/pstack/principles/principle-guard-the-context-window.md": "af0b9dd70b43628ce4a59a4d332e9d9ad055084e460f430e7a757495c627e81a",
+    "third_party/pstack/principles/principle-laziness-protocol.md": "1be6e7a435f26a75a76eb848b9c3d611b9977d0f5822361753244da25ca3ca45",
+    "third_party/pstack/principles/principle-make-operations-idempotent.md": "7aa9327cf1f1aa057e95d47a0a78bd88a8f9d556b608866fee939d455a53a019",
+    "third_party/pstack/principles/principle-migrate-callers-then-delete-legacy-apis.md": "580ad9bb1a0994ecb924321ba49efc38a2f85c64e22c76fb133f57a78272a2e6",
+    "third_party/pstack/principles/principle-minimize-reader-load.md": "60a7c466bdaf1ad3ef03faf7a5f938e58c63d74ee4f31d7cc87d83692c5d72ae",
+    "third_party/pstack/principles/principle-model-the-domain.md": "52c0d85e0c3827c41c18299b642657d7b47eaf77b7b31609e42e0df42b84c75f",
+    "third_party/pstack/principles/principle-never-block-on-the-human.md": "05030a7a083c337676f793881b4e93cd218e8f1dd676529f56e6ac1d3efb8d1f",
+    "third_party/pstack/principles/principle-outcome-oriented-execution.md": "10eb91633aa570355ba4bb37088fcade2b22e498df7a58edc749e65bc5a78e2d",
+    "third_party/pstack/principles/principle-prove-it-works.md": "ec79a15025bac8d33d62011c54f3b612733fd2a024e623b531b3637aa75070e2",
+    "third_party/pstack/principles/principle-redesign-from-first-principles.md": "170e0a658783e43fee8ec5a8c2422a4abb8f69cef621dd1819a95910b8207034",
+    "third_party/pstack/principles/principle-separate-before-serializing-shared-state.md": "05294b40448e927c5da1c7b6f5c6b9fed3744637e3833d2d948b9154a9dd00bb",
+    "third_party/pstack/principles/principle-sequence-verifiable-units.md": "2ccbbacc56ace5afdfb8670cef19d7bd009fb2a0033b9a741cbdf2b6baf72187",
+    "third_party/pstack/principles/principle-subtract-before-you-add.md": "8c93bb9d1a7f38e2ef37655d93f0e790fa59903105af3d500cc8a663ebe45f3f",
+    "third_party/pstack/principles/principle-test-behavior-not-implementation.md": "f7223698623b6a26fea49c751e466b38e6691b1f32ce841d3983e7ffbe2b74a6",
+    "third_party/pstack/principles/principle-type-system-discipline.md": "5cdaf79785e3c12b2592b9469ee8c272143eb86ab7a18d8382197cea5fd30106",
+    "third_party/pstack/references/upstream-how-skill.md": "846e8a6a217d426e3667bb5ab4ff13d00cd770c31789ea40b86bf8bb2de6295d",
+    "third_party/pstack/references/upstream-no-comments-skill.md": "078ecfe224eafbb017f6476870612838bf6dbe38c0b697e12f0c887d0313f17e",
+    "third_party/pstack/references/upstream-poteto-mode-skill.md": "ee1848c973a112026f09ba12ea7a13c1654006e7bf170d1c34bf5d5816bc439b",
+    "third_party/pstack/references/upstream-statechart-skill.md": "010b7b4532406739b1c3a426d1a45f02bb618a42561fc96b3976e064a7f8384d",
+    "third_party/pstack/references/upstream-swarm-skill.md": "dea601f233ffc2d616245b70aad39161339d910a720e09c8d5dd8fe047acb303",
+    "third_party/pstack/references/upstream-why-skill.md": "2aec2ee9a332c804ec6fb63d2270909c9b2b1b7bdb9968d99dfd2ac2ef18f4f2",
+    "third_party/pstack/runtime.md": "ca62f86bddf8f0961df6ee3139bc0d47d561bc952e4cb5da05ebf80c01a7a04f"
+  }
+}

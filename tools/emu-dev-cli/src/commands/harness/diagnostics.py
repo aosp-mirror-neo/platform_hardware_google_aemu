@@ -22,7 +22,7 @@ append via Jetski's PostToolUse `overwriteResult` contract.
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
-from commands.harness.goldfish_libs import target_for_include
+from lib.goldfish_libs_catalog import target_for_include
 
 _MISSING_HEADER_MARKERS: Tuple[str, ...] = (
     "No such file or directory",

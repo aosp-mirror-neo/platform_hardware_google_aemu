@@ -19,10 +19,21 @@ Implements the Gerrit format protocol for commit messages, providing parsing,
 validation, lint error detection, and formatting.
 """
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from enum import Enum
+import os
 import re
 from typing import List, Optional
+
+from lib.commit_dialect_inputs import resolve_dialect_input
+from lib.commit_dialects import (
+    CommitDialect,
+    DEFAULT_COMMIT_DIALECT,
+    DIALECT_SPECS,
+    DialectSpec,
+)
 
 
 class ErrorType(str, Enum):
@@ -51,25 +62,18 @@ class CommitMessage:
     has_trailing_blank_line: bool = False
 
 
-MAX_SUBJECT_LENGTH: int = 50
-MAX_LINE_LENGTH: int = 72
+_DEFAULT_SPEC: DialectSpec = DIALECT_SPECS[DEFAULT_COMMIT_DIALECT]
+MAX_SUBJECT_LENGTH: int = _DEFAULT_SPEC.max_subject_len
+MAX_LINE_LENGTH: int = _DEFAULT_SPEC.max_line_len
 INDENTATION_THRESHOLD: int = 4
 BULLET_POINT_REGEX: re.Pattern = re.compile(r"^\s*[-+*#]\s")
 FOOTER_REGEX: re.Pattern = re.compile(r"^(BREAKING CHANGE|[\w-]+)(?::[ \t]+|=)(.*)$")
 
 
 def port_footers_from_body(message: CommitMessage) -> CommitMessage:
-    """Check if last line of 'Body' follows the footer format and transfer it to the footer section.
+    """Moves trailing footer-shaped lines from `message.body` to `footer`.
 
-    So if the commit message is:
-    Foo
-
-    Footer1: val1
-
-    Footer2: val2
-
-    Current message.footer will only contain val2 and the rest will be considered in the body.
-    Note: This does not support multi-line footers.
+    Note: Does not support multi-line footers.
     """
     footers_to_port_over: List[str] = []
     for i in range(len(message.body) - 1, -1, -1):
@@ -115,8 +119,8 @@ def is_untouched_line(line: str, previous_was_empty: bool) -> bool:
     )
 
 
-def split_paragraph(paragraph: str) -> List[str]:
-    """Splits a single-line paragraph into wrapped lines of at most MAX_LINE_LENGTH."""
+def split_paragraph(paragraph: str, max_line_length: int = MAX_LINE_LENGTH) -> List[str]:
+    """Splits a single-line paragraph into wrapped lines of at most `max_line_length`."""
     words = re.split(r"\s+", paragraph.strip())
     if not words or words == [""]:
         return []
@@ -125,12 +129,12 @@ def split_paragraph(paragraph: str) -> List[str]:
     current_line = ""
 
     for word in words:
-        if len(word) > MAX_LINE_LENGTH:
+        if len(word) > max_line_length:
             if current_line:
                 lines.append(current_line)
                 current_line = ""
             lines.append(word)
-        elif current_line and len(current_line) + len(word) + 1 > MAX_LINE_LENGTH:
+        elif current_line and len(current_line) + len(word) + 1 > max_line_length:
             lines.append(current_line)
             current_line = word
         else:
@@ -162,7 +166,7 @@ def remove_consecutive_blank_lines(lines: List[str]) -> List[str]:
     return filtered_lines
 
 
-def format_body(body: List[str]) -> List[str]:
+def format_body(body: List[str], max_line_length: int = MAX_LINE_LENGTH) -> List[str]:
     """Formats the commit body, wrapping regular paragraphs and preserving code/quotes/lists."""
     in_code_block = False
     paragraph_lines: List[str] = []
@@ -181,7 +185,7 @@ def format_body(body: List[str]) -> List[str]:
             if not in_code_block:
                 previous_was_bullet_point = bool(BULLET_POINT_REGEX.search(line))
             if paragraph_lines:
-                formatted_body.extend(split_paragraph(" ".join(paragraph_lines)))
+                formatted_body.extend(split_paragraph(" ".join(paragraph_lines), max_line_length))
                 paragraph_lines = []
             formatted_body.append(line.rstrip())
             previous_was_empty = False
@@ -194,7 +198,7 @@ def format_body(body: List[str]) -> List[str]:
 
         if line.strip() == "":
             if paragraph_lines:
-                formatted_body.extend(split_paragraph(" ".join(paragraph_lines)))
+                formatted_body.extend(split_paragraph(" ".join(paragraph_lines), max_line_length))
                 paragraph_lines = []
             formatted_body.append("")
             previous_was_bullet_point = False
@@ -204,7 +208,7 @@ def format_body(body: List[str]) -> List[str]:
             previous_was_empty = False
 
     if paragraph_lines:
-        formatted_body.extend(split_paragraph(" ".join(paragraph_lines)))
+        formatted_body.extend(split_paragraph(" ".join(paragraph_lines), max_line_length))
 
     return remove_consecutive_blank_lines(formatted_body)
 
@@ -215,23 +219,33 @@ def format_footer(footer: List[str]) -> List[str]:
     return remove_consecutive_blank_lines(formatted_footer)
 
 
-def format_commit_message(message: CommitMessage) -> CommitMessage:
-    """Formats a CommitMessage object according to Gerrit standards."""
-    formatted_subject = format_subject(message.subject)
-    msg_copy = CommitMessage(
-        subject=message.subject,
-        body=list(message.body),
-        footer=list(message.footer),
-        has_trailing_blank_line=message.has_trailing_blank_line,
+def format_commit_message(
+    message: CommitMessage,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
+) -> CommitMessage:
+    """Formats a CommitMessage object according to the resolved dialect."""
+    spec, _ = resolve_dialect_input(
+        dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
     )
-    msg_copy = port_footers_from_body(msg_copy)
-    formatted_body = format_body(msg_copy.body)
-    formatted_footer = format_footer(msg_copy.footer)
-
+    msg_copy = port_footers_from_body(
+        CommitMessage(
+            subject=message.subject,
+            body=list(message.body),
+            footer=list(message.footer),
+            has_trailing_blank_line=message.has_trailing_blank_line,
+        )
+    )
     return CommitMessage(
-        subject=formatted_subject,
-        body=formatted_body,
-        footer=formatted_footer,
+        subject=format_subject(message.subject),
+        body=format_body(msg_copy.body, max_line_length=spec.max_line_len),
+        footer=format_footer(msg_copy.footer),
         has_trailing_blank_line=msg_copy.has_trailing_blank_line,
     )
 
@@ -318,154 +332,126 @@ def format_commit_message_to_string(message: CommitMessage) -> str:
     return result
 
 
-def format_commit_message_string(message_string: str) -> str:
-    """Convenience helper to parse and format a commit message string in one pass."""
-    commit_message = parse_commit_message_string(message_string)
-    formatted_message = format_commit_message(commit_message)
-    return format_commit_message_to_string(formatted_message)
+def format_commit_message_string(
+    message_string: str,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
+) -> str:
+    """Parses and formats a commit message string according to the dialect."""
+    formatted = format_commit_message(
+        parse_commit_message_string(message_string),
+        dialect=dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
+    )
+    return format_commit_message_to_string(formatted)
+
+
+def _check_section_lines(
+    section_lines: List[str],
+    start_line: int,
+    max_line_len: int,
+    in_code_block: bool,
+    *,
+    check_leading: bool,
+) -> tuple[List[FormattingError], bool]:
+    """Collects formatting errors for body/footer lines; returns `(errors, fence)`."""
+    found: List[FormattingError] = []
+    for offset, line in enumerate(section_lines):
+        ln_no = start_line + offset
+        if line.strip().startswith("```"):
+            in_code_block = not in_code_block
+        if (
+            not in_code_block
+            and not is_untouched_line(line, False)
+            and len(line) > max_line_len
+            and "://" not in line
+        ):
+            found.append(
+                FormattingError(ErrorType.LINE_TOO_LONG,
+                                f"Line exceeds {max_line_len} characters",
+                                ln_no))
+        if line.endswith(" "):
+            found.append(
+                FormattingError(ErrorType.TRAILING_SPACES,
+                                "Line should not end with spaces", ln_no))
+        if check_leading and line.startswith(" "):
+            found.append(
+                FormattingError(ErrorType.LEADING_SPACES,
+                                "Line should not start with spaces", ln_no))
+    return found, in_code_block
 
 
 def detect_formatting_errors(
     message: CommitMessage,
     message_string: str,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
 ) -> List[FormattingError]:
-    """Detects formatting errors in a CommitMessage according to Gerrit protocol."""
+    """Detects formatting errors in a CommitMessage for the resolved dialect."""
+    spec, _ = resolve_dialect_input(
+        dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
+    )
     errors: List[FormattingError] = []
 
-    # Check subject
-    if len(message.subject) > MAX_SUBJECT_LENGTH:
-        errors.append(
-            FormattingError(
-                type=ErrorType.SUBJECT_TOO_LONG,
-                line=1,
-                message=f"Subject exceeds {MAX_SUBJECT_LENGTH} characters",
-            )
-        )
+    def add(kind: ErrorType, msg: str, line_no: int) -> None:
+        errors.append(FormattingError(kind, msg, line_no))
 
+    if len(message.subject) > spec.max_subject_len:
+        add(ErrorType.SUBJECT_TOO_LONG,
+            f"Subject exceeds {spec.max_subject_len} characters", 1)
     if message.subject.startswith(" "):
-        errors.append(
-            FormattingError(
-                type=ErrorType.LEADING_SPACES,
-                line=1,
-                message="Subject should not start with spaces",
-            )
-        )
-
+        add(ErrorType.LEADING_SPACES, "Subject should not start with spaces", 1)
     if message.subject.endswith(" "):
-        errors.append(
-            FormattingError(
-                type=ErrorType.TRAILING_SPACES,
-                line=1,
-                message="Subject should not end with spaces",
-            )
-        )
-
+        add(ErrorType.TRAILING_SPACES, "Subject should not end with spaces", 1)
     lines = message_string.split("\n")
-    for i in range(len(lines)):
-        if lines[i].strip().startswith("#"):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.COMMENT_LINE,
-                    line=i + 1,  # Line numbers are 1-based
-                    message="'#' at line start is a comment marker in Git. Line will be ignored",
-                )
-            )
-
-    # Check for extra blank lines using the raw message_string
-    for i in range(len(lines)):
-        if i > 0 and lines[i].strip() == "" and lines[i - 1].strip() == "":
-            is_between_subject_and_body = i == 1 and len(message.body) > 0
-            is_between_body_and_footer = (
-                i == len(message.body) + (1 if message.subject else 0)
-                and len(message.footer) > 0
-            )
-            is_at_end_of_footer = i == len(lines) - 1 and len(message.footer) > 0
-
-            if (
-                not is_between_subject_and_body
-                and not is_between_body_and_footer
-                and not is_at_end_of_footer
-            ):
-                errors.append(
-                    FormattingError(
-                        type=ErrorType.EXTRA_BLANK_LINE,
-                        line=i + 1,  # Line numbers are 1-based
-                        message="Consecutive blank lines are not allowed",
-                    )
-                )
-
-    # Check body
-    line_number = 3
-    in_code_block = False
-
-    for line in message.body:
-        if line.strip().startswith("```"):
-            in_code_block = not in_code_block
-
-        if (
-            not in_code_block
-            and not is_untouched_line(line, False)
-            and len(line) > MAX_LINE_LENGTH
-            and "://" not in line  # Don't flag long URLs
-        ):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.LINE_TOO_LONG,
-                    line=line_number,
-                    message=f"Line exceeds {MAX_LINE_LENGTH} characters",
-                )
-            )
-        if line.endswith(" "):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.TRAILING_SPACES,
-                    line=line_number,
-                    message="Line should not end with spaces",
-                )
-            )
-        line_number += 1
-
-    # Check footer
-    line_number = len(message.body) + 4
-    for line in message.footer:
-        if line.strip().startswith("```"):
-            in_code_block = not in_code_block
-
-        if (
-            not in_code_block
-            and not is_untouched_line(line, False)
-            and len(line) > MAX_LINE_LENGTH
-            and "://" not in line  # Don't flag long URLs
-        ):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.LINE_TOO_LONG,
-                    line=line_number,
-                    message=f"Line exceeds {MAX_LINE_LENGTH} characters",
-                )
-            )
-        if line.endswith(" "):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.TRAILING_SPACES,
-                    line=line_number,
-                    message="Line should not end with spaces",
-                )
-            )
-        if line.startswith(" "):
-            errors.append(
-                FormattingError(
-                    type=ErrorType.LEADING_SPACES,
-                    line=line_number,
-                    message="Line should not start with spaces",
-                )
-            )
-        line_number += 1
-
+    for i, line in enumerate(lines):
+        if line.strip().startswith("#"):
+            add(ErrorType.COMMENT_LINE,
+                "'#' at line start is a comment marker in Git. "
+                "Line will be ignored", i + 1)
+        if i > 0 and not line.strip() and not lines[i - 1].strip():
+            add(ErrorType.EXTRA_BLANK_LINE,
+                "Consecutive blank lines are not allowed", i + 1)
+    body_errors, fence = _check_section_lines(
+        message.body, 3, spec.max_line_len, False, check_leading=False
+    )
+    errors.extend(body_errors)
+    footer_errors, _ = _check_section_lines(
+        message.footer,
+        len(message.body) + 4,
+        spec.max_line_len,
+        fence,
+        check_leading=True,
+    )
+    errors.extend(footer_errors)
     return errors
 
 
-def detect_formatting_errors_in_string(message_string: str) -> List[FormattingError]:
-    """Detects formatting errors in a raw commit message string according to Gerrit protocol."""
-    commit_message = parse_commit_message_string(message_string)
-    return detect_formatting_errors(commit_message, message_string)
+def detect_formatting_errors_in_string(
+    message_string: str,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
+) -> List[FormattingError]:
+    """Detects formatting errors in a raw commit message string for the dialect."""
+    return detect_formatting_errors(
+        parse_commit_message_string(message_string),
+        message_string,
+        dialect=dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
+    )

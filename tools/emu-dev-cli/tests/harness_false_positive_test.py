@@ -26,12 +26,13 @@ from commands.harness.constants import HookDecision, HookEvent
 from commands.harness.diagnostics import diagnose_command_failure, enrich_post_tool_result
 from commands.harness.guardrails import (
     dispatch_hook_event,
+    evaluate_gerrit_command,
     evaluate_git_commit_command,
     rewrite_command_if_needed,
 )
 from commands.harness.ledger import SessionLedgerStore
-from commands.harness.shell_segments import iter_command_segments
 from commands.harness.upload_guardrails import evaluate_upload_command
+from core.shell_segments import iter_command_segments
 
 VALID_COMMIT_MESSAGE = (
     "fix(harness): Resolve commit message paths 测试_🚀_é\n\n"
@@ -310,9 +311,58 @@ class DiagnosticsFalsePositiveTest(unittest.TestCase):
             self.assertIsNone(evaluate_upload_command(command), msg=command)
 
         started = time.monotonic()
-        many_git_flags = "git" + ' -c "a=1"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
+        many_git_flags = "git" + ' -c "color.ui=auto"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
         self.assertIsNone(evaluate_upload_command(many_git_flags))
+        bad_git_flags = "git" + ' -c "a=1"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
+        bad_verdict = evaluate_upload_command(bad_git_flags)
+        self.assertIsNotNone(bad_verdict)
+        self.assertFalse(bad_verdict[0])  # type: ignore[index]
         self.assertLess(time.monotonic() - started, MAX_GIT_OPT_SCAN_SEC)
+
+    def test_readonly_gerrit_critique_and_non_authority_curl_not_blocked(self) -> None:
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto_enforce = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        for cmd in (
+            'curl -H "Authorization: Bearer $TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -H"Authorization: Bearer $TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -X POST "http://127.0.0.1:8080/api/$ID"',
+            'curl -b "session=$TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -H "Accept: application/json" -X POST http://127.0.0.1:8080/api',
+            "curl -X POST http://[::1]:8080/health",
+            "gerrit findings --change=123 --all",
+            "gerrit commit-message get --change=123",
+            "gerrit reviewers list --change=123",
+            "gerrit comments get --change=123 --comment-id=c1",
+            "emu-dev-cli gerrit resume 123",
+            "critique readonly info --cl=123",
+            "critique info 123",
+            "critique help",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    evaluate_gerrit_command(cmd, actor_policy=human),
+                    msg=cmd,
+                )
+
+        ok_pub = evaluate_gerrit_command(
+            'gerrit comments publish --change=123 --notify=OWNER --message="$MSG"',
+            actor_policy=auto_enforce,
+        )
+        self.assertTrue(ok_pub and ok_pub[0], msg=str(ok_pub))
+
+        ok_commit = evaluate_git_commit_command(
+            'git commit -m "feat(harness): Allow static quoted message\n\n'
+            'Body line.\n\nBug: 1\nTest: unit\n'
+            'Change-Id: I1234567890abcdef1234567890abcdef12345678"',
+            actor_policy=human,
+        )
+        self.assertTrue(ok_commit and ok_commit[0], msg=str(ok_commit))
+        self.assertIsNone(evaluate_upload_command('git -C "." status', actor_policy=human))
 
 
 if __name__ == "__main__":

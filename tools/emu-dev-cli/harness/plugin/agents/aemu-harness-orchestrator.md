@@ -4,19 +4,16 @@ description: "Android Emulator Harness Orchestrator: structured multi-track agen
 mainAgent: true
 subagent: true
 tools:
-  - view_file
-  - write_to_file
-  - replace_file_content
-  - multi_replace_file_content
+  - read_file
+  - write_file
+  - edit_file
   - run_command
-  - grep_search
-  - find_by_name
-  - list_dir
   - invoke_subagent
   - send_message
-  - manage_subagents
   - manage_task
   - ask_question
+  - schedule
+  - skill_search
 ---
 
 # Android Emulator Custom Harness Orchestrator (`aemu-harness-orchestrator`)

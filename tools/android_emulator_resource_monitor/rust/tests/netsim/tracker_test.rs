@@ -27,8 +27,6 @@ fn test_netsim_tracker_standalone_and_orphaned_and_exit() {
         exe: Some(PathBuf::from("/sdk/emulator/bin/netsimd")),
         cmd: vec!["/sdk/emulator/bin/netsimd".to_string(), "--no-shutdown".to_string()],
         environ: env,
-        cpu: 1.0,
-        ram_mb: 30.0,
         uid: None,
         same_user: true,
     }];
@@ -382,8 +380,6 @@ fn test_netsim_tracker_ini_instance_fallback_without_proc_locks() {
         exe: Some(PathBuf::from(r"C:\Android\Sdk\emulator\netsimd.exe")),
         cmd: vec![r"C:\Android\Sdk\emulator\netsimd.exe".to_string()],
         environ: env_of(&[("TMPDIR", dir.path().to_str().unwrap())]),
-        cpu: 1.0,
-        ram_mb: 30.0,
         uid: None,
         same_user: true,
     }];
@@ -2369,7 +2365,6 @@ fn test_prior_bare_serial_session_preserved_and_reused_pid_bare_migration() {
     // Part 1: Unnamed Session 1 runs on emulator-5554 from t=5..25 (20s connected), then exits.
     let mut unnamed_g = EmuGroupNetsimInfo {
         serial: "emulator-5554".to_string(),
-        port: 5554,
         primary_pid: WORKER_A,
         primary_start_time: START,
         pids: vec![WORKER_A],
@@ -2426,7 +2421,6 @@ fn test_prior_bare_serial_session_preserved_and_reused_pid_bare_migration() {
 
     let mut phone2_bare = EmuGroupNetsimInfo {
         serial: "emulator-5554".to_string(),
-        port: 5554,
         primary_pid: WORKER_A,
         primary_start_time: START + 20,
         pids: vec![WORKER_A],
@@ -2579,7 +2573,6 @@ fn test_settled_bare_preserved_on_named_shutdown_and_worker_reset_clears_names()
     // Part 1: Unnamed bare-serial Session 1 runs t=5..25 (20s connected) and settles.
     let unnamed = EmuGroupNetsimInfo {
         serial: "emulator-5554".to_string(),
-        port: 5554,
         primary_pid: WORKER_A,
         primary_start_time: START,
         pids: vec![WORKER_A],
@@ -2604,7 +2597,6 @@ fn test_settled_bare_preserved_on_named_shutdown_and_worker_reset_clears_names()
 
     let launcher_bare = EmuGroupNetsimInfo {
         serial: "emulator-5554".to_string(),
-        port: 5554,
         primary_pid: launcher_pid,
         primary_start_time: START + 39,
         pids: vec![launcher_pid],
@@ -2637,7 +2629,6 @@ fn test_settled_bare_preserved_on_named_shutdown_and_worker_reset_clears_names()
 
     let unnamed2 = EmuGroupNetsimInfo {
         serial: "emulator-5554".to_string(),
-        port: 5554,
         primary_pid: launcher_pid,
         primary_start_time: START + 40,
         pids: vec![launcher_pid],
@@ -3738,4 +3729,167 @@ fn test_netsim_tracker_windows_host_os_discovers_localappdata_ini_and_temp_artif
     assert_eq!(d.grpc_port, Some(43929));
     assert_eq!(d.version.as_deref(), Some("1.0.31"));
     assert_eq!(tracker.emulator_records["Phone_emulator-5554"].state, "CONNECTED");
+}
+
+#[test]
+fn test_build_summary_snapshot_single_source_of_truth_sorting_and_device_filter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut tracker = NetsimTracker::new(Some(""), 500, false, dir.path());
+    tracker.restart_count = 2;
+    tracker.stale_inis.insert(dir.path().join("z_stale.ini"), HashMap::new());
+    tracker.stale_inis.insert(dir.path().join("a_stale.ini"), HashMap::new());
+
+    // Insert daemons out of order plus one client-mode daemon (must be excluded).
+    let d_running = DaemonRecord {
+        daemon_key: (200, 20),
+        pid: 200,
+        create_time: 20,
+        start_wall: 1000.0,
+        spawner: "EMULATOR".to_string(),
+        instance_num: None,
+        artifact_dir: dir.path().to_path_buf(),
+        log_path: dir.path().join("log"),
+        tailer: None,
+        netsim_cli_bin: "netsim".to_string(),
+        same_user: true,
+        expected_uid: None,
+        version: Some("1.0.31".to_string()),
+        ini_path: None,
+        grpc_port: Some(43929),
+        ready_ts: None,
+        ready_recorded: true,
+        netsim_daemon_ready_s: Some(1.25),
+        frontend_disabled: false,
+        pcap_flag: false,
+        log_available: true,
+        log_unavail_recorded: false,
+        client_mode_recorded: false,
+        exited: false,
+        exit_reason_hint: None,
+        exit_reason: None,
+        orphaned: false,
+        zero_devices_since_mono: None,
+        stats_cache: None,
+        pcap_live_bytes: 0,
+        pcap_live_files: 0,
+        active_socket_conns: 1,
+        joined_emulator_count: 1,
+    };
+    let mut d_orphaned = d_running.clone();
+    d_orphaned.daemon_key = (100, 10);
+    d_orphaned.pid = 100;
+    d_orphaned.create_time = 10;
+    d_orphaned.orphaned = true;
+    let mut d_client = d_running.clone();
+    d_client.daemon_key = (300, 30);
+    d_client.pid = 300;
+    d_client.create_time = 30;
+    d_client.client_mode_recorded = true;
+    tracker.daemons.insert(d_running.daemon_key, d_running.clone());
+    tracker.daemons.insert(d_orphaned.daemon_key, d_orphaned);
+    tracker.daemons.insert(d_client.daemon_key, d_client);
+
+    // Two emulator records (target + bystander).
+    let mut rec_b = EmulatorNetsimRecord {
+        storage_key: "Bystander_emulator-5556".to_string(),
+        serial: "emulator-5556".to_string(),
+        avd_id: Some("Bystander".to_string()),
+        device_name: Some("Bystander Phone".to_string()),
+        state: "CONNECTED".to_string(),
+        connected_total_s: 10.0,
+        ..Default::default()
+    };
+    rec_b.chip_attach_s.insert("WIFI".to_string(), (2.0, false));
+    let mut rec_a = EmulatorNetsimRecord {
+        storage_key: "Pixel_8_emulator-5554".to_string(),
+        serial: "emulator-5554".to_string(),
+        avd_id: Some("Pixel_8".to_string()),
+        device_name: Some("Pixel 8".to_string()),
+        state: "CONNECTED".to_string(),
+        netsim_daemon_ready_s: Some(1.25),
+        netsim_connect_s: Some(2.5),
+        connected_total_s: 5.0,
+        connected_start_mono: Some(20.0),
+        ..Default::default()
+    };
+    rec_a.chip_attach_s.insert("BT".to_string(), (1.5, true));
+    tracker.emulator_records.insert(rec_b.storage_key.clone(), rec_b);
+    tracker.emulator_records.insert(rec_a.storage_key.clone(), rec_a);
+
+    let full_snap = tracker.build_summary_snapshot(30.0, None);
+    assert_eq!(full_snap.daemons.len(), 2, "client_mode_recorded daemon must be excluded");
+    assert_eq!(full_snap.daemons[0].pid, 100);
+    assert_eq!(full_snap.daemons[0].status, DaemonStatus::Orphaned);
+    assert_eq!(full_snap.daemons[1].pid, 200);
+    assert_eq!(full_snap.daemons[1].status, DaemonStatus::Running);
+    assert_eq!(full_snap.stale_inis, vec!["a_stale.ini", "z_stale.ini"]);
+    assert_eq!(full_snap.emulators.len(), 2);
+    assert_eq!(full_snap.emulators[0].key, "Bystander_emulator-5556");
+    assert_eq!(full_snap.emulators[1].key, "Pixel_8_emulator-5554");
+    assert!((full_snap.emulators[1].connected_time_s - 15.0).abs() < 1e-6);
+
+    // format_summary_sections matches format_summary_sections_from_snapshot verbatim.
+    assert_eq!(
+        tracker.format_summary_sections(30.0),
+        NetsimTracker::format_summary_sections_from_snapshot(&full_snap, &tracker.timeline)
+    );
+
+    // --device filter scopes emulators while preserving host-wide daemons & stale_inis.
+    let target = crate::cli::DeviceTarget::parse("Pixel 8").unwrap();
+    let scoped_snap = tracker.build_summary_snapshot(30.0, Some(&target));
+    assert_eq!(scoped_snap.daemons.len(), 2);
+    assert_eq!(scoped_snap.stale_inis, vec!["a_stale.ini", "z_stale.ini"]);
+    assert_eq!(scoped_snap.emulators.len(), 1);
+    assert_eq!(scoped_snap.emulators[0].key, "Pixel_8_emulator-5554");
+
+    // Exited daemon (exit_reason: None -> Some("unknown")), populated pcap manifest,
+    // key-prefix AVD fallback when avd_id is None, and non-ASCII UTF-8 device name/filter.
+    let mut d_exited = d_running;
+    d_exited.daemon_key = (400, 40);
+    d_exited.pid = 400;
+    d_exited.create_time = 40;
+    d_exited.exited = true;
+    d_exited.exit_reason = None;
+    tracker.daemons.insert(d_exited.daemon_key, d_exited);
+
+    tracker.pcap_mgr.enabled = true;
+    tracker.pcap_mgr.copied_files.insert("b_capture.pcap".to_string(), (2048, 0));
+    tracker.pcap_mgr.copied_files.insert("a_capture.pcap".to_string(), (512, 0));
+    tracker.pcap_mgr.skipped_notes.push("max harvest cap hit".to_string());
+
+    let rec_fallback = EmulatorNetsimRecord {
+        storage_key: "Fallback_Avd_emulator-5558".to_string(),
+        serial: "emulator-5558".to_string(),
+        avd_id: None,
+        device_name: Some("测试_🚀_é".to_string()),
+        state: "CONNECTED".to_string(),
+        unknown_chip_count: 2,
+        ..Default::default()
+    };
+    tracker.emulator_records.insert(rec_fallback.storage_key.clone(), rec_fallback);
+
+    let extended = tracker.build_summary_snapshot(30.0, None);
+    let exited_rec = extended.daemons.iter().find(|d| d.pid == 400).unwrap();
+    assert_eq!(exited_rec.status, DaemonStatus::Exited);
+    assert_eq!(exited_rec.exit_reason.as_deref(), Some("unknown"));
+    assert!(extended.pcap.enabled);
+    assert_eq!(extended.pcap.files.len(), 2);
+    assert_eq!(extended.pcap.files[0].path, "a_capture.pcap");
+    assert_eq!(extended.pcap.files[0].bytes, 512);
+    assert_eq!(extended.pcap.notes, vec!["max harvest cap hit"]);
+    let rendered = tracker.format_summary_sections_for_snapshot(&extended).join("\n");
+    assert!(rendered.contains("EXITED(unknown)"));
+    assert!(rendered.contains("a_capture.pcap (512 bytes)"));
+    assert!(rendered.contains("Note: max harvest cap hit"));
+    assert!(rendered.contains("chips=[chips=2]"));
+
+    let avd_target = crate::cli::DeviceTarget::parse("Fallback_Avd").unwrap();
+    let by_key_prefix = tracker.build_summary_snapshot(30.0, Some(&avd_target));
+    assert_eq!(by_key_prefix.emulators.len(), 1);
+    assert_eq!(by_key_prefix.emulators[0].key, "Fallback_Avd_emulator-5558");
+
+    let utf8_target = crate::cli::DeviceTarget::parse("测试_🚀_é").unwrap();
+    let by_utf8_name = tracker.build_summary_snapshot(30.0, Some(&utf8_target));
+    assert_eq!(by_utf8_name.emulators.len(), 1);
+    assert_eq!(by_utf8_name.emulators[0].key, "Fallback_Avd_emulator-5558");
 }

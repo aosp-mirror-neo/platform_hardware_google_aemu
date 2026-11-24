@@ -40,26 +40,15 @@ def get_flakiness_sandbox_dir(sub_dir: str = "") -> Path:
     return target_dir
 
 
-from commands.source_directory import (
+from lib.bazel import BazelRunner
+from lib.source_config import (
+    BAZEL_REPO_DIRS,
     find_file_in_source_directories,
     get_all_source_directories,
     get_source_directory,
 )
-from lib.bazel import BazelRunner
 
 logger = logging.getLogger(__name__)
-
-# Workspace-relative checkout directories of each Bazel repository alias, in lookup
-# order. qemu-next lives in third_party/qemu (emu-main-next) and QEMU2 in
-# external/qemu (emu-main-dev).
-BAZEL_REPO_DIRS: dict[str, tuple[str, ...]] = {
-    "@goldfish//": ("hardware/generic/goldfish",),
-    "@aemu//": ("hardware/google/aemu",),
-    "@gfxstream//": ("hardware/google/gfxstream",),
-    "@goldfish_build//": ("build/bazel",),
-    "@qemu//": ("third_party/qemu", "external/qemu"),
-    "@goldfish_test//": ("third_party/adt-infra",),
-}
 
 
 class WorkspacePathResolver:
@@ -346,4 +335,8 @@ class WorkspacePathResolver:
         return None
 
 
-__all__ = ["WorkspacePathResolver", "get_flakiness_sandbox_dir"]
+__all__ = [
+    "BAZEL_REPO_DIRS",
+    "WorkspacePathResolver",
+    "get_flakiness_sandbox_dir",
+]

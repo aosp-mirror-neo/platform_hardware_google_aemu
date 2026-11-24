@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::*;
 
-pub fn now_wall_secs() -> f64 {
+pub(crate) fn now_wall_secs() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
@@ -21,7 +21,7 @@ const USER_HZ: f64 = 100.0;
 /// The boot time comes from a clock read right after /proc/uptime. A timestamp
 /// taken earlier in the tick would move the start back by however long the
 /// tick has been running.
-pub fn get_proc_precise_start_time(pid: u32, fallback_create_time: f64) -> f64 {
+pub(crate) fn get_proc_precise_start_time(pid: u32, fallback_create_time: f64) -> f64 {
     let uptime = std::fs::read_to_string("/proc/uptime").ok();
     let now_wall = now_wall_secs();
     let stat_txt = std::fs::read_to_string(format!("/proc/{}/stat", pid)).ok();
@@ -48,14 +48,14 @@ fn parse_proc_start_time(
 }
 
 #[cfg(unix)]
-pub fn decode_dev_key(st_dev: u64, st_ino: u64) -> String {
+pub(crate) fn decode_dev_key(st_dev: u64, st_ino: u64) -> String {
     let maj = ((st_dev >> 8) & 0xfff) | ((st_dev >> 32) & !0xfff);
     let min = (st_dev & 0xff) | ((st_dev >> 12) & !0xff);
     format!("{:02x}:{:02x}:{}", maj, min, st_ino)
 }
 
 #[cfg(unix)]
-pub fn get_file_lock_key(path: &Path) -> Option<String> {
+pub(crate) fn get_file_lock_key(path: &Path) -> Option<String> {
     use std::os::unix::fs::MetadataExt;
     let meta = std::fs::symlink_metadata(path).ok()?;
     if !meta.file_type().is_file() {
@@ -65,11 +65,11 @@ pub fn get_file_lock_key(path: &Path) -> Option<String> {
 }
 
 #[cfg(not(unix))]
-pub fn get_file_lock_key(_path: &Path) -> Option<String> {
+pub(crate) fn get_file_lock_key(_path: &Path) -> Option<String> {
     None
 }
 
-pub fn parse_proc_locks(proc_locks_text: &str) -> HashMap<String, u32> {
+pub(crate) fn parse_proc_locks(proc_locks_text: &str) -> HashMap<String, u32> {
     static RE_DEVID: OnceLock<Regex> = OnceLock::new();
     let re_devid =
         RE_DEVID.get_or_init(|| Regex::new(r"^([0-9a-fA-F]+):([0-9a-fA-F]+):(\d+)$").unwrap());
@@ -103,7 +103,7 @@ pub fn parse_proc_locks(proc_locks_text: &str) -> HashMap<String, u32> {
 
 /// Parses `KEY=VALUE` environment entries, dropping token-like keys and empty
 /// keys (Windows keeps per-drive working directories as `=C:=C:\...`).
-pub fn parse_env_entries<S: AsRef<str>>(
+pub(crate) fn parse_env_entries<S: AsRef<str>>(
     entries: impl IntoIterator<Item = S>,
 ) -> HashMap<String, String> {
     entries
@@ -116,13 +116,13 @@ pub fn parse_env_entries<S: AsRef<str>>(
         .collect()
 }
 
-pub fn read_proc_environ(pid: u32) -> HashMap<String, String> {
+pub(crate) fn read_proc_environ(pid: u32) -> HashMap<String, String> {
     std::fs::read(format!("/proc/{}/environ", pid))
         .map(|bytes| parse_env_entries(bytes.split(|&b| b == 0).map(String::from_utf8_lossy)))
         .unwrap_or_default()
 }
 
-pub fn parse_netsim_ini_str(content: &str) -> HashMap<String, String> {
+pub(crate) fn parse_netsim_ini_str(content: &str) -> HashMap<String, String> {
     let mut data = HashMap::new();
     for raw_line in content.lines() {
         let line = raw_line.trim();
@@ -142,13 +142,13 @@ pub fn parse_netsim_ini_str(content: &str) -> HashMap<String, String> {
 }
 
 /// Maximum size accepted for a netsim or emulator discovery INI file.
-pub const MAX_INI_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_INI_BYTES: usize = 64 * 1024;
 
 /// Reads a netsim INI without following a symlink or blocking on a FIFO: its keys (see
 /// `parse_netsim_ini_str()`) and the metadata of the descriptor they were read from, so
 /// that owner and mtime describe the bytes that were parsed. A file that cannot be opened
 /// yields neither; an oversized or non-UTF-8 one yields no keys.
-pub fn read_netsim_ini(path: &Path) -> (HashMap<String, String>, Option<std::fs::Metadata>) {
+pub(crate) fn read_netsim_ini(path: &Path) -> (HashMap<String, String>, Option<std::fs::Metadata>) {
     let Some((file, meta)) = open_owned_regular_file(path, None) else {
         return (HashMap::new(), None);
     };
@@ -159,13 +159,13 @@ pub fn read_netsim_ini(path: &Path) -> (HashMap<String, String>, Option<std::fs:
 }
 
 /// Default netsim instance (netsim `os_utils.rs` `DEFAULT_INSTANCE`).
-pub const DEFAULT_NETSIM_INSTANCE: u32 = 1;
+pub(crate) const DEFAULT_NETSIM_INSTANCE: u32 = 1;
 
 /// Instance number encoded in a netsim INI file name: `netsim.ini` is the
 /// default instance and `netsim_<N>.ini` is instance N (netsim
 /// `get_ini_filename()`). Other names, including the `.lock` files, are not
 /// netsim INIs.
-pub fn extract_ini_instance_num(ini_path: &Path) -> Option<u32> {
+pub(crate) fn extract_ini_instance_num(ini_path: &Path) -> Option<u32> {
     let fname = ini_path.file_name()?.to_str()?;
     if fname == "netsim.ini" {
         return Some(DEFAULT_NETSIM_INSTANCE);
@@ -179,7 +179,7 @@ pub fn extract_ini_instance_num(ini_path: &Path) -> Option<u32> {
 
 /// Host families whose netsim and emulator discovery paths differ.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HostOs {
+pub(crate) enum HostOs {
     Linux,
     MacOs,
     Windows,
@@ -187,7 +187,7 @@ pub enum HostOs {
 
 impl HostOs {
     /// The OS the monitor runs on; other Unixes use the Linux paths.
-    pub const fn current() -> Self {
+    pub(crate) const fn current() -> Self {
         if cfg!(target_os = "macos") {
             HostOs::MacOs
         } else if cfg!(target_os = "windows") {
@@ -238,12 +238,15 @@ fn discovery_dirs_with(var: impl Fn(&str) -> Option<PathBuf>, os: HostOs) -> Vec
 /// The monitor cannot tell which branch a daemon took, so every candidate is
 /// returned. Set-but-empty variables count as unset, whereas netsim would use
 /// an empty `TMPDIR` as-is.
-pub fn get_netsim_discovery_dirs(environ: &HashMap<String, String>, os: HostOs) -> Vec<PathBuf> {
+pub(crate) fn get_netsim_discovery_dirs(
+    environ: &HashMap<String, String>,
+    os: HostOs,
+) -> Vec<PathBuf> {
     discovery_dirs_with(|k| environ.get(k).filter(|s| !s.is_empty()).map(PathBuf::from), os)
 }
 
 /// The monitor's own environment (entries that are valid UTF-8).
-pub fn current_host_env() -> HashMap<String, String> {
+pub(crate) fn current_host_env() -> HashMap<String, String> {
     std::env::vars_os()
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
         .collect()
@@ -252,7 +255,7 @@ pub fn current_host_env() -> HashMap<String, String> {
 /// `get_netsim_discovery_dirs()` for the monitor's own environment without
 /// allocating a full environment `HashMap`. On Linux this adds `/run/user/<uid>`,
 /// which the emulator uses for a process of user `uid` when `XDG_RUNTIME_DIR` is unset.
-pub fn current_host_discovery_dirs(os: HostOs, uid: Option<u32>) -> Vec<PathBuf> {
+pub(crate) fn current_host_discovery_dirs(os: HostOs, uid: Option<u32>) -> Vec<PathBuf> {
     let mut dirs = discovery_dirs_with(
         |k| std::env::var_os(k).filter(|s| !s.is_empty()).map(PathBuf::from),
         os,
@@ -265,7 +268,7 @@ pub fn current_host_discovery_dirs(os: HostOs, uid: Option<u32>) -> Vec<PathBuf>
 
 /// `get_netsim_discovery_dirs()` for a supplied `host_env` map (used in tests).
 #[cfg(test)]
-pub fn host_discovery_dirs(
+pub(crate) fn host_discovery_dirs(
     host_env: &HashMap<String, String>,
     os: HostOs,
     uid: Option<u32>,
@@ -352,7 +355,7 @@ fn discover_emulator_pid_ini_for(
 /// Parsed `avd/running/pid_<worker_pid>.ini` of an emulator process with
 /// environment `environ`, or an empty map. The emulator writes it only under
 /// `<root>/avd/running` (`EmulatorAdvertisement::GetDiscoveryDirectory()`).
-pub fn discover_emulator_pid_ini(
+pub(crate) fn discover_emulator_pid_ini(
     worker_pid: u32,
     environ: &HashMap<String, String>,
     expected_uid: Option<u32>,
@@ -371,7 +374,7 @@ fn parse_instance_num(text: &str) -> Option<u32> {
 
 /// Mirrors netsim's `get_instance()`: `NETSIM_INSTANCE`, else the
 /// `-i`/`--instance` flag; a source without a valid number is skipped.
-pub fn extract_netsim_instance_num(
+pub(crate) fn extract_netsim_instance_num(
     cmdline: &[String],
     environ: &HashMap<String, String>,
 ) -> Option<u32> {
@@ -395,7 +398,7 @@ pub fn extract_netsim_instance_num(
 /// `android`) off Windows, then `netsimd`. Set-but-empty variables count as
 /// unset. On macOS with `TMPDIR` unset, `temp_dir()` asks
 /// `confstr(_CS_DARWIN_USER_TEMP_DIR)`; this falls back to `/tmp` instead.
-pub fn resolve_netsim_artifact_dir_for_os(
+pub(crate) fn resolve_netsim_artifact_dir_for_os(
     environ: &HashMap<String, String>,
     os: HostOs,
 ) -> PathBuf {
@@ -418,7 +421,7 @@ pub fn resolve_netsim_artifact_dir_for_os(
 /// Resolves a daemon's artifact dir. An unreadable (empty) daemon environment
 /// falls back to `host_env()`, which netsimd normally inherits from the same
 /// login session.
-pub fn resolve_netsim_artifact_dir(
+pub(crate) fn resolve_netsim_artifact_dir(
     environ: &HashMap<String, String>,
     host_env: impl FnOnce() -> HashMap<String, String>,
     os: HostOs,
@@ -429,7 +432,10 @@ pub fn resolve_netsim_artifact_dir(
     resolve_netsim_artifact_dir_for_os(environ, os)
 }
 
-pub fn resolve_netsim_stderr_log_path(artifact_dir: &Path, instance_num: Option<u32>) -> PathBuf {
+pub(crate) fn resolve_netsim_stderr_log_path(
+    artifact_dir: &Path,
+    instance_num: Option<u32>,
+) -> PathBuf {
     let prefix = match instance_num {
         Some(n) if n > 1 => format!("{}_", n),
         _ => String::new(),

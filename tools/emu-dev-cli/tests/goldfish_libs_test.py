@@ -26,14 +26,14 @@ from types import ModuleType
 import unittest
 
 from commands.harness.diagnostics import diagnose_command_failure
-from commands.harness.goldfish_libs import (
+from commands.harness.mcp_server import search_reusable_libs
+from commands.harness.plugin_installer import install_harness_plugin
+from commands.harness.review_swarm import REVIEW_SWARM_SPECIALISTS
+from lib.goldfish_libs_catalog import (
     GOLDFISH_HEADER_TO_TARGET,
     REUSABLE_LIBS_CATALOG,
     target_for_include,
 )
-from commands.harness.mcp_server import search_reusable_libs
-from commands.harness.plugin_installer import install_harness_plugin
-from commands.harness.review_swarm import REVIEW_SWARM_SPECIALISTS
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "harness" / "plugin"
 SIDECAR_RELATIVE_DIR = Path("sidecars") / "aemu_harness_ui"

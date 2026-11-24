@@ -14,6 +14,7 @@
 
 """Per-CL iteration feedback history and per-agent timing metrics for Review Swarm."""
 
+from collections.abc import Mapping
 from datetime import datetime, timezone
 import difflib
 import json
@@ -21,17 +22,32 @@ import os
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 
-from commands.harness.review_aggregation import (
-    SHORT_ID_DISPLAY_LEN,
-    normalize_finding_file,
+from commands.harness.review_aggregation import SHORT_ID_DISPLAY_LEN
+from commands.harness.review_gate_diff import (
+    compute_removed_lines_delta,
+    extract_all_removed_lines,
+    extract_diff_spans_map,
+    extract_manifest_diff_text,
+    filter_unified_diff_to_lines,
+)
+from commands.harness.review_gate_metrics import (
+    DURATION_ROUND_DIGITS as DURATION_ROUND_DIGITS,
+    SPEEDUP_ROUND_DIGITS as SPEEDUP_ROUND_DIGITS,
+    build_wave_metrics_record,
+    finalize_metrics_record,
+)
+from commands.harness.review_gate_schema import (
+    COMMIT_MSG_FILE,
+    parse_pos_line,
+    resolve_repo_rel_path,
 )
 from commands.harness.review_targets import (
-    COMMIT_MSG_FILE,
     atomic_write_text,
     parse_unified_diff_hunk_entries,
     sanitize_target_id,
     serialize_changed_lines,
 )
+from lib.formal.anchors import FileDiffLineSpans
 from lib.gerrit_api import COMMIT_CHANGE_ID_RE
 
 HISTORY_SUBDIR: str = "history"
@@ -40,8 +56,6 @@ METRICS_REPORT_FILENAME: str = "review_swarm_metrics.json"
 INCREMENTAL_PASS_MODEL: str = "flash"
 MAX_STORED_ITERATIONS: int = 10
 RECENT_METRICS_DEFAULT_LIMIT: int = 5
-DURATION_ROUND_DIGITS: int = 3
-SPEEDUP_ROUND_DIGITS: int = 2
 JSONL_FILE_MODE: int = 0o644
 
 
@@ -105,18 +119,31 @@ def _resolve_shifted_finding_line(
     old_line: int,
     prev_entries: Dict[str, List[Tuple[int, str]]],
     curr_entries: Dict[str, List[Tuple[int, str]]],
+    curr_path: Optional[str] = None,
 ) -> Optional[int]:
     """Maps a prior finding line number forward across line shifts in `curr_entries`."""
-    curr_map = dict(curr_entries.get(file_path) or [])
-    prev_raw = dict(prev_entries.get(file_path) or {}).get(old_line)
+    curr_list = curr_entries.get(curr_path or file_path) or []
+    curr_map = dict(curr_list)
+    prev_raw = dict(prev_entries.get(file_path) or []).get(old_line)
     if not prev_raw:
         return old_line if old_line in curr_map else None
     if curr_map.get(old_line) == prev_raw:
         return old_line
-    for curr_ln, curr_raw in curr_entries.get(file_path) or []:
+    for curr_ln, curr_raw in curr_list:
         if curr_raw == prev_raw:
             return curr_ln
     return None
+
+
+def _iter_prior_feedback_items(prev_entry: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    feedback_map = prev_entry.get("specialist_feedback") or {}
+    if not isinstance(feedback_map, Mapping):
+        return []
+    return [
+        item
+        for findings in feedback_map.values() if isinstance(findings, list)
+        for item in findings if isinstance(item, dict)
+    ]
 
 
 def _collect_prior_unresolved_lines(
@@ -124,27 +151,89 @@ def _collect_prior_unresolved_lines(
     prev_entries: Dict[str, List[Tuple[int, str]]],
     curr_entries: Dict[str, List[Tuple[int, str]]],
 ) -> Dict[str, Set[int]]:
-    """Collects still-present lines that had findings in the previous pass."""
+    """Collects still-present post-image lines that had findings in the prior pass."""
     mapped: Dict[str, Set[int]] = {}
-    feedback_map = prev_entry.get("specialist_feedback") or {}
-    if not isinstance(feedback_map, dict):
-        return mapped
-    flat_items = [
-        item
-        for findings in feedback_map.values()
-        if isinstance(findings, list)
-        for item in findings
-        if isinstance(item, dict)
-    ]
-    for item in flat_items:
-        norm_path = normalize_finding_file(str(item.get("file") or ""))
-        if not norm_path or norm_path == COMMIT_MSG_FILE:
+    for item in _iter_prior_feedback_items(prev_entry):
+        if str(item.get("side") or "").strip().upper() == "PARENT":
             continue
-        resolved_ln = _resolve_shifted_finding_line(
-            norm_path, int(item.get("line") or 0), prev_entries, curr_entries
+        norm_path = resolve_repo_rel_path(str(item.get("file") or ""), prev_entries, curr_entries)
+        ln = parse_pos_line(item.get("line"))
+        if not norm_path or norm_path == COMMIT_MSG_FILE or ln is None:
+            continue
+        resolved = _resolve_shifted_finding_line(norm_path, ln, prev_entries, curr_entries)
+        if resolved is not None:
+            mapped.setdefault(norm_path, set()).add(resolved)
+    return mapped
+
+
+def _matching_deletion_hunk_lines(
+    span: FileDiffLineSpans,
+    anchor: int,
+) -> Set[int]:
+    """Returns `pre_removed_lines` from the hunk(s) anchored at `anchor`."""
+    exact: Set[int] = set()
+    trailing: Set[int] = set()
+    for hunk in span.hunks:
+        if not hunk.pre_removed_lines:
+            continue
+        if hunk.new_count == 0:
+            if anchor == max(1, hunk.new_start):
+                exact.update(hunk.pre_removed_lines)
+        elif hunk.new_start <= anchor < hunk.new_start + hunk.new_count:
+            exact.update(hunk.pre_removed_lines)
+        elif anchor == hunk.new_start + hunk.new_count:
+            trailing.update(hunk.pre_removed_lines)
+    return exact or trailing
+
+
+def _collect_prior_unresolved_parent_lines(
+    prev_entry: Mapping[str, Any],
+    full_diff: str,
+    prev_entries: Optional[Dict[str, List[Tuple[int, str]]]] = None,
+    curr_entries: Optional[Dict[str, List[Tuple[int, str]]]] = None,
+) -> Dict[str, Set[int]]:
+    """Retains still-removed parent-image lines for prior unresolved findings."""
+    spans = extract_diff_spans_map(full_diff)
+    if not spans:
+        return {}
+    old_to_canon = {
+        sp.old_path: path for path, sp in spans.items()
+        if sp.old_path and sp.old_path != path and sp.old_path not in spans
+    }
+    p_entries = (
+        parse_unified_diff_hunk_entries(str(prev_entry.get("full_diff_text") or ""))
+        if prev_entries is None else prev_entries
+    )
+    c_entries = (
+        parse_unified_diff_hunk_entries(full_diff)
+        if curr_entries is None else curr_entries
+    )
+    mapped: Dict[str, Set[int]] = {}
+    for item in _iter_prior_feedback_items(prev_entry):
+        norm_path = resolve_repo_rel_path(str(item.get("file") or ""), spans, old_to_canon)
+        ln = parse_pos_line(item.get("line"))
+        if not norm_path or norm_path == COMMIT_MSG_FILE or ln is None:
+            continue
+        canon = old_to_canon.get(norm_path, norm_path)
+        span = spans.get(canon)
+        if span is None:
+            continue
+        is_parent = str(item.get("side") or "").strip().upper() == "PARENT"
+        if (is_parent or span.is_deletion) and ln in span.pre_removed_lines:
+            mapped.setdefault(canon, set()).add(ln)
+            continue
+        if is_parent or span.is_deletion or not span.pre_removed_lines:
+            continue
+        prev_key = canon if canon in p_entries else norm_path
+        resolved = _resolve_shifted_finding_line(
+            prev_key, ln, p_entries, c_entries, curr_path=canon
         )
-        if resolved_ln is not None:
-            mapped.setdefault(norm_path, set()).add(resolved_ln)
+        if resolved is None or resolved in span.post_added_lines:
+            continue
+        if any(cln == resolved and txt.startswith("-") for cln, txt in c_entries.get(canon) or ()):
+            hunk_removed = _matching_deletion_hunk_lines(span, resolved)
+            if hunk_removed:
+                mapped.setdefault(canon, set()).update(hunk_removed)
     return mapped
 
 
@@ -194,7 +283,7 @@ def apply_incremental_history(
     """Enriches `target_manifest` with round metadata, interdiff, and prior feedback."""
     enriched = dict(target_manifest)
     change_key = extract_change_key(enriched)
-    full_diff = str(enriched.get("diff_text") or "")
+    full_diff = extract_manifest_diff_text(enriched)
     enriched["change_key"] = change_key
     enriched["full_diff_text"] = full_diff
 
@@ -205,9 +294,20 @@ def apply_incremental_history(
         enriched["round_number"] = 1
         enriched["review_scope"] = "full"
         enriched["prior_specialist_feedback"] = {}
+        if enriched.get("removed_lines_by_file") is None:
+            all_removed = extract_all_removed_lines(full_diff)
+            if all_removed:
+                enriched["removed_lines_by_file"] = all_removed
         return enriched
 
     changed_map, interdiff_text = _compute_interdiff_summary(prev_entry, full_diff)
+    prev_full_diff = str(prev_entry.get("full_diff_text") or "")
+    removed_map = compute_removed_lines_delta(prev_full_diff, full_diff)
+    for path, lines in _collect_prior_unresolved_parent_lines(prev_entry, full_diff).items():
+        removed_map[path] = sorted(set(removed_map.get(path) or ()) | lines)
+    scoped_diff = filter_unified_diff_to_lines(
+        full_diff, changed_map, removed_lines_by_file=removed_map
+    )
     enriched["round_number"] = int(prev_entry.get("round_number") or 1) + 1
     enriched["review_scope"] = "incremental"
     enriched["previous_target_id"] = str(prev_entry.get("target_id") or "")
@@ -216,7 +316,9 @@ def apply_incremental_history(
     )
     enriched["prior_specialist_feedback"] = prev_entry.get("specialist_feedback") or {}
     enriched["changed_lines_by_file"] = changed_map
-    enriched["diff_text"] = interdiff_text
+    enriched["removed_lines_by_file"] = removed_map
+    enriched["interdiff_text"] = interdiff_text
+    enriched["diff_text"] = scoped_diff
     return enriched
 
 
@@ -224,45 +326,22 @@ def build_wave_metrics(
     manifest: Dict[str, Any],
     raw_results: List[Dict[str, Any]],
     wall_clock_sec: float,
+    *,
+    stage_funnel: Optional[Mapping[str, Any]] = None,
+    verified_mode: Optional[str] = None,
+    would_block_under_enforce: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Builds structured per-agent timing and count metrics for a completed swarm run."""
-    agent_metrics: List[Dict[str, Any]] = []
-    for item in raw_results:
-        findings = item.get("findings") or []
-        blocking_cnt = sum(
-            1 for f in findings if isinstance(f, dict) and str(f.get("severity") or "") == "blocking"
-        )
-        raw_cnt = item.get("finding_count")
-        agent_metrics.append({
-            "specialist": str(item.get("specialist") or ""),
-            "role": str(item.get("role") or ""),
-            "model": str(item.get("model") or ""),
-            "duration_sec": round(float(item.get("duration_sec") or 0.0), DURATION_ROUND_DIGITS),
-            "checked_count": int(item.get("checked_count") or 0),
-            "duplicate_count": int(item.get("duplicate_count") or 0),
-            "finding_count": int(raw_cnt if raw_cnt is not None else len(findings)),
-            "blocking_count": blocking_cnt,
-        })
-
-    sum_sec = round(sum(a["duration_sec"] for a in agent_metrics), DURATION_ROUND_DIGITS)
-    wall_rounded = round(max(0.0, float(wall_clock_sec)), DURATION_ROUND_DIGITS)
-    slowest = max(agent_metrics, key=lambda a: a["duration_sec"], default=None)
-    speedup = round(sum_sec / wall_rounded, SPEEDUP_ROUND_DIGITS) if wall_rounded > 0 else 1.0
-    return {
-        "recorded_at": datetime.now(timezone.utc).isoformat(),
-        "change_key": str(manifest.get("change_key") or extract_change_key(manifest)),
-        "target_type": str(manifest.get("target_type") or ""),
-        "target_id": str(manifest.get("target_id") or ""),
-        "round_number": int(manifest.get("round_number") or 1),
-        "review_scope": str(manifest.get("review_scope") or "full"),
-        "previous_target_id": str(manifest.get("previous_target_id") or ""),
-        "wall_clock_sec": wall_rounded,
-        "sum_agent_sec": sum_sec,
-        "parallel_speedup": speedup,
-        "bottleneck_specialist": slowest["specialist"] if slowest else "none",
-        "bottleneck_duration_sec": slowest["duration_sec"] if slowest else 0.0,
-        "agents": agent_metrics,
-    }
+    return build_wave_metrics_record(
+        manifest,
+        raw_results,
+        wall_clock_sec,
+        recorded_at=datetime.now(timezone.utc).isoformat(),
+        change_key=str(manifest.get("change_key") or extract_change_key(manifest)),
+        stage_funnel=stage_funnel,
+        verified_mode=verified_mode,
+        would_block_under_enforce=would_block_under_enforce,
+    )
 
 
 def _append_metrics_jsonl(jsonl_path: Path, line_text: str) -> None:
@@ -300,13 +379,22 @@ def persist_iteration_and_metrics(
     raw_results: List[Dict[str, Any]],
     aggregated: Dict[str, Any],
     metrics: Dict[str, Any],
+    *,
+    would_block_override: Optional[bool] = None,
 ) -> Path:
     """Atomically writes per-run metrics, JSONL telemetry, and per-CL feedback history."""
+    record = finalize_metrics_record(
+        manifest,
+        raw_results,
+        aggregated,
+        metrics,
+        would_block_override=would_block_override,
+    )
     metrics_path = output_dir / METRICS_REPORT_FILENAME
-    atomic_write_text(metrics_path, json.dumps(metrics, indent=2, ensure_ascii=False) + "\n")
+    atomic_write_text(metrics_path, json.dumps(record, indent=2, ensure_ascii=False) + "\n")
     _append_metrics_jsonl(
         cache_root / METRICS_JSONL_FILENAME,
-        json.dumps(metrics, ensure_ascii=False) + "\n",
+        json.dumps(record, ensure_ascii=False) + "\n",
     )
 
     change_key = str(manifest.get("change_key") or extract_change_key(manifest))
@@ -323,7 +411,7 @@ def persist_iteration_and_metrics(
         "target_id": str(manifest.get("target_id") or ""),
         "current_revision": str(manifest.get("current_revision") or ""),
         "commit_message": str(manifest.get("commit_message") or ""),
-        "full_diff_text": str(manifest.get("full_diff_text") or manifest.get("diff_text") or ""),
+        "full_diff_text": extract_manifest_diff_text(manifest),
         "total_findings": int(aggregated.get("total_findings") or 0),
         "wall_clock_sec": metrics["wall_clock_sec"],
         "specialist_feedback": _extract_accepted_specialist_feedback(raw_results, aggregated),

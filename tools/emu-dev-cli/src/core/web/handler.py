@@ -23,6 +23,7 @@ import logging
 from typing import Any
 import urllib.parse
 
+from core.web.preview_sandbox import SANDBOX_CSP_POLICY
 from core.web.router import Router, WebRequest
 from core.web.security import (
     RequestRejected,
@@ -38,6 +39,40 @@ CONTENT_TYPE_HTML = "text/html; charset=utf-8"
 CONTENT_TYPE_JS = "application/javascript; charset=utf-8"
 CONTENT_TYPE_CSS = "text/css; charset=utf-8"
 
+NOSNIFF_HEADER_VALUE = "nosniff"
+DEFAULT_HTML_CSP = (
+    "default-src 'self'; "
+    "base-uri 'none'; "
+    "object-src 'none'; "
+    "form-action 'self'; "
+    "script-src 'self' 'unsafe-inline'; "
+    "style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; "
+    "font-src 'self' data:; "
+    "connect-src 'self'; "
+    "frame-src 'self' data: blob:"
+)
+DEFAULT_STATIC_ASSET_CSP = (
+    "default-src 'none'; base-uri 'none'; form-action 'none'; sandbox"
+)
+# Per CSP Level 3, browsers ignore the `sandbox` directive inside `<meta
+# http-equiv="Content-Security-Policy">`, so HTTP preview responses prepend
+# `sandbox;` here while deriving the base policy from `SANDBOX_CSP_POLICY`.
+# Omitting `allow-popups` is intentional: direct preview URL opens stay strictly
+# isolated (rewritten external `target="_blank"` links remain unclickable).
+DEFAULT_PREVIEW_CSP = f"sandbox; {SANDBOX_CSP_POLICY}"
+
+# Sentinel distinguishing "use handler default" from explicit `None` (omit).
+_UNSET: object = object()
+_LEGACY_DEFAULT_TOKEN: str = "default"
+
+
+def _resolve_header_default(value: str | None | object, default: str | None) -> str | None:
+    """Resolves `_UNSET` or legacy `'default'` to `default`; `None` omits header."""
+    if value is _UNSET or value == _LEGACY_DEFAULT_TOKEN:
+        return default
+    return str(value) if value is not None else None
+
 
 class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
     """Shared BaseHTTPRequestHandler with fail-closed security, CORS, JSON helpers, and Router."""
@@ -47,6 +82,10 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
     ui_token: str | None = None
     json_indent: int | None = None
     default_cache_control: str | None = "no-store"
+    default_content_security_policy: str | None = None
+    default_html_csp: str | None = DEFAULT_HTML_CSP
+    default_static_asset_csp: str | None = DEFAULT_STATIC_ASSET_CSP
+    default_preview_csp: str | None = DEFAULT_PREVIEW_CSP
     unknown_route_as_json: bool = True
 
     def log_message(self, fmt: str, *args: Any) -> None:
@@ -91,16 +130,27 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
         content_type: str,
         status: int = int(HTTPStatus.OK),
         *,
-        cache_control: str | None = "default",
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
     ) -> None:
-        """Writes `content` with `Referrer-Policy: no-referrer` and BrokenPipe protection."""
-        effective_cache = (
-            self.default_cache_control if cache_control == "default" else cache_control
+        """Writes `content` with `nosniff`, `Referrer-Policy`, optional CSP, and BrokenPipe guard.
+
+        Passing `None` for `cache_control` or `content_security_policy` omits the
+        corresponding header; omitting the argument uses the handler default.
+        """
+        effective_cache = _resolve_header_default(
+            cache_control, self.default_cache_control
+        )
+        effective_csp = _resolve_header_default(
+            content_security_policy, self.default_content_security_policy
         )
         try:
             self.send_response(int(status))
             self.send_header("Content-Type", content_type)
+            self.send_header("X-Content-Type-Options", NOSNIFF_HEADER_VALUE)
             self.send_header("Referrer-Policy", "no-referrer")
+            if effective_csp:
+                self.send_header("Content-Security-Policy", effective_csp)
             if effective_cache:
                 self.send_header("Cache-Control", effective_cache)
             self._send_cors_headers()
@@ -112,6 +162,29 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
 
     _send_raw_bytes = send_raw_bytes
 
+    def _send_text_asset(
+        self,
+        body: str | bytes,
+        content_type: str,
+        default_csp: str | None,
+        status: int,
+        *,
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
+    ) -> None:
+        """Encodes `body` as UTF-8 and sends it with `nosniff` and resolved CSP."""
+        raw = body.encode("utf-8") if isinstance(body, str) else body
+        effective_csp = _resolve_header_default(
+            content_security_policy, default_csp
+        )
+        self.send_raw_bytes(
+            raw,
+            content_type,
+            status=status,
+            cache_control=cache_control,
+            content_security_policy=effective_csp,
+        )
+
     def send_json(self, payload: Any, status: int = int(HTTPStatus.OK)) -> None:
         """Serializes `payload` as UTF-8 JSON and sends it with `status`."""
         body = json.dumps(payload, indent=self.json_indent).encode("utf-8")
@@ -119,32 +192,82 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
 
     _send_json = send_json
 
-    def send_html(self, html: str | bytes, status: int = int(HTTPStatus.OK)) -> None:
-        """Sends an HTML response body encoded as UTF-8."""
-        raw = html.encode("utf-8") if isinstance(html, str) else html
-        self.send_raw_bytes(raw, CONTENT_TYPE_HTML, status=status)
+    def send_html(
+        self,
+        html: str | bytes,
+        status: int = int(HTTPStatus.OK),
+        *,
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
+    ) -> None:
+        """Sends an HTML shell response encoded as UTF-8 with `nosniff` and CSP."""
+        self._send_text_asset(
+            html,
+            CONTENT_TYPE_HTML,
+            self.default_html_csp,
+            status,
+            cache_control=cache_control,
+            content_security_policy=content_security_policy,
+        )
+
+    def send_preview_html(
+        self,
+        html: str | bytes,
+        status: int = int(HTTPStatus.OK),
+        *,
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
+    ) -> None:
+        """Sends a sandboxed preview HTML response with zero-script/zero-popup CSP.
+
+        By default `DEFAULT_PREVIEW_CSP` includes bare `sandbox;` (without
+        `allow-popups`), keeping direct URL opens completely isolated and leaving
+        rewritten external `target="_blank"` links intentionally unclickable.
+        """
+        self._send_text_asset(
+            html,
+            CONTENT_TYPE_HTML,
+            self.default_preview_csp,
+            status,
+            cache_control=cache_control,
+            content_security_policy=content_security_policy,
+        )
 
     def send_javascript(
         self,
         script: str | bytes,
         status: int = int(HTTPStatus.OK),
         *,
-        cache_control: str | None = "default",
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
     ) -> None:
-        """Sends a JavaScript response body encoded as UTF-8."""
-        raw = script.encode("utf-8") if isinstance(script, str) else script
-        self.send_raw_bytes(raw, CONTENT_TYPE_JS, status=status, cache_control=cache_control)
+        """Sends a JavaScript response encoded as UTF-8 with `nosniff` and CSP."""
+        self._send_text_asset(
+            script,
+            CONTENT_TYPE_JS,
+            self.default_static_asset_csp,
+            status,
+            cache_control=cache_control,
+            content_security_policy=content_security_policy,
+        )
 
     def send_css(
         self,
         stylesheet: str | bytes,
         status: int = int(HTTPStatus.OK),
         *,
-        cache_control: str | None = "default",
+        cache_control: str | None | object = _UNSET,
+        content_security_policy: str | None | object = _UNSET,
     ) -> None:
-        """Sends a CSS stylesheet response body encoded as UTF-8."""
-        raw = stylesheet.encode("utf-8") if isinstance(stylesheet, str) else stylesheet
-        self.send_raw_bytes(raw, CONTENT_TYPE_CSS, status=status, cache_control=cache_control)
+        """Sends a CSS stylesheet response encoded as UTF-8 with `nosniff` and CSP."""
+        self._send_text_asset(
+            stylesheet,
+            CONTENT_TYPE_CSS,
+            self.default_static_asset_csp,
+            status,
+            cache_control=cache_control,
+            content_security_policy=content_security_policy,
+        )
 
     def read_json_body(self) -> dict[str, Any]:
         """Reads and validates a UTF-8 JSON object request body."""
@@ -234,5 +357,9 @@ __all__ = [
     "CONTENT_TYPE_HTML",
     "CONTENT_TYPE_JS",
     "CONTENT_TYPE_JSON",
+    "DEFAULT_HTML_CSP",
+    "DEFAULT_PREVIEW_CSP",
+    "DEFAULT_STATIC_ASSET_CSP",
     "JsonRequestHandler",
+    "NOSNIFF_HEADER_VALUE",
 ]

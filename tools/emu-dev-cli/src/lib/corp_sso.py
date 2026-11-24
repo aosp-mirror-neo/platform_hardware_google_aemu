@@ -26,7 +26,6 @@ import http.cookiejar
 import json
 import os
 import platform
-import re
 import selectors
 import shutil
 import socket
@@ -59,6 +58,8 @@ DEFAULT_USER_AGENT = "emu-dev-cli-screencast/1.0"
 
 CORP_NO_PROXY_DOMAINS: tuple[str, ...] = (
     "screencast.googleplex.com",
+    "screenshot.googleplex.com",
+    "api-dot-screenshot.googleplex.com",
     "googleplex.com",
     ".googleplex.com",
     "corp.google.com",
@@ -106,54 +107,19 @@ SKIP_RAW_HTTP_HEADER_KEYS: frozenset[str] = frozenset(
     {"content-length", "connection", "host", "user-agent", "cookie"}
 )
 
-
-def redact_sensitive_text(text: str) -> str:
-    """Scrubs upload tokens, cookies, auth headers, and XSRF secrets from diagnostics."""
-    if not text:
-        return ""
-    scrubbed = re.sub(
-        r"/_ah/upload/[^/?#\s\"']+", "/_ah/upload/<redacted-token>", text
-    )
-    scrubbed = re.sub(
-        r"(?i)(upload_id|access_token|auth_token)=[^&#\s\"']+",
-        r"\1=<redacted>",
-        scrubbed,
-    )
-    scrubbed = re.sub(
-        r"(?i)Authorization\s*:\s*(?:[A-Za-z]+\s+)?[^\s|;&\"']+",
-        "Authorization: <redacted>",
-        scrubbed,
-    )
-    scrubbed = re.sub(
-        r"(?i)(X-XSRF-Token|X-CSRFToken)\s*:\s*[^|;&\s\"']+",
-        r"\1: <redacted>",
-        scrubbed,
-    )
-    scrubbed = re.sub(
-        r"(?i)((?:__Secure-|__Host-)[A-Za-z0-9_.-]+|[A-Z0-9_]*SID|SSO|GSSO|upxsrf|[A-Za-z0-9_-]*token)=[^|;&\s\"']+",
-        r"\1=<redacted>",
-        scrubbed,
-    )
-    return scrubbed
-
-
-def get_platform_auth_hint(system_name: str | None = None) -> str:
-    """Returns OS-specific installation and authentication guidance for `gosso`."""
-    sys_lower = (system_name or platform.system()).lower()
-    if sys_lower == "darwin":
-        return (
-            "On gMac: install gosso via `sudo mule install gosso` and refresh "
-            "BeyondCorp credentials via `gcert` or `uplink-helper login`."
-        )
-    if sys_lower == "windows":
-        return (
-            "On gWindows: install gosso via `googet install gosso` "
-            "(C:\\Program Files\\Google\\gosso\\gosso.exe) and refresh SSO via `gcert`."
-        )
-    return (
-        "On gLinux: ensure `/google/bin/releases/gosso/gosso` is accessible "
-        "(or run `sudo apt install gosso`) and refresh SSO via `gcert`."
-    )
+from lib.corp_sso_helpers import (  # noqa: F401
+    DEFAULT_MAX_ERROR_SNIPPET_CHARS,
+    SSO_INTERCEPT_MARKERS,
+    XSRF_COOKIE_NAMES,
+    XSSI_PREFIX,
+    apply_xsrf_headers,
+    build_media_dry_run_payload,
+    get_platform_auth_hint,
+    is_sso_intercept,
+    parse_corp_json_object,
+    redact_sensitive_text,
+    summarize_gosso_failures,
+)
 
 
 def _is_usable_binary(path: str | None) -> bool:
@@ -167,9 +133,10 @@ def _is_usable_binary(path: str | None) -> bool:
 
 def find_gosso_binary() -> str | None:
     """Locates the `gosso` CLI binary across gLinux, gMac, and gWindows."""
-    override = os.environ.get("SCREENCAST_GOSSO_BIN", "").strip()
-    if _is_usable_binary(override):
-        return override
+    for env_key in ("CORP_SSO_GOSSO_BIN", "SNIPIT_GOSSO_BIN", "SCREENCAST_GOSSO_BIN"):
+        override = os.environ.get(env_key, "").strip()
+        if _is_usable_binary(override):
+            return override
 
     for binary_name in ("gosso", "gosso.exe"):
         found = shutil.which(binary_name)

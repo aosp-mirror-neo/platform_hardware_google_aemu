@@ -340,7 +340,7 @@ fn test_long_host_specs_are_cut_to_the_box_width() {
         render_header_section(
             &mut buf,
             &DashboardInput {
-                host_stats: &crate::initial_host_stats(),
+                host_stats: &crate::host::HostStats::initial(),
                 guest_results: &HashMap::new(),
                 prev_stats: &mut HashMap::new(),
                 iter_count: 1,
@@ -388,7 +388,7 @@ fn test_ui_row_helpers_and_progress_bar() {
 
 #[test]
 fn test_placeholder_no_alert_and_ansi_and_alert_badge_preserved() {
-    let mut stats = crate::initial_host_stats();
+    let mut stats = crate::host::HostStats::initial();
     stats.ram_percent = 95.0;
     stats.ram_used_gb = 30.4;
     stats.ram_total_gb = 32.0;
@@ -446,7 +446,7 @@ fn test_placeholder_no_alert_and_ansi_and_alert_badge_preserved() {
 
 #[test]
 fn test_guest_adjusted_cpu_trend_arrow_updates_across_frames() {
-    let stats = crate::initial_host_stats();
+    let stats = crate::host::HostStats::initial();
     let mut prev_stats = HashMap::new();
     let online_indicator_until = HashMap::new();
 
@@ -505,7 +505,7 @@ fn test_guest_adjusted_cpu_trend_arrow_updates_across_frames() {
 
 #[test]
 fn test_ui_placeholder_color_qemu_ram_blue_and_offline_errs_na() {
-    let mut stats = crate::initial_host_stats();
+    let mut stats = crate::host::HostStats::initial();
     stats.battery_str = "N/A".to_string();
     stats.emulators = vec![EmulatorProcess {
         pid: 100,
@@ -567,7 +567,7 @@ fn test_ui_placeholder_color_qemu_ram_blue_and_offline_errs_na() {
 
 #[test]
 fn test_timed_out_host_and_guest_rows_show_timeout_without_trend() {
-    let mut stats = crate::initial_host_stats();
+    let mut stats = crate::host::HostStats::initial();
     stats.cpu_usage = 42.0;
     let mut guest = GuestUiStats {
         model: "Pixel 6".to_string(),
@@ -610,7 +610,7 @@ fn test_timed_out_host_and_guest_rows_show_timeout_without_trend() {
 
 #[test]
 fn test_physical_and_disconnected_cards_omit_absent_qemu_and_replacement_netsim() {
-    let mut stats = crate::initial_host_stats();
+    let mut stats = crate::host::HostStats::initial();
     stats.emulators = vec![EmulatorProcess {
         pid: 999,
         port: Some(5554),
@@ -687,7 +687,7 @@ fn test_display_os_name_and_gpu_fallback_text() {
     assert_eq!(display_os_name("Darwin"), "macOS");
     assert_eq!(display_os_name("Linux"), "Linux");
 
-    let mut stats = crate::initial_host_stats();
+    let mut stats = crate::host::HostStats::initial();
     stats.gpu_percent = None;
     stats.gpu_memory_mb = None;
     let mut prev_stats = HashMap::new();

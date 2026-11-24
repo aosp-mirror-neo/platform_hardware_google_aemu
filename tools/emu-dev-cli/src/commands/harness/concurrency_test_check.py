@@ -37,8 +37,8 @@ from commands.harness.constants import (
     GIT_COMMIT_SEGMENT_PATTERN,
     HELP_FLAG_PATTERN,
 )
-from commands.harness.shell_segments import find_command_segment
 from commands.harness.upload_guardrails import resolve_command_repo_dir
+from core.shell_segments import find_command_segment
 
 WARNING_HEADER = "[AEMU Harness Concurrency-Test Check]"
 GOLDFISH_REPO_PARTS: Tuple[str, ...] = ("hardware", "generic", "goldfish")

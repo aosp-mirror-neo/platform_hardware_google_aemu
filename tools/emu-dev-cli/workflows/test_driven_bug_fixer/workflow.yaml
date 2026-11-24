@@ -1,9 +1,9 @@
 # Test-Driven Bug Fixer Workflow (YAML)
 # Orchestrates test-driven bug fixing across emu-main-dev and emu-main-next:
 # 1) bug-to-markdown: Extract Buganizer issue context
-# 2) create-test: Author test exposing bug (compile check only; test verification TODO)
+# 2) create-test: Author test exposing bug (compile + optional RED check)
 # 3) commit-test: Commit test code via create-commit sub-workflow
-# 4) apply-fix: Implement fix for bug (compile check only; test verification TODO)
+# 4) apply-fix: Implement fix for bug (compile + optional GREEN check)
 # 5) commit-fix: Commit fix code via create-commit sub-workflow
 # 6) summary: Provide completion summary
 
@@ -22,14 +22,22 @@ args:
     help: "Optional override for compilation command (defaults to auto-detected build command)"
     required: false
     default: ""
+  - name: test-cmd
+    help: "Optional single-line test command for RED/GREEN verification (e.g. `bazel test --test_output=errors //pkg:target` or `python3 -m unittest ...`)"
+    required: false
+    default: ""
 
 init:
   repo-root:
-    cmd: "python3 {workflow_dir}/detect_env.py --target repo-root --cwd {repo}"
+    cmd: "python3 {workflow_dir}/detect_env.py --target=repo-root --cwd={repo}"
   compile-cmd:
-    cmd: "python3 {workflow_dir}/detect_env.py --target compile-cmd --cwd {repo} --compile-cmd-override {compile-cmd-override}"
+    cmd: "python3 {workflow_dir}/detect_env.py --target=compile-cmd --cwd={repo} --compile-cmd-override={compile-cmd-override}"
   repo-dir:
-    cmd: "python3 {workflow_dir}/detect_env.py --target repo-dir --cwd {repo}"
+    cmd: "python3 {workflow_dir}/detect_env.py --target=repo-dir --cwd={repo}"
+  test-target-file:
+    cmd: "python3 {workflow_dir}/detect_env.py --target=test-target-file --cache-dir={cache-dir} --state-id={state_id} --test-cmd={test-cmd}"
+  red-verdict-file: "{cache-dir}/red_verdict_{state_id}.json"
+  green-verdict-file: "{cache-dir}/green_verdict_{state_id}.json"
 
 steps:
   # Step 0: Extract bug context into markdown
@@ -43,22 +51,22 @@ steps:
       outputs:
         bug-markdown-file: bug-markdown-file
 
-  # Step 1: Create a test exposing the bug
-  # TODO: Add test execution verification to verify the test fails against unfixed code.
+  # Step 1: Create a test exposing the bug (compile + RED verification when test-cmd is configured)
   - step: 1
     name: create-test
-    description: Author a test reproducing the problem that compiles but fails against unfixed code
+    description: Author a test reproducing the problem that compiles and fails with an assertion error against unfixed code
     prompt: |
       Bug details and analysis are available in '{bug-markdown-file}'.
       Please create a unit or integration test in the repository at '{repo-dir}' that reproduces the reported problem.
-      The test should fail against the current unfixed codebase.
+      The test should fail with an assertion failure against the current unfixed codebase.
       Ensure your test code compiles cleanly without build errors.
-    verifier_cmd: 'python3 {workflow_dir}/verify_compile.py --cwd {repo-root} --cmd "{compile-cmd}" --phase test'
+      If `--test-cmd` was not passed at init, write the single-line test command to '{test-target-file}' (for Bazel, include `--test_output=errors`; `--nocache_test_results` is injected automatically and flake-masking flags are rejected) to enforce automated RED/GREEN verification.
+    verifier_cmd: 'python3 {workflow_dir}/verify_compile.py --cwd={repo-root} --cmd={compile-cmd} --phase test --test-cmd={test-cmd} --test-target-file={test-target-file} --verdict-out={red-verdict-file}'
     error_prompt: |
-      Compilation failed during test authoring verification (attempt {retries} of {max_retries}):
+      Verification failed during test authoring RED check (attempt {retries} of {max_retries}):
       {verifier_error}
 
-      Please fix the compilation errors in your test code.
+      Fix any compilation errors, flake-masking flags, or test harness errors, and ensure the test fails on an assertion against the unfixed code.
 
   # Step 2: Commit the test code
   - step: 2
@@ -69,21 +77,20 @@ steps:
       args:
         repo: "{repo-dir}"
 
-  # Step 3: Implement fix for the bug
-  # TODO: Add test execution verification to verify the test passes against fixed code.
+  # Step 3: Implement fix for the bug (compile + GREEN verification when test-cmd is configured)
   - step: 3
     name: apply-fix
     description: Implement the fix using the proposed solution from the markdown document
     prompt: |
       The test commit has been created.
       Now, review '{bug-markdown-file}' and implement the fix for the bug in '{repo-dir}' (using any proposed fix if available).
-      Ensure the fix resolves the problem and production code compiles cleanly without build errors.
-    verifier_cmd: 'python3 {workflow_dir}/verify_compile.py --cwd {repo-root} --cmd "{compile-cmd}" --phase fix'
+      Ensure the fix resolves the problem, compiles cleanly without build errors, and passes the RED/GREEN test command recorded in '{test-target-file}' (when configured).
+    verifier_cmd: 'python3 {workflow_dir}/verify_compile.py --cwd={repo-root} --cmd={compile-cmd} --phase fix --test-cmd={test-cmd} --test-target-file={test-target-file} --verdict-out={green-verdict-file} --prior-verdict={red-verdict-file}'
     error_prompt: |
-      Compilation failed during bug fix verification (attempt {retries} of {max_retries}):
+      Verification failed during bug fix GREEN check (attempt {retries} of {max_retries}):
       {verifier_error}
 
-      Please fix the compilation errors in your code.
+      Fix any compilation errors or failing test assertions so the test passes cleanly without caching or retry flags.
 
   # Step 4: Commit the bug fix
   - step: 4

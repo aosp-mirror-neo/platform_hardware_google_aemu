@@ -25,387 +25,265 @@ Implements the 3-stage architecture validated on the 13-week Gerrit review bench
   - Stage 2 Refutation Verifier (`build_refutation_verifier_prompt`, `apply_verifier_decisions`):
     verifies candidate `blocking` findings against enclosing source context before they can block
     a Gerrit upload.
+
+Delegates schema/pre-image verification to `review_gate_schema`, `stage_funnel`
+and telemetry contracts to `review_gate_metrics`, unified diff slicing and span
+counting to `review_gate_diff`, Stage 1->2 normalization and verifier execution
+to `review_gate_verifier`, and diff-bounded payload rendering to
+`review_aggregation`.
 """
 
 from __future__ import annotations
 
-import ast
-import json
+from collections.abc import Mapping
 import os
-from pathlib import Path, PurePosixPath
-import re
-from typing import Any
+from pathlib import Path
+from typing import Any, Final
 
+from commands.harness.review_gate_diff import (
+    count_code_lines_changed,
+    extract_diff_spans_map,
+    extract_manifest_diff_text,
+    filter_unified_diff_to_lines,
+    incremental_changed_lines,
+)
+from commands.harness.review_gate_schema import (
+    BLOCKING_CAPABLE_CATEGORIES as BLOCKING_CAPABLE_CATEGORIES,
+    BLOCKING_CAPABLE_SPECIALISTS as BLOCKING_CAPABLE_SPECIALISTS,
+    CODE_REVIEW_EXTENSIONS as CODE_REVIEW_EXTENSIONS,
+    NEAR_HUNK_SNAP_DISTANCE as NEAR_HUNK_SNAP_DISTANCE,
+    SEVERITY_RANK as SEVERITY_RANK,
+    VERIFIER_SCHEMA as VERIFIER_SCHEMA,
+    normalize_line_map,
+    normalize_repo_rel_path,
+)
+from commands.harness.review_gate_verifier import (
+    MAX_VERIFIER_CANDIDATES as MAX_VERIFIER_CANDIDATES,
+    apply_verifier_decisions as apply_verifier_decisions,
+    apply_verifier_to_specialist_outputs as apply_verifier_to_specialist_outputs,
+    build_refutation_verifier_prompt as build_refutation_verifier_prompt,
+    collect_blocking_candidates as collect_blocking_candidates,
+    normalize_stage1_outputs as normalize_stage1_outputs,
+)
 from commands.harness.review_targets import parse_unified_diff_hunk_entries
+from lib.commit_dialect_inputs import (
+    expand_repo_path,
+    first_repo_path,
+    normalize_optional_dialect,
+    optional_nonblank_str,
+    resolve_dialect_input,
+    select_target_repo_path,
+)
+from lib.commit_dialects import (
+    CommitDialect,
+    DEFAULT_COMMIT_DIALECT,
+    DialectSpec,
+    audit_commit_message,
+)
+from lib.commit_file_provider import CommitFileProvider
+from lib.formal.stage0_tree_checks import (
+    BAZEL_SYNTAX_ERROR_CODE,
+    append_companion_headers,
+    check_bazel_file_stage0,
+    check_cpp_file_stage0,
+    read_repo_file_text,
+    require_commit_sha,
+)
+from lib.formal.stage0_tree_checks_candidates import (
+    IndexedBlockingCandidate as IndexedBlockingCandidate,
+    index_blocking_candidates as index_blocking_candidates,
+    index_specialist_output_candidates as index_specialist_output_candidates,
+)
 
 CONTEXT_WINDOW_RADIUS: int = 45
 MAX_ENCLOSING_CHARS_PER_FILE: int = 12000
 MAX_ENCLOSING_TOTAL_CHARS: int = 48000
-MAX_VERIFIER_CANDIDATES: int = 12
-NEAR_HUNK_SNAP_DISTANCE: int = 8
 LITE_SWARM_MAX_CODE_LINES: int = 30
 
-CODE_REVIEW_EXTENSIONS: frozenset[str] = frozenset({
-    ".c",
-    ".cc",
-    ".cpp",
-    ".cxx",
-    ".h",
-    ".hh",
-    ".hpp",
-    ".hxx",
-    ".py",
-    ".kt",
-    ".kts",
-    ".java",
-    ".rs",
-    ".go",
-    ".js",
-    ".ts",
-    ".tsx",
-    ".jsx",
-    ".sh",
-    ".bash",
-    ".mm",
-    ".m",
-    ".proto",
+_STAGE0_BLOCKING_COMMIT_CODES: Final[frozenset[str]] = frozenset({
+    "FORBIDDEN_TRAILER",
+    "FORBIDDEN_COLON_TRAILER",
+    "BANNED_CODENAME",
 })
 
-BLOCKING_CAPABLE_SPECIALISTS: frozenset[str] = frozenset({
-    "stage0-deterministic",
-    "concurrency-and-safety-auditor",
-    "unicode-and-platform-auditor",
-    "control-flow-auditor",
-})
 
-BLOCKING_CAPABLE_CATEGORIES: frozenset[str] = frozenset({
-    "concurrency",
-    "unicode",
-    "logic",
-    "contracts",
-    "build",
-})
+def resolve_manifest_commit_dialect(
+    target_manifest: Mapping[str, Any],
+    repo_dir: str | Path = ".",
+) -> DialectSpec:
+    """Resolves the target's `DialectSpec` from manifest metadata and repo path.
 
-SEVERITY_RANK: dict[str, int] = {
-    "blocking": 0,
-    "warning": 1,
-    "nit": 2,
-}
+    Precedence: explicit `commit_dialect` or `dialect` (blank strings are
+    ignored), `project_name` (or `project` unless bare local `git_commit` folder
+    basename), `rel_path`, `repo_dir` (remote `gerrit_cl` targets ignore
+    relative current-dir `repo_dir` fallbacks to avoid leaking shell CWD), then
+    `DEFAULT_COMMIT_DIALECT`.
 
-VERIFIER_SCHEMA: dict[str, Any] = {
-    "type": "OBJECT",
-    "properties": {
-        "decisions": {
-            "type": "ARRAY",
-            "items": {
-                "type": "OBJECT",
-                "properties": {
-                    "candidate_index": {"type": "INTEGER"},
-                    "action": {
-                        "type": "STRING",
-                        "enum": ["keep_blocking", "downgrade_warning", "drop"],
-                    },
-                    "reason": {"type": "STRING"},
-                },
-                "required": ["candidate_index", "action", "reason"],
-            },
-        },
-    },
-    "required": ["decisions"],
-}
+    Raises:
+        TypeError: If an explicit `commit_dialect`/`dialect` has an invalid type.
+        ValueError: If an explicit dialect string is unknown, or if a consulted
+            repository path cannot be expanded or resolved.
+    """
+    explicit_dialect = next(
+        (
+            norm
+            for key in ("commit_dialect", "dialect")
+            if (norm := normalize_optional_dialect(target_manifest.get(key)))
+            is not None
+        ),
+        None,
+    )
+    project_name = optional_nonblank_str(target_manifest.get("project_name"))
+    if project_name is None:
+        raw_proj = optional_nonblank_str(target_manifest.get("project"))
+        # `fetch_git_commit_target` stores bare folder basename in `project`.
+        if raw_proj is not None and (
+            target_manifest.get("target_type") != "git_commit" or "/" in raw_proj
+        ):
+            project_name = raw_proj
 
-_FORBIDDEN_TAG_RE: re.Pattern[str] = re.compile(
-    r"^\s*(?:CONV|TAG)\s*=", re.IGNORECASE | re.MULTILINE
-)
-_BUG_FOOTER_RE: re.Pattern[str] = re.compile(
-    r"^\s*Bug:\s*\S+", re.IGNORECASE | re.MULTILINE
-)
-_TEST_FOOTER_RE: re.Pattern[str] = re.compile(
-    r"^\s*Test:\s*\S+", re.IGNORECASE | re.MULTILINE
-)
-_RAW_FSTREAM_RE: re.Pattern[str] = re.compile(
-    r"\bstd::(?:i|o)?fstream\b"
-)
-_GOLDFISH_INCLUDE_RE: re.Pattern[str] = re.compile(
-    r'^\s*#\s*include\s*"(goldfish/[^"]+)"'
-)
-_GOLDFISH_CALL_RE: re.Pattern[str] = re.compile(
-    r"\b(goldfish_[a-z0-9_]+)\s*\("
-)
-_REFERENCED_TYPES_RE: re.Pattern[str] = re.compile(
-    r"<([A-Z][A-Za-z0-9_]+)>"
-)
+    # Never leak the caller's shell CWD onto remote `gerrit_cl` manifests
+    # when no explicit repository directory was provided.
+    repo_root = select_target_repo_path(
+        target_manifest.get("repo_dir"),
+        repo_dir,
+        isolate_cwd=(target_manifest.get("target_type") == "gerrit_cl"),
+    )
+
+    spec, _ = resolve_dialect_input(
+        explicit_dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=target_manifest.get("rel_path"),
+    )
+    return spec
 
 
-def _resolve_repo_file(repo_root: Path, rel_path: str) -> Path | None:
-    """Resolves `rel_path` against `repo_root`, stripping repo-mount prefixes when needed."""
-    direct = repo_root / rel_path
-    if direct.is_file():
-        return direct
-    for prefix in ("hardware/generic/goldfish/", "hardware/google/aemu/"):
-        if rel_path.startswith(prefix):
-            stripped = repo_root / rel_path[len(prefix) :]
-            if stripped.is_file():
-                return stripped
-        else:
-            prefixed = repo_root / prefix / rel_path
-            if prefixed.is_file():
-                return prefixed
-    return None
+def _resolve_manifest_repo_root(
+    target_manifest: Mapping[str, Any],
+    repo_dir: str | Path = ".",
+) -> Path:
+    """Resolves effective local repo root (`manifest.repo_dir`, `repo_dir`, or `.`)."""
+    cand = first_repo_path(target_manifest.get("repo_dir"), repo_dir) or "."
+    return expand_repo_path(cand, resolve=True)
 
 
-def _resolve_goldfish_root(repo_root: Path) -> Path | None:
-    """Returns the goldfish root directory if available under or at `repo_root`."""
-    if (repo_root / "emulator").is_dir():
-        return repo_root
-    nested = repo_root / "hardware/generic/goldfish"
-    if (nested / "emulator").is_dir():
-        return nested
-    return None
+def _resolve_provider_commit_sha(
+    target_manifest: Mapping[str, Any],
+    commit_file_provider: CommitFileProvider | None,
+    commit_sha: str | None,
+) -> str | None:
+    """Resolves `commit_sha` for `CommitFileProvider` calls; `None` on disk."""
+    if commit_file_provider is None:
+        return require_commit_sha(None, commit_sha)
+    raw_sha = (
+        commit_sha
+        if commit_sha is not None
+        else (
+            target_manifest.get("commit_sha")
+            or target_manifest.get("current_revision")
+        )
+    )
+    return require_commit_sha(commit_file_provider, raw_sha)
 
 
-def _check_commit_message_stage0(commit_message: str) -> list[dict[str, Any]]:
-    """Checks `commit_message` for forbidden tracking tags and missing footers."""
+def _check_commit_message_stage0(
+    commit_message: str,
+    *,
+    dialect: CommitDialect | DialectSpec | str = DEFAULT_COMMIT_DIALECT,
+) -> list[dict[str, Any]]:
+    """Checks `commit_message` via `lib.commit_dialects`.
+
+    Blank/whitespace string `dialect` values fall back to `DEFAULT_COMMIT_DIALECT`.
+    """
     if not commit_message.strip():
         return []
-    findings: list[dict[str, Any]] = []
-    if _FORBIDDEN_TAG_RE.search(commit_message):
-        findings.append({
+    spec, _ = resolve_dialect_input(dialect)
+    result = audit_commit_message(
+        commit_message,
+        dialect=spec,
+        check_imperative=False,
+    )
+    return [
+        {
             "file": "COMMIT_MSG",
-            "line": 1,
-            "severity": "blocking",
-            "category": "commit",
-            "message": (
-                "Commit message contains forbidden tracking tag (`CONV=` or `TAG=`), "
-                "which violates the repository commit policy."
+            "line": issue.line or 1,
+            "severity": (
+                "blocking"
+                if issue.code in _STAGE0_BLOCKING_COMMIT_CODES
+                else "warning"
             ),
-            "suggested_fix": "Remove `CONV=` and `TAG=` lines from the commit message.",
-        })
-    if not _BUG_FOOTER_RE.search(commit_message) or not _TEST_FOOTER_RE.search(commit_message):
-        findings.append({
-            "file": "COMMIT_MSG",
-            "line": 1,
-            "severity": "warning",
             "category": "commit",
-            "message": "Commit message is missing required `Bug:` or `Test:` footer.",
-            "suggested_fix": "Add `Bug: <id|N/A>` and `Test: <command>` footers.",
-        })
-    return findings
-
-
-def _check_bazel_file_stage0(
-    file_path: str,
-    entries: list[tuple[int, str]],
-    repo_root: Path,
-) -> list[dict[str, Any]]:
-    """Checks a modified `BUILD.bazel`/`BUILD` file for manifest rules, syntax, and missing inputs."""
-    findings: list[dict[str, Any]] = []
-    added_entries = [(ln, txt[1:]) for ln, txt in entries if txt.startswith("+")]
-    for ln, text in added_entries:
-        if re.search(r"^\s*cc_binary\s*\(", text) and "emulator/" in file_path:
-            hunk_blob = "\n".join(t for _, t in entries)
-            if "linkshared" not in hunk_blob and "cc_binary_with_manifest" not in hunk_blob:
-                findings.append({
-                    "file": file_path,
-                    "line": ln,
-                    "severity": "blocking",
-                    "category": "build",
-                    "message": (
-                        "Executable C++ binary uses raw `cc_binary` instead of "
-                        "`cc_binary_with_manifest`, omitting the Windows UTF-8 activeCodePage "
-                        "manifest (b/572839247)."
-                    ),
-                    "suggested_fix": (
-                        'Load and use `cc_binary_with_manifest` from '
-                        '`//emulator/tools:cc_binary_with_manifest.bzl`.'
-                    ),
-                })
-
-    full_path = _resolve_repo_file(repo_root, file_path)
-    if full_path is None:
-        return findings
-    try:
-        content = full_path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return findings
-
-    default_ln = added_entries[0][0] if added_entries else (entries[0][0] if entries else 1)
-    try:
-        tree = ast.parse(content, filename=file_path)
-    except SyntaxError as exc:
-        err_ln = exc.lineno or default_ln
-        findings.append({
-            "file": file_path,
-            "line": err_ln,
-            "severity": "blocking",
-            "category": "build",
-            "message": (
-                f"`{file_path}` contains a Starlark syntax error at line {err_ln} "
-                f"({exc.msg}), breaking `bazel build`/`bazel test`."
-            ),
-            "suggested_fix": "Fix the unbalanced brackets, quotes, or commas in BUILD.bazel.",
-        })
-        return findings
-
-    build_dir = full_path.parent
-    changed_line_nums = {ln for ln, _ in entries}
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.keyword) or node.arg not in {"srcs", "hdrs", "textual_hdrs"}:
-            continue
-        if not isinstance(node.value, ast.List):
-            continue
-        for elt in node.value.elts:
-            if not isinstance(elt, ast.Constant) or not isinstance(elt.value, str):
-                continue
-            src_name = elt.value
-            if src_name.startswith((":", "//", "@")) or "/" in src_name:
-                continue
-            if not (build_dir / src_name).exists():
-                target_ln = elt.lineno if elt.lineno in changed_line_nums else default_ln
-                findings.append({
-                    "file": file_path,
-                    "line": target_ln,
-                    "severity": "blocking",
-                    "category": "build",
-                    "message": (
-                        f"`{file_path}` references `{src_name}` in `{node.arg}`, "
-                        f"but `{src_name}` does not exist in `{build_dir.name}/`."
-                    ),
-                    "suggested_fix": (
-                        f"Remove `{src_name}` from `{node.arg}`, add the missing file, "
-                        "or replace it with the target's dependency label."
-                    ),
-                })
-    return findings
-
-
-def _check_cpp_file_stage0(
-    file_path: str,
-    entries: list[tuple[int, str]],
-    repo_root: Path,
-) -> list[dict[str, Any]]:
-    """Checks modified C/C++ lines for raw `std::fstream`, missing headers, and undeclared symbols."""
-    findings: list[dict[str, Any]] = []
-    added_entries = [(ln, txt[1:]) for ln, txt in entries if txt.startswith("+")]
-    is_test = file_path.endswith(("_test.cc", "_test.cpp", "_unittest.cc"))
-    if not is_test:
-        for ln, text in added_entries:
-            stripped = text.lstrip()
-            if stripped.startswith(("//", "/*", "*")):
-                continue
-            if _RAW_FSTREAM_RE.search(text):
-                findings.append({
-                    "file": file_path,
-                    "line": ln,
-                    "severity": "blocking",
-                    "category": "unicode",
-                    "message": (
-                        "Direct use of `std::ifstream`/`std::ofstream`/`std::fstream` fails on "
-                        "Windows when file paths contain non-ASCII UTF-8 characters."
-                    ),
-                    "suggested_fix": (
-                        "Use `android::base::file` (`//emulator/libs/file`, `goldfish/file/file.h`) "
-                        "or `android_fopen` (`android/utils/file_io.h`)."
-                    ),
-                })
-
-    goldfish_root = _resolve_goldfish_root(repo_root)
-    if goldfish_root is None:
-        return findings
-
-    included_goldfish_Texts: list[str] = []
-    for ln, text in added_entries:
-        inc_match = _GOLDFISH_INCLUDE_RE.match(text)
-        if not inc_match:
-            continue
-        inc_rel = inc_match.group(1)
-        candidates = list(goldfish_root.glob(f"emulator/**/include/{inc_rel}"))
-        if not candidates or all(c.stat().st_size == 0 for c in candidates if c.is_file()):
-            findings.append({
-                "file": file_path,
-                "line": ln,
-                "severity": "blocking",
-                "category": "build",
-                "message": (
-                    f'`#include "{inc_rel}"` references a missing or empty header file, '
-                    "which will fail compilation or provide no declarations."
-                ),
-                "suggested_fix": (
-                    f'Remove `#include "{inc_rel}"` or include the header that declares '
-                    "the required symbols."
-                ),
-            })
-        else:
-            for cand in candidates:
-                if cand.is_file():
-                    included_goldfish_Texts.append(
-                        cand.read_text(encoding="utf-8", errors="replace")
-                    )
-
-    full_path = _resolve_repo_file(repo_root, file_path)
-    full_text = ""
-    if full_path is not None:
-        try:
-            full_text = full_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            full_text = ""
-        for inc_match in re.finditer(
-            r'^\s*#\s*include\s*"(goldfish/[^"]+)"', full_text, re.MULTILINE
-        ):
-            inc_rel = inc_match.group(1)
-            for cand in goldfish_root.glob(f"emulator/**/include/{inc_rel}"):
-                if cand.is_file() and cand.stat().st_size > 0:
-                    included_goldfish_Texts.append(
-                        cand.read_text(encoding="utf-8", errors="replace")
-                    )
-
-    if included_goldfish_Texts:
-        combined_headers = "\n".join(included_goldfish_Texts)
-        for ln, text in added_entries:
-            if text.lstrip().startswith(("//", "/*", "*")):
-                continue
-            for call_match in _GOLDFISH_CALL_RE.finditer(text):
-                fn_name = call_match.group(1)
-                if fn_name not in combined_headers and f" {fn_name}(" not in full_text:
-                    findings.append({
-                        "file": file_path,
-                        "line": ln,
-                        "severity": "blocking",
-                        "category": "contracts",
-                        "message": (
-                            f"`{fn_name}(...)` is called at `{file_path}:{ln}` but is not "
-                            "declared in any included `goldfish/...` header or in this translation unit."
-                        ),
-                        "suggested_fix": (
-                            f"Declare `{fn_name}` in the appropriate header or call the "
-                            "existing API function declared in the included headers."
-                        ),
-                    })
-    return findings
-
-
-def _extract_diff_text(target_manifest: dict[str, Any]) -> str:
-    """Returns the unified diff string from `target_manifest` (`diff_text` or `unified_diff`)."""
-    return str(target_manifest.get("diff_text") or target_manifest.get("unified_diff") or "")
+            "code": issue.code,
+            "message": issue.message,
+            "suggested_fix": issue.remediation,
+        }
+        for issue in result.issues
+    ]
 
 
 def run_deterministic_stage0(
     target_manifest: dict[str, Any],
-    repo_dir: str = ".",
+    repo_dir: str | Path = ".",
+    *,
+    commit_file_provider: CommitFileProvider | None = None,
+    commit_sha: str | None = None,
 ) -> list[dict[str, Any]]:
     """Runs fast, zero-token deterministic checks on the diff and commit message."""
-    effective_repo = str(target_manifest.get("repo_dir") or repo_dir or ".")
-    repo_root = Path(effective_repo).resolve()
+    effective_sha = _resolve_provider_commit_sha(
+        target_manifest, commit_file_provider, commit_sha
+    )
+    repo_root = _resolve_manifest_repo_root(target_manifest, repo_dir)
     commit_msg = str(target_manifest.get("commit_message") or "")
-    diff_text = _extract_diff_text(target_manifest)
-    hunk_entries = parse_unified_diff_hunk_entries(diff_text)
+    commit_spec = resolve_manifest_commit_dialect(target_manifest, repo_dir=repo_dir)
+    diff_text = extract_manifest_diff_text(target_manifest)
+    allowed_map = incremental_changed_lines(target_manifest)
+    if allowed_map is not None:
+        scoped_diff = filter_unified_diff_to_lines(
+            diff_text,
+            allowed_map,
+            removed_lines_by_file=target_manifest.get("removed_lines_by_file"),
+        )
+        hunk_entries = parse_unified_diff_hunk_entries(scoped_diff)
+    else:
+        hunk_entries = parse_unified_diff_hunk_entries(diff_text)
 
-    findings = _check_commit_message_stage0(commit_msg)
+    findings = _check_commit_message_stage0(commit_msg, dialect=commit_spec)
     for file_path, entries in hunk_entries.items():
         if file_path.endswith(("BUILD.bazel", "BUILD")):
-            findings.extend(_check_bazel_file_stage0(file_path, entries, repo_root))
+            bazel_findings = check_bazel_file_stage0(
+                file_path,
+                entries,
+                repo_root,
+                commit_file_provider=commit_file_provider,
+                commit_sha=effective_sha,
+            )
+            if allowed_map is not None:
+                ok_lines = allowed_map.get(
+                    normalize_repo_rel_path(file_path, strip_git_prefix=False),
+                    set(),
+                )
+                bazel_findings = [
+                    f for f in bazel_findings
+                    if f.get("line") in ok_lines
+                    or f.get("code") == BAZEL_SYNTAX_ERROR_CODE
+                ]
+            findings.extend(bazel_findings)
         if file_path.endswith((".cc", ".cpp", ".h", ".hpp", ".c")):
-            findings.extend(_check_cpp_file_stage0(file_path, entries, repo_root))
+            cpp_findings = check_cpp_file_stage0(
+                file_path,
+                entries,
+                repo_root,
+                commit_file_provider=commit_file_provider,
+                commit_sha=effective_sha,
+            )
+            if allowed_map is not None:
+                ok_lines = allowed_map.get(
+                    normalize_repo_rel_path(file_path, strip_git_prefix=False),
+                    set(),
+                )
+                cpp_findings = [f for f in cpp_findings if f.get("line") in ok_lines]
+            findings.extend(cpp_findings)
 
     return [
         {
@@ -438,54 +316,49 @@ def _merge_line_windows(
     return windows
 
 
-def _append_companion_headers(
-    file_path: str,
-    full_path: Path,
-    file_lines: list[str],
-    sections: list[str],
-) -> None:
-    """Appends paired `.h` header and referenced same-directory class headers to `sections`."""
-    if not file_path.endswith((".cc", ".cpp")):
-        return
-    stem = full_path.with_suffix("")
-    for hdr_ext in (".h", ".hpp"):
-        hdr_path = stem.with_suffix(hdr_ext)
-        if hdr_path.is_file():
-            try:
-                hdr_lines = hdr_path.read_text(encoding="utf-8", errors="replace").splitlines()
-                hdr_numbered = [f"   {idx}: {l}" for idx, l in enumerate(hdr_lines[:220], 1)]
-                sections.append(
-                    f"### Paired Header `{hdr_path.name}` (first {min(220, len(hdr_lines))} lines)\n"
-                    + "\n".join(hdr_numbered)
-                )
-            except OSError:
-                pass
-            break
-
-    referenced_types = set(_REFERENCED_TYPES_RE.findall("\n".join(file_lines[:250])))
-    for type_name in sorted(referenced_types)[:3]:
-        snake = re.sub(r"(?<!^)(?=[A-Z])", "_", type_name).lower()
-        cand_hdr = full_path.parent / f"{snake}.h"
-        if cand_hdr.is_file() and cand_hdr.stem != stem.name:
-            try:
-                ch_lines = cand_hdr.read_text(encoding="utf-8", errors="replace").splitlines()
-                ch_numbered = [f"   {idx}: {l}" for idx, l in enumerate(ch_lines[:120], 1)]
-                sections.append(
-                    f"### Referenced Type Header `{cand_hdr.name}`\n" + "\n".join(ch_numbered)
-                )
-            except OSError:
-                pass
-
-
 def build_enclosing_file_context(
     target_manifest: dict[str, Any],
-    repo_dir: str = ".",
+    repo_dir: str | Path = ".",
+    *,
+    commit_file_provider: CommitFileProvider | None = None,
+    commit_sha: str | None = None,
 ) -> str:
     """Extracts line-numbered enclosing context around modified hunks for each changed file."""
-    effective_repo = str(target_manifest.get("repo_dir") or repo_dir or ".")
-    repo_root = Path(effective_repo).resolve()
-    diff_text = _extract_diff_text(target_manifest)
-    hunk_entries = parse_unified_diff_hunk_entries(diff_text)
+    effective_sha = _resolve_provider_commit_sha(
+        target_manifest, commit_file_provider, commit_sha
+    )
+    repo_root = _resolve_manifest_repo_root(target_manifest, repo_dir)
+    diff_text = extract_manifest_diff_text(target_manifest)
+    allowed_map = incremental_changed_lines(target_manifest)
+    if allowed_map is not None:
+        raw_removed = target_manifest.get("removed_lines_by_file")
+        scoped_diff = filter_unified_diff_to_lines(
+            diff_text, allowed_map, removed_lines_by_file=raw_removed,
+        )
+        rem_map = normalize_line_map(raw_removed)
+        scoped_spans = extract_diff_spans_map(scoped_diff)
+        hunk_entries: dict[str, list[tuple[int, str]]] = {}
+        for path, entries in parse_unified_diff_hunk_entries(scoped_diff).items():
+            norm_path = normalize_repo_rel_path(path, strip_git_prefix=False)
+            span = scoped_spans.get(norm_path)
+            old_p = (
+                span.old_path
+                if span is not None and span.old_path != norm_path
+                and span.old_path not in scoped_spans
+                else None
+            )
+            ok = allowed_map.get(norm_path) or set()
+            if old_p:
+                ok = ok | (allowed_map.get(old_p) or set())
+            has_rem = bool(rem_map.get(norm_path) or (old_p and rem_map.get(old_p)))
+            kept = [
+                (ln, txt) for ln, txt in entries
+                if ln in ok or (has_rem and txt.startswith(("-", "@@")))
+            ]
+            if kept:
+                hunk_entries[path] = kept
+    else:
+        hunk_entries = parse_unified_diff_hunk_entries(diff_text)
     if not hunk_entries:
         return "(no changed files)"
 
@@ -500,17 +373,27 @@ def build_enclosing_file_context(
     for file_path, entries in hunk_entries.items():
         if total_chars >= MAX_ENCLOSING_TOTAL_CHARS:
             break
-        full_path = _resolve_repo_file(repo_root, file_path)
-        if full_path is None:
+        loaded = read_repo_file_text(
+            repo_root,
+            file_path,
+            commit_file_provider=commit_file_provider,
+            commit_sha=effective_sha,
+        )
+        if loaded is None:
             continue
-        try:
-            file_lines = full_path.read_text(encoding="utf-8", errors="replace").splitlines()
-        except OSError:
-            continue
+        resolved_rel, content = loaded
+        file_lines = content.splitlines()
         if not file_lines:
             continue
 
-        mod_lines = sorted({ln for ln, _ in entries if 1 <= ln <= len(file_lines)})
+        mod_lines = sorted({
+            min(ln, len(file_lines))
+            if txt.startswith(("-", "@@")) and ln == len(file_lines) + 1
+            else ln
+            for ln, txt in entries
+            if 1 <= ln <= len(file_lines)
+            or (txt.startswith(("-", "@@")) and ln == len(file_lines) + 1)
+        })
         if not mod_lines:
             continue
         mod_set = set(mod_lines)
@@ -523,214 +406,43 @@ def build_enclosing_file_context(
                 f"{'+' if ln in mod_set else ' '} {ln:4d}: {file_lines[ln - 1]}"
                 for ln in range(start, end + 1)
             ]
-            block = f"--- {file_path} (lines {start}..{end} of {len(file_lines)}) ---\n" + "\n".join(numbered)
+            block = (
+                f"--- {file_path} (lines {start}..{end} of {len(file_lines)}) ---\n"
+                + "\n".join(numbered)
+            )
             if file_chars + len(block) > per_file_budget and file_snippets:
                 break
             file_snippets.append(block)
             file_chars += len(block)
 
         if file_snippets:
-            section_text = f"### Enclosing File Context: `{file_path}`\n" + "\n\n".join(file_snippets)
+            section_text = (
+                f"### Enclosing File Context: `{file_path}`\n"
+                + "\n\n".join(file_snippets)
+            )
             sections.append(section_text)
             total_chars += len(section_text)
-            _append_companion_headers(file_path, full_path, file_lines, sections)
+            append_companion_headers(
+                file_path,
+                None,
+                file_lines,
+                sections,
+                repo_root=repo_root,
+                resolved_rel_path=resolved_rel,
+                commit_file_provider=commit_file_provider,
+                commit_sha=effective_sha,
+            )
 
     return "\n\n".join(sections) if sections else "(enclosing file context unavailable)"
 
 
-def normalize_stage1_outputs(
-    raw_results: list[dict[str, Any]],
-    changed_lines_by_file: dict[str, set[int]],
-) -> list[dict[str, Any]]:
-    """Normalizes Stage 1 findings: caps advisory categories at `warning` and snaps near-hunk lines."""
-    normalized_results: list[dict[str, Any]] = []
-    for res in raw_results:
-        spec_name = str(res.get("specialist") or "")
-        spec_can_block = spec_name in BLOCKING_CAPABLE_SPECIALISTS
-        cleaned_findings: list[dict[str, Any]] = []
-        for raw_f in res.get("findings") or []:
-            if not isinstance(raw_f, dict):
-                continue
-            f = dict(raw_f)
-            sev = str(f.get("severity") or "warning").lower().strip()
-            cat = str(f.get("category") or "complexity").lower().strip()
-            if sev == "blocking" and not (
-                spec_name == "stage0-deterministic"
-                or (spec_can_block and cat in BLOCKING_CAPABLE_CATEGORIES)
-            ):
-                sev = "warning"
-            f["severity"] = sev
-            f["category"] = cat
-
-            fpath = str(f.get("file") or "").strip()
-            line_num = int(f.get("line") or 0)
-            valid_lines = changed_lines_by_file.get(fpath, set())
-            if fpath != "COMMIT_MSG" and valid_lines and line_num not in valid_lines:
-                nearest = min(valid_lines, key=lambda valid_ln: abs(valid_ln - line_num))
-                if abs(nearest - line_num) <= NEAR_HUNK_SNAP_DISTANCE:
-                    f["line"] = nearest
-
-            cleaned_findings.append(f)
-
-        cleaned_findings.sort(
-            key=lambda item: SEVERITY_RANK.get(str(item.get("severity", "nit")), 3)
-        )
-        normalized_results.append({
-            **res,
-            "findings": cleaned_findings,
-        })
-    return normalized_results
-
-
-def collect_blocking_candidates(
-    stage1_findings: list[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    """Returns up to `MAX_VERIFIER_CANDIDATES` LLM `blocking` findings for Stage 2 refutation."""
-    return [
-        f
-        for f in stage1_findings
-        if f.get("severity") == "blocking" and f.get("specialist") != "stage0-deterministic"
-    ][:MAX_VERIFIER_CANDIDATES]
-
-
-def build_refutation_verifier_prompt(
-    target_manifest: dict[str, Any],
-    blocking_candidates: list[dict[str, Any]],
-    enclosing_context: str,
-) -> str:
-    """Builds the Stage 2 Refutation Verifier prompt to audit candidate `blocking` findings."""
-    candidates_json = json.dumps(
-        [
-            {
-                "candidate_index": idx,
-                "specialist": f.get("specialist"),
-                "file": f.get("file"),
-                "line": f.get("line"),
-                "category": f.get("category"),
-                "message": f.get("message"),
-                "suggested_fix": f.get("suggested_fix"),
-            }
-            for idx, f in enumerate(blocking_candidates)
-        ],
-        indent=2,
-        ensure_ascii=False,
-    )
-    diff_text = _extract_diff_text(target_manifest)
-    if len(diff_text) > 45000:
-        diff_text = diff_text[:45000] + "\n... [diff truncated] ..."
-
-    return (
-        "You are the **Stage 2 Refutation Verifier** for the Android Emulator Pre-Upload Review Gate.\n"
-        "Your job is to protect engineers from false-positive blocking reviews while ensuring genuine "
-        "severe defects remain `keep_blocking`.\n\n"
-        "### Verification Rules\n"
-        "For EVERY candidate blocking finding below, inspect the Enclosing File Context and Unified Diff:\n"
-        "1. **`keep_blocking`**: Choose this when the finding identifies a plausible or definite runtime bug, "
-        "race condition, deadlock, memory/lifetime/handle leak, missing null/bounds/status check, API or "
-        "state-machine bug, cross-platform/Unicode bug, or build breakage in the changed code — unless "
-        "you can point to an explicit line in the Enclosing File Context that ALREADY handles or prevents it.\n"
-        "2. **`downgrade_warning`**: Choose this when the finding is a valid improvement, design/architecture "
-        "concern, error-message improvement, or edge-case hardening, OR when you are uncertain whether it is "
-        "a hard runtime bug. NEVER use `drop` for plausible code issues — prefer `downgrade_warning` so "
-        "useful engineering feedback is preserved without blocking upload!\n"
-        "3. **`drop`**: Choose this ONLY when you can prove from the Enclosing File Context or Diff that the "
-        "finding is factually false (e.g., the lock/check/include it claims is missing is explicitly present "
-        "in the file, or it contradicts the code on that line).\n\n"
-        f"### Candidate Blocking Findings\n```json\n{candidates_json}\n```\n\n"
-        f"### Enclosing File Context\n```text\n{enclosing_context}\n```\n\n"
-        f"### Unified Diff\n```diff\n{diff_text}\n```\n"
-    )
-
-
-def apply_verifier_decisions(
-    stage0_findings: list[dict[str, Any]],
-    stage1_findings: list[dict[str, Any]],
-    verifier_result: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Applies Stage 2 Verifier decisions (`keep_blocking`, `downgrade_warning`, `drop`)."""
-    decisions_by_idx: dict[int, tuple[str, str]] = {}
-    if isinstance(verifier_result, dict):
-        for item in verifier_result.get("decisions") or []:
-            if isinstance(item, dict) and isinstance(item.get("candidate_index"), int):
-                decisions_by_idx[int(item["candidate_index"])] = (
-                    str(item.get("action") or "keep_blocking"),
-                    str(item.get("reason") or ""),
-                )
-
-    final_findings: list[dict[str, Any]] = list(stage0_findings)
-    blocking_idx = 0
-    for finding in stage1_findings:
-        if finding.get("specialist") == "stage0-deterministic":
-            continue
-        if finding.get("severity") != "blocking":
-            final_findings.append(finding)
-            continue
-
-        cur_idx = blocking_idx
-        blocking_idx += 1
-        action, _ = decisions_by_idx.get(cur_idx, ("keep_blocking", ""))
-        if action == "drop":
-            continue
-        if action == "downgrade_warning":
-            downgraded = dict(finding)
-            downgraded["severity"] = "warning"
-            final_findings.append(downgraded)
-        else:
-            final_findings.append(finding)
-
-    return final_findings
-
-
-def apply_verifier_to_specialist_outputs(
-    specialist_outputs: list[dict[str, Any]],
-    verifier_result: dict[str, Any] | None,
-) -> list[dict[str, Any]]:
-    """Applies Stage 2 Verifier decisions directly to a list of specialist output dicts."""
-    decisions_by_idx: dict[int, str] = {}
-    if isinstance(verifier_result, dict):
-        for item in verifier_result.get("decisions") or []:
-            if isinstance(item, dict) and isinstance(item.get("candidate_index"), int):
-                decisions_by_idx[int(item["candidate_index"])] = str(
-                    item.get("action") or "keep_blocking"
-                )
-
-    updated_outputs: list[dict[str, Any]] = []
-    blocking_idx = 0
-    for output in specialist_outputs:
-        spec_name = str(output.get("specialist") or "")
-        if spec_name == "stage0-deterministic":
-            updated_outputs.append(output)
-            continue
-        new_findings: list[dict[str, Any]] = []
-        for raw_f in output.get("findings") or []:
-            if not isinstance(raw_f, dict):
-                continue
-            if raw_f.get("severity") != "blocking":
-                new_findings.append(raw_f)
-                continue
-            cur_idx = blocking_idx
-            blocking_idx += 1
-            action = decisions_by_idx.get(cur_idx, "keep_blocking")
-            if action == "drop":
-                continue
-            if action == "downgrade_warning":
-                downgraded = dict(raw_f)
-                downgraded["severity"] = "warning"
-                new_findings.append(downgraded)
-            else:
-                new_findings.append(raw_f)
-        updated_outputs.append({
-            **output,
-            "finding_count": len(new_findings),
-            "findings": new_findings,
-        })
-    return updated_outputs
-
-
 def classify_review_risk_tier(
     target_manifest: dict[str, Any],
-    repo_dir: str = ".",
+    repo_dir: str | Path = ".",
     force_full: bool = False,
+    *,
+    commit_file_provider: CommitFileProvider | None = None,
+    commit_sha: str | None = None,
 ) -> dict[str, Any]:
     """Classifies a change into `stage0_blocked`, `stage0_only`, `lite`, or `full` risk tiers.
 
@@ -740,18 +452,23 @@ def classify_review_risk_tier(
     - `lite`: 1..`LITE_SWARM_MAX_CODE_LINES` (30) modified code lines; runs fast `flash` wave.
     - `full`: >`LITE_SWARM_MAX_CODE_LINES` modified code lines or `force_full=True`.
     """
-    stage0_outputs = run_deterministic_stage0(target_manifest, repo_dir=repo_dir)
+    stage0_outputs = run_deterministic_stage0(
+        target_manifest,
+        repo_dir=repo_dir,
+        commit_file_provider=commit_file_provider,
+        commit_sha=commit_sha,
+    )
     stage0_findings = stage0_outputs[0].get("findings") or []
     stage0_blocking = sum(1 for f in stage0_findings if f.get("severity") == "blocking")
 
     changed_map = target_manifest.get("changed_lines_by_file") or {}
-    code_files: list[str] = []
-    code_lines_changed = 0
-    for fpath, lines in changed_map.items():
-        ext = PurePosixPath(str(fpath)).suffix.lower()
-        if ext in CODE_REVIEW_EXTENSIONS:
-            code_files.append(str(fpath))
-            code_lines_changed += len(lines or [])
+    code_files, code_lines_changed = count_code_lines_changed(
+        extract_manifest_diff_text(target_manifest),
+        changed_map,
+        CODE_REVIEW_EXTENSIONS,
+        is_incremental=(target_manifest.get("review_scope") == "incremental"),
+        removed_lines_by_file=target_manifest.get("removed_lines_by_file"),
+    )
 
     try:
         stage0_max_code_lines = max(
@@ -778,3 +495,28 @@ def classify_review_risk_tier(
     }
 
 
+__all__ = [
+    "BLOCKING_CAPABLE_CATEGORIES",
+    "BLOCKING_CAPABLE_SPECIALISTS",
+    "CODE_REVIEW_EXTENSIONS",
+    "CONTEXT_WINDOW_RADIUS",
+    "IndexedBlockingCandidate",
+    "LITE_SWARM_MAX_CODE_LINES",
+    "MAX_ENCLOSING_CHARS_PER_FILE",
+    "MAX_ENCLOSING_TOTAL_CHARS",
+    "MAX_VERIFIER_CANDIDATES",
+    "NEAR_HUNK_SNAP_DISTANCE",
+    "SEVERITY_RANK",
+    "VERIFIER_SCHEMA",
+    "apply_verifier_decisions",
+    "apply_verifier_to_specialist_outputs",
+    "build_enclosing_file_context",
+    "build_refutation_verifier_prompt",
+    "classify_review_risk_tier",
+    "collect_blocking_candidates",
+    "index_blocking_candidates",
+    "index_specialist_output_candidates",
+    "normalize_stage1_outputs",
+    "resolve_manifest_commit_dialect",
+    "run_deterministic_stage0",
+]

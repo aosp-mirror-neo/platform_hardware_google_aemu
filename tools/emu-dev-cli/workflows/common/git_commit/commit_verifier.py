@@ -19,197 +19,116 @@ Provides commit message parsing, Gerrit format validation, forbidden tag detecti
 and Git repository inspection helpers for `create-commit` and `amend-commit`.
 """
 
+from __future__ import annotations
+
 import logging
 import os
-from pathlib import Path
-import re
 from typing import List, Optional
 
 from core.git import GitService, ProdGitService
-from workflows.common.git_commit.gerrit_formatter import (
-    detect_formatting_errors_in_string,
-    parse_commit_message_string,
+from lib.commit_dialect_inputs import resolve_dialect_input
+from lib.commit_dialects import (
+    ALLOWED_SEMANTIC_TYPES as ALLOWED_COMMIT_TYPES,
+    CHANGE_ID_LINE_PATTERN as CHANGE_ID_LINE_PATTERN,
+    CHANGE_ID_PATTERN as CHANGE_ID_PATTERN,
+    CommitDialect,
+    DialectSpec,
+    SEMANTIC_SUBJECT_PATTERN as SEMANTIC_SUBJECT_PATTERN,
+    extract_all_change_ids as extract_all_change_ids,
+    extract_change_id as extract_change_id,
+    validate_commit_message as _validate_dialect_commit_message,
+    validate_commit_message_file as _validate_dialect_commit_message_file,
 )
 
+__all__ = [
+    "ALLOWED_COMMIT_TYPES",
+    "CHANGE_ID_LINE_PATTERN",
+    "CHANGE_ID_PATTERN",
+    "SEMANTIC_SUBJECT_PATTERN",
+    "extract_all_change_ids",
+    "extract_change_id",
+    "find_commit_by_change_id",
+    "get_commit_message",
+    "get_commit_parents",
+    "get_head_commit_hash",
+    "is_ancestor_commit",
+    "messages_match",
+    "resolve_commit_hash",
+    "validate_commit_message",
+    "validate_commit_message_file",
+]
 
-# Allowed Semantic Commit <type> values
-ALLOWED_COMMIT_TYPES = (
-    "feat",
-    "fix",
-    "build",
-    "docs",
-    "chore",
-    "test",
-    "refactor",
-    "perf",
-    "style",
-)
-
-# Regular expression to validate Semantic Commit subject: <type>[optional scope]: <description>
-SEMANTIC_SUBJECT_PATTERN = re.compile(
-    r"^(feat|fix|build|docs|chore|test|refactor|perf|style)(?:\(([^)]*)\))?:\s+(.+)$"
-)
-
-# Regular expression to extract Gerrit Change-Id
 _DEFAULT_GIT_TIMEOUT_SECS = 30
-
-CHANGE_ID_PATTERN = re.compile(r"(?im)^\s*Change-Id:\s*(I[0-9a-fA-F]{40})\b")
-
-# Regular expression to validate Bug: line (numeric ID or N/A)
-BUG_LINE_PATTERN = re.compile(r"(?im)^\s*Bug:\s*(?:b/)?(\d+|N/A|None)\s*$")
-
-# Regular expression to validate Test: line (command or N/A)
-TEST_LINE_PATTERN = re.compile(r"(?im)^\s*Test:\s*(\S.*?)\s*$")
-
-# Forbidden agent tags: Tag=, CONV= / CONVERSATION=, and the AGY= / ORIGINAL_AUTHOR=
-# trailers banned by docs/playbooks/git_and_gerrit.md. Trailers start a line, so prose
-# that mentions them is not flagged.
-FORBIDDEN_TAG_PATTERN = re.compile(r"(?i)\bTAG\s*=")
-FORBIDDEN_CONV_PATTERN = re.compile(r"(?im)^\s*CONV(?:ERSATION)?\s*=")
-FORBIDDEN_AGENT_TRAILER_PATTERN = re.compile(r"(?im)^\s*(AGY|ORIGINAL_AUTHOR)\s*=")
-
-
-# Regular expression to match any Change-Id line header
-CHANGE_ID_LINE_PATTERN = re.compile(r"(?im)^\s*Change-Id\s*:")
-
-
-def extract_all_change_ids(msg: str) -> List[str]:
-    """Extracts all Gerrit Change-Id hashes found in a commit message."""
-    if not msg:
-        return []
-    return CHANGE_ID_PATTERN.findall(msg)
-
-
-def extract_change_id(msg: str) -> Optional[str]:
-    """Extracts the first Gerrit Change-Id from a commit message if present."""
-    ids = extract_all_change_ids(msg)
-    return ids[0] if ids else None
 
 
 def validate_commit_message(
     msg: str,
     expected_change_id: Optional[str] = None,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
+    require_change_id: bool = False,
 ) -> List[str]:
-    """Validates a commit message against Gerrit guidelines and workflow requirements.
+    """Validates `msg` against the resolved Gerrit commit-message dialect.
 
-    Returns a list of error strings. An empty list indicates validation passed.
+    Resolves dialect precedence as: explicit `dialect` (blank/whitespace treated
+    as unset), `project_name`, `rel_path`, `repo_root`, then the default fallback
+    dialect. Returns a list of blocking error strings.
+
+    Raises:
+        TypeError: If `dialect` is a non-`None` unsupported type.
+        ValueError: If `dialect` is unknown or a consulted `repo_root` cannot
+            be expanded or resolved.
     """
-    errors: List[str] = []
-
-    if not msg or not msg.strip():
-        return ["Commit message is empty."]
-
-    parsed = parse_commit_message_string(msg)
-    subject_str = parsed.subject.strip()
-
-    # 1. Semantic Commit Subject Check: <type>[optional scope]: <description>
-    semantic_match = SEMANTIC_SUBJECT_PATTERN.match(subject_str)
-    if not semantic_match:
-        errors.append(
-            "Subject must follow Semantic Commit format '<type>[optional scope]: <description>' "
-            f"with allowed <type>: {', '.join(ALLOWED_COMMIT_TYPES)}."
-        )
-    else:
-        scope = semantic_match.group(2)
-        description = semantic_match.group(3).strip()
-        if scope is not None and not scope.strip():
-            errors.append("Subject scope in '<type>(<scope>): <description>' must not be empty.")
-        if not description or not description[0].isupper():
-            errors.append(
-                "Subject <description> must start with a capital letter "
-                "(e.g. 'feat: Add feature', not 'feat: add feature')."
-            )
-        if description.endswith("."):
-            errors.append("Subject line must not end with a period '.'.")
-
-    # 2. Explanatory Body Check (what and why vs. how)
-    if not any(line.strip() for line in parsed.body):
-        errors.append(
-            "Commit message is missing an explanatory body paragraph between the subject and footers "
-            "(explain what and why vs. how)."
-        )
-
-    # 3. Forbidden Tags Check (No Tag=, CONV=, CONVERSATION=, AGY=, or ORIGINAL_AUTHOR=)
-    if FORBIDDEN_TAG_PATTERN.search(msg):
-        errors.append("Commit message contains forbidden tag 'Tag=' ('Tag=' and 'CONV=' are not allowed).")
-    if FORBIDDEN_CONV_PATTERN.search(msg):
-        errors.append(
-            "Commit message contains forbidden tag 'CONV=' or 'CONVERSATION=' "
-            "('Tag=' and 'CONV=' are not allowed)."
-        )
-    agent_trailer = FORBIDDEN_AGENT_TRAILER_PATTERN.search(msg)
-    if agent_trailer:
-        errors.append(
-            f"Commit message contains forbidden trailer '{agent_trailer.group(1)}=' "
-            "(agent trailers are not allowed in Gerrit commit messages)."
-        )
-
-    # 2. Bug: line check (either a bug number like 'Bug: 12345678' or 'Bug: N/A')
-    if not BUG_LINE_PATTERN.search(msg):
-        errors.append("Commit message is missing required 'Bug: <number>' or 'Bug: N/A' line.")
-
-    # 3. Test: line check (test command or 'TEST: N/A')
-    if not TEST_LINE_PATTERN.search(msg):
-        errors.append("Commit message is missing required 'Test: <command>' or 'TEST: N/A' line.")
-
-    # 4. Change-Id verification
-    change_id_lines = CHANGE_ID_LINE_PATTERN.findall(msg)
-    num_change_ids = len(change_id_lines)
-
-    if num_change_ids > 1:
-        errors.append(
-            f"Multiple 'Change-Id' lines found in commit message ({num_change_ids}). "
-            "Exactly one Change-Id line is allowed."
-        )
-
-    if expected_change_id and expected_change_id != "NONE":
-        if num_change_ids == 0:
-            errors.append(f"Change-Id line is missing. Expected: 'Change-Id: {expected_change_id}'.")
-        elif num_change_ids == 1:
-            found_id = extract_change_id(msg)
-            if not found_id:
-                errors.append(
-                    f"Change-Id line format is invalid. Expected: 'Change-Id: {expected_change_id}'."
-                )
-            elif found_id != expected_change_id:
-                errors.append(
-                    f"Change-Id must not be modified. Expected: '{expected_change_id}', but found: '{found_id}'."
-                )
-        else:
-            found_ids = extract_all_change_ids(msg)
-            if expected_change_id not in found_ids:
-                errors.append(
-                    f"Original Change-Id is missing. Expected: 'Change-Id: {expected_change_id}'."
-                )
-
-    # 5. Gerrit format protocol validation (line length, subject length, blank lines, spaces, comment lines)
-    format_errors = detect_formatting_errors_in_string(msg)
-    for err in format_errors:
-        if err.line is not None:
-            errors.append(f"Line {err.line}: {err.message} ({err.type.value}).")
-        else:
-            errors.append(f"{err.message} ({err.type.value}).")
-
-    return errors
+    spec, _ = resolve_dialect_input(
+        dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
+    )
+    return _validate_dialect_commit_message(
+        msg,
+        dialect=spec,
+        expected_change_id=expected_change_id,
+        require_change_id=require_change_id,
+    )
 
 
 def validate_commit_message_file(
-    filepath: os.PathLike,
+    filepath: os.PathLike[str] | str,
     expected_change_id: Optional[str] = None,
+    *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    repo_root: os.PathLike[str] | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
+    require_change_id: bool = False,
 ) -> List[str]:
-    """Reads a commit message from a file and validates it against Gerrit standards."""
-    path = Path(filepath)
-    if not path.is_file():
-        return [f"Commit message file '{filepath}' does not exist."]
-    try:
-        content = path.read_text(encoding="utf-8")
-    except Exception as e:
-        return [f"Error reading commit message file '{filepath}': {e}"]
+    """Reads a commit message file and validates it against the resolved dialect.
 
-    if not content.strip():
-        return [f"Commit message file '{filepath}' is empty. Please write the proposed commit message into this file."]
+    Uses the same dialect precedence and blank-string fallback rules as
+    `validate_commit_message`. Returns error strings for missing, unreadable,
+    empty, or invalid commit message files.
 
-    return validate_commit_message(content, expected_change_id=expected_change_id)
+    Raises:
+        TypeError: If `dialect` is a non-`None` unsupported type.
+        ValueError: If `dialect` is unknown or a consulted `repo_root` cannot
+            be expanded or resolved.
+    """
+    spec, _ = resolve_dialect_input(
+        dialect,
+        repo_root=repo_root,
+        project_name=project_name,
+        rel_path=rel_path,
+    )
+    return _validate_dialect_commit_message_file(
+        filepath,
+        dialect=spec,
+        expected_change_id=expected_change_id,
+        require_change_id=require_change_id,
+    )
 
 
 def messages_match(

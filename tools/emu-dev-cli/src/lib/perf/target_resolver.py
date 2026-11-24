@@ -178,7 +178,7 @@ def _find_workspace_root() -> Optional[str]:
             break
         cur = parent
     try:
-        from commands.source_directory import get_source_directory
+        from lib.source_config import get_source_directory
 
         return get_source_directory("emu-main-next")
     except Exception:

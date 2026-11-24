@@ -20,15 +20,38 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-import re
+import threading
 from typing import Any, Optional
 
-from core.errors import SubprocessError
-from core.process import (
-    FakeProcessRunner,
-    ProcessResult,
-    ProcessRunner,
-    SubprocessRunner,
+from core.actor_policy import ActorPolicy, PrePushHook as PrePushHook
+from core.errors import SubprocessError, UsageError
+from core.git_argv import (
+    DEFAULT_PUSH_OPTION_POLICY as DEFAULT_PUSH_OPTION_POLICY, HasPushOptions as
+    HasPushOptions, PROHIBITED_GIT_PLUMBING_SUBCOMMANDS as
+    PROHIBITED_GIT_PLUMBING_SUBCOMMANDS, ParsedGitInvocation as
+    ParsedGitInvocation, ParsedPushRefspec as ParsedPushRefspec,
+    ParsedRepoInvocation as ParsedRepoInvocation, PushOptionDecision as
+    PushOptionDecision, PushOptionPolicy as PushOptionPolicy,
+    SAFE_GIT_CONFIG_KEYS as SAFE_GIT_CONFIG_KEYS, SupportsRemoteMutationPolicy
+    as SupportsRemoteMutationPolicy, parse_git_argv as parse_git_argv,
+    parse_push_refspec as parse_push_refspec, parse_repo_argv as
+    parse_repo_argv, validate_push_options_for_actor as
+    validate_push_options_for_actor)
+from core.git_fake_ops import (
+    handle_fake_checkout,
+    handle_fake_commit,
+    handle_fake_log,
+    handle_fake_merge_tree,
+    handle_fake_push,
+    handle_fake_rebase,
+    handle_fake_rev_parse,
+)
+from core.git_policy_guard import build_gerrit_push_args, enforce_git_invocation_policy
+from core.process import FakeProcessRunner, ProcessResult, ProcessRunner, SubprocessRunner
+from core.repo_policy_guard import (
+    DEFAULT_REPO_UPLOAD_TIMEOUT_SEC as DEFAULT_REPO_UPLOAD_TIMEOUT_SEC,
+    RepoUploadCall as RepoUploadCall,
+    enforce_repo_upload_policy as enforce_repo_upload_policy,
 )
 
 DEFAULT_GIT_TIMEOUT_SEC: float = 30.0
@@ -68,6 +91,30 @@ class GitService(ABC):
         env: Mapping[str, str] | None = None,
     ) -> ProcessResult:
         """Executes `git <args>` and returns a `ProcessResult`."""
+
+    @abstractmethod
+    def run_repo_upload(
+        self,
+        repo_dir: Path | str,
+        args: Sequence[str],
+        *,
+        actor_policy: ActorPolicy | None = None,
+        check: bool = False,
+        timeout_sec: float | None = DEFAULT_REPO_UPLOAD_TIMEOUT_SEC,
+        env: Mapping[str, str] | None = None,
+    ) -> ProcessResult:
+        """Executes `repo <args>` in `repo_dir` under `ActorPolicy` guards.
+
+        `args` must omit the leading `"repo"` token and be a sequence of argv
+        tokens (`TypeError` on bare `str`/`bytes`). Blank `repo_dir` raises
+        `UsageError`. `ProdGitService` restricts execution to the `upload`
+        subcommand, blocks unsafe `GIT_*`/`GIT_DIR`/`GIT_WORK_TREE` env vars
+        and malformed/delimiter-smuggled flags (`ExecutionError`), applies
+        monotonic `actor_policy` narrowing, rejects disallowed push options and
+        role-agent email overrides (`AuthError`), and invokes `pre_push_hook`.
+        `FakeGitService` records calls and skips policy checks; test policy
+        enforcement against `ProdGitService(FakeProcessRunner(), ...)`.
+        """
 
     def is_git_repo(self, cwd: Path | str | None = None) -> bool:
         """Returns True if `cwd` is inside a Git work tree."""
@@ -435,23 +482,10 @@ class GitService(ABC):
         check: bool = False,
     ) -> ProcessResult:
         """Pushes `ref` to `refs/for/<target_branch>` with Gerrit push options."""
-        cmd = ["push", remote, f"{ref}:refs/for/{target_branch}"]
-        options: list[str] = []
-        if notify:
-            options.append(f"notify={notify}")
-        options.append("nokeycheck")
-        if topic:
-            options.append(f"topic={topic}")
-        if presubmit_ready:
-            options.append("l=Presubmit-Ready+1")
-        for opt in extra_options:
-            if opt and opt not in options:
-                options.append(opt)
-        for opt in options:
-            cmd.extend(["-o", opt])
-        return self.run_git(
-            cmd, cwd=cwd, check=check, timeout_sec=timeout_sec
-        )
+        cmd = build_gerrit_push_args(
+            remote, ref, target_branch, topic=topic, notify=notify,
+            presubmit_ready=presubmit_ready, extra_options=extra_options)
+        return self.run_git(cmd, cwd=cwd, check=check, timeout_sec=timeout_sec)
 
 
 class ProdGitService(GitService):
@@ -462,14 +496,31 @@ class ProdGitService(GitService):
         process_runner: ProcessRunner | None = None,
         *,
         default_cwd: Path | str | None = None,
+        actor_policy: ActorPolicy | None = None,
+        pre_push_hook: PrePushHook | None = None,
+        push_option_policy: PushOptionPolicy | None = None,
     ) -> None:
         self._runner: ProcessRunner = process_runner or SubprocessRunner()
         self._default_cwd: Path | str | None = default_cwd
+        self._actor_policy: ActorPolicy | None = actor_policy
+        self._pre_push_hook: PrePushHook | None = pre_push_hook
+        self._push_option_policy: PushOptionPolicy | None = push_option_policy
+        self._hook_state = threading.local()
 
     @property
     def process_runner(self) -> ProcessRunner:
         """Returns the underlying `ProcessRunner`."""
         return self._runner
+
+    @property
+    def actor_policy(self) -> ActorPolicy | None:
+        """Returns the bound `ActorPolicy`, or `None` for lazy resolution."""
+        return self._actor_policy
+
+    @property
+    def pre_push_hook(self) -> PrePushHook | None:
+        """Returns the registered `PrePushHook`, if any."""
+        return self._pre_push_hook
 
     def run_git(
         self,
@@ -481,9 +532,42 @@ class ProdGitService(GitService):
         env: Mapping[str, str] | None = None,
     ) -> ProcessResult:
         target_cwd = cwd if cwd is not None else self._default_cwd
+        enforce_git_invocation_policy(
+            args, cwd=target_cwd, env=env, actor_policy=self._actor_policy,
+            pre_push_hook=self._pre_push_hook,
+            push_option_policy=self._push_option_policy,
+            hook_state=self._hook_state)
+        return self._runner.run(["git", *args], cwd=target_cwd, env=env,
+                                timeout_sec=timeout_sec, check=check)
+
+    def run_repo_upload(
+        self,
+        repo_dir: Path | str,
+        args: Sequence[str],
+        *,
+        actor_policy: ActorPolicy | None = None,
+        check: bool = False,
+        timeout_sec: float | None = DEFAULT_REPO_UPLOAD_TIMEOUT_SEC,
+        env: Mapping[str, str] | None = None,
+    ) -> ProcessResult:
+        if isinstance(args, (str, bytes)):
+            raise TypeError(
+                "args must be a sequence of argv tokens, not a bare str/bytes."
+            )
+        str_args = tuple(str(a) for a in args)
+        enforce_repo_upload_policy(
+            str_args,
+            cwd=repo_dir,
+            env=env,
+            bound_actor_policy=self._actor_policy,
+            actor_policy=actor_policy,
+            pre_push_hook=self._pre_push_hook,
+            push_option_policy=self._push_option_policy,
+            hook_state=self._hook_state,
+        )
         return self._runner.run(
-            ["git", *args],
-            cwd=target_cwd,
+            ["repo", *str_args],
+            cwd=str(repo_dir),
             env=env,
             timeout_sec=timeout_sec,
             check=check,
@@ -512,10 +596,34 @@ class FakeGitService(GitService):
     )
     push_returncode: int = 0
     push_stderr: str = ""
+    repo_upload_calls: list[RepoUploadCall] = field(default_factory=list)
+    repo_upload_results: list[ProcessResult] = field(default_factory=list)
+    repo_upload_returncode: int = 0
+    repo_upload_stdout: str = ""
+    repo_upload_stderr: str = ""
     recorded_commands: list[tuple[str, ...]] = field(default_factory=list)
     process_runner: FakeProcessRunner = field(
         default_factory=FakeProcessRunner
     )
+
+    def queue_repo_upload_response(
+        self,
+        *,
+        returncode: int = 0,
+        stdout: str = "",
+        stderr: str = "",
+        timed_out: bool = False,
+    ) -> None:
+        """Queues the next response returned by `run_repo_upload`."""
+        self.repo_upload_results.append(
+            ProcessResult(
+                args=(),
+                returncode=returncode,
+                stdout=stdout,
+                stderr=stderr,
+                timed_out=timed_out,
+            )
+        )
 
     def seed_commit(
         self,
@@ -610,124 +718,70 @@ class FakeGitService(GitService):
             )
         return list(self.staged_files)
 
-    def _handle_merge_tree(self, args: Sequence[str]) -> tuple[int, str, str]:
-        positional = [a for a in args[1:] if not a.startswith("-")]
-        base_ref = positional[-2] if len(positional) >= 2 else ""
-        branch_ref = positional[-1] if positional else ""
-        base_sha = self.refs.get(base_ref, base_ref)
-        branch_sha = self.refs.get(branch_ref, branch_ref)
-        has_conflict = (
-            (base_ref, branch_ref) in self.merge_tree_conflicts
-            or (base_sha, branch_sha) in self.merge_tree_conflicts
-            or branch_ref in self.rebase_conflicts
-            or branch_sha in self.rebase_conflicts
+    def run_repo_upload(
+        self,
+        repo_dir: Path | str,
+        args: Sequence[str],
+        *,
+        actor_policy: ActorPolicy | None = None,
+        check: bool = False,
+        timeout_sec: float | None = DEFAULT_REPO_UPLOAD_TIMEOUT_SEC,
+        env: Mapping[str, str] | None = None,
+    ) -> ProcessResult:
+        if isinstance(args, (str, bytes)):
+            raise TypeError(
+                "args must be a sequence of argv tokens, not a bare str/bytes."
+            )
+        if not str(repo_dir).strip():
+            raise UsageError(
+                "repo_dir must be a non-empty directory path.",
+                remediation=(
+                    "Pass a valid repository directory path (e.g. Path('.'))."
+                ),
+            )
+        str_args = tuple(str(a) for a in args)
+        cmd_tuple = ("repo", *str_args)
+        self.repo_upload_calls.append(
+            RepoUploadCall(
+                repo_dir=Path(repo_dir),
+                args=str_args,
+                actor_policy=actor_policy,
+                check=check,
+                timeout_sec=timeout_sec,
+                env=env,
+            )
         )
-        if has_conflict:
-            return (
-                1,
-                "CONFLICT (content): Merge conflict in fake_file.py\n",
-                "Auto-merging failed\n",
+        self.recorded_commands.append(cmd_tuple)
+        if self.repo_upload_results:
+            queued = self.repo_upload_results.pop(0)
+            result = ProcessResult(
+                args=queued.args or cmd_tuple,
+                returncode=queued.returncode,
+                stdout=queued.stdout,
+                stderr=queued.stderr,
+                duration_sec=queued.duration_sec,
+                timed_out=queued.timed_out,
             )
-        return (0, f"{'d' * 40}\n", "")
-
-    def _handle_rebase(self, args: Sequence[str]) -> tuple[int, str, str]:
-        if "--abort" in args:
-            self.status_output = ""
-            return (0, "", "")
-        if "--onto" not in args:
-            return (0, "", "")
-        idx = list(args).index("--onto")
-        new_base = args[idx + 1] if idx + 1 < len(args) else "HEAD"
-        upstream = args[idx + 2] if idx + 2 < len(args) else "HEAD~1"
-        branch = args[idx + 3] if idx + 3 < len(args) else "HEAD"
-        target_commit = self._resolve_commit(branch)
-        new_base_commit = self._resolve_commit(new_base)
-        new_base_sha = (
-            new_base_commit.sha
-            if new_base_commit is not None
-            else self.refs.get(new_base, new_base)
+            if check and not result.ok:
+                result.check_returncode()
+            return result
+        if self.process_runner.has_override_for(cmd_tuple):
+            return self.process_runner.run(
+                cmd_tuple,
+                cwd=str(repo_dir),
+                env=env,
+                timeout_sec=timeout_sec,
+                check=check,
+            )
+        result = ProcessResult(
+            args=cmd_tuple,
+            returncode=self.repo_upload_returncode,
+            stdout=self.repo_upload_stdout,
+            stderr=self.repo_upload_stderr,
         )
-        target_sha = target_commit.sha if target_commit is not None else branch
-        if (
-            branch in self.rebase_conflicts
-            or target_sha in self.rebase_conflicts
-            or (new_base, branch) in self.merge_tree_conflicts
-            or (new_base_sha, branch) in self.merge_tree_conflicts
-            or (new_base_sha, target_sha) in self.merge_tree_conflicts
-        ):
-            self.status_output = "UU fake_conflict.py\n"
-            return (
-                1,
-                "CONFLICT (content): Merge conflict in fake_conflict.py\n",
-                f"error: could not apply {target_sha[:7]} (upstream {upstream})\n",
-            )
-        rebased_sha = f"{len(self.commits) + 101:040x}"
-        message = target_commit.message if target_commit is not None else ""
-        changed = target_commit.changed_files if target_commit is not None else ()
-        self.seed_commit(
-            rebased_sha,
-            message,
-            parents=(new_base_sha,),
-            changed_files=changed,
-            update_head=True,
-        )
-        self.ancestors.add((new_base_sha, rebased_sha))
-        # Rebasing a commit (not a branch) leaves HEAD detached, as in real git.
-        is_commit = target_commit is not None and target_commit.sha == branch
-        if branch != "HEAD" and not is_commit and not re.fullmatch(r"[0-9a-fA-F]{7,40}", branch):
-            self.refs[branch] = rebased_sha
-            self.current_branch_name = branch
-        return (0, f"Successfully rebased and updated {branch}.\n", "")
-
-    def _handle_checkout(self, args: Sequence[str]) -> tuple[int, str, str]:
-        if "-B" in args or "-b" in args:
-            flag = "-B" if "-B" in args else "-b"
-            idx = list(args).index(flag)
-            branch = args[idx + 1] if idx + 1 < len(args) else "main"
-            start_point = args[idx + 2] if idx + 2 < len(args) else "HEAD"
-            commit = self._resolve_commit(start_point)
-            sha = (
-                commit.sha
-                if commit is not None
-                else self.refs.get(start_point, start_point)
-            )
-            self.refs[branch] = sha
-            self.refs["HEAD"] = sha
-            self.current_branch_name = branch
-            return (0, f"Switched to and reset branch '{branch}'\n", "")
-        target = args[-1] if len(args) > 1 else "HEAD"
-        commit = self._resolve_commit(target)
-        if commit is not None:
-            self.refs["HEAD"] = commit.sha
-        if target in self.refs and not re.fullmatch(r"[0-9a-fA-F]{7,40}", target):
-            self.current_branch_name = target
-        return (0, "", "")
-
-    def _handle_push(self, args: Sequence[str]) -> tuple[int, str, str]:
-        options: list[str] = []
-        positional: list[str] = []
-        skip_next = False
-        for i, arg in enumerate(args[1:], start=1):
-            if skip_next:
-                skip_next = False
-                continue
-            if arg == "-o" and i + 1 < len(args):
-                options.append(args[i + 1])
-                skip_next = True
-            elif arg.startswith("-o"):
-                options.append(arg[2:])
-            elif not arg.startswith("-"):
-                positional.append(arg)
-        remote = positional[0] if positional else "origin"
-        refspec = positional[1] if len(positional) > 1 else "HEAD"
-        self.pushed_refs.append((remote, refspec, tuple(options)))
-        if self.push_returncode != 0:
-            return (
-                self.push_returncode,
-                "",
-                self.push_stderr or "fatal: remote rejected push\n",
-            )
-        return (0, "", f"To {remote}\n * [new reference] {refspec}\n")
+        if check:
+            result.check_returncode()
+        return result
 
     def run_git(
         self,
@@ -742,9 +796,7 @@ class FakeGitService(GitService):
         self.recorded_commands.append(cmd_tuple)
 
         # Allow explicit queued/prefix overrides in self.process_runner if configured.
-        if self.process_runner._queued_results or any(
-            cmd_tuple[: len(p)] == p for p, _ in self.process_runner._prefix_rules
-        ):
+        if self.process_runner.has_override_for(cmd_tuple):
             return self.process_runner.run(
                 cmd_tuple, cwd=cwd, env=env, timeout_sec=timeout_sec, check=check
             )
@@ -755,36 +807,7 @@ class FakeGitService(GitService):
         returncode = 0
 
         if subcmd == "rev-parse":
-            if "--is-inside-work-tree" in args:
-                if self.inside_work_tree:
-                    stdout = "true\n"
-                else:
-                    returncode = 128
-                    stderr = "fatal: not a git repository\n"
-            elif "--show-toplevel" in args:
-                if self.inside_work_tree:
-                    stdout = f"{self.repo_root}\n"
-                else:
-                    returncode = 128
-                    stderr = "fatal: not a git repository\n"
-            elif "--git-dir" in args:
-                if self.inside_work_tree:
-                    stdout = ".git\n"
-                else:
-                    returncode = 128
-                    stderr = "fatal: not a git repository\n"
-            elif "--abbrev-ref" in args:
-                stdout = f"{self.current_branch_name or 'HEAD'}\n"
-            else:
-                ref = args[-1].removesuffix("^{commit}")
-                commit = self._resolve_commit(ref)
-                if commit is not None:
-                    stdout = f"{commit.sha}\n"
-                elif ref in self.refs:
-                    stdout = f"{self.refs[ref]}\n"
-                else:
-                    returncode = 128
-                    stderr = f"fatal: Needed a single revision ({ref})\n"
+            returncode, stdout, stderr = handle_fake_rev_parse(self, args)
         elif subcmd == "status" and "--porcelain" in args:
             if "-uno" in args:
                 lines = [
@@ -796,47 +819,7 @@ class FakeGitService(GitService):
             else:
                 stdout = self.status_output
         elif subcmd == "log":
-            grep_arg = next(
-                (a.split("=", 1)[1] for a in args if a.startswith("--grep=")),
-                None,
-            )
-            if grep_arg is not None:
-                is_fixed = "-F" in args or "--fixed-strings" in args
-                matched = next(
-                    (
-                        c.sha
-                        for c in reversed(self.commits)
-                        if (
-                            grep_arg in c.message
-                            if is_fixed
-                            else bool(
-                                re.search(grep_arg, c.message, re.MULTILINE)
-                            )
-                        )
-                    ),
-                    "",
-                )
-                stdout = f"{matched}\n" if matched else ""
-            elif "--oneline" in args:
-                range_arg = next(
-                    (a for a in args[1:] if not a.startswith("-")), ""
-                )
-                range_commits = self._log_range_commits(range_arg)
-                lines = [
-                    f"{c.sha[:7] if re.fullmatch(r'[0-9a-fA-F]{40}', c.sha) else c.sha} {c.subject}"
-                    for c in range_commits
-                ]
-                stdout = ("\n".join(lines) + "\n") if lines else ""
-            else:
-                ref = args[-1] if not args[-1].startswith("-") else "HEAD"
-                commit = self._resolve_commit(ref)
-                if commit is None:
-                    returncode = 128
-                    stderr = f"fatal: bad revision '{ref}'\n"
-                elif "--format=%s" in args:
-                    stdout = f"{commit.subject}\n"
-                else:
-                    stdout = f"{commit.message}\n"
+            returncode, stdout, stderr = handle_fake_log(self, args)
         elif subcmd == "rev-list" and "--parents" in args:
             ref = args[-1]
             commit = self._resolve_commit(ref)
@@ -851,13 +834,13 @@ class FakeGitService(GitService):
             files = self._diff_name_only_files(ref_args)
             stdout = ("\n".join(files) + "\n") if files else ""
         elif subcmd == "merge-tree":
-            returncode, stdout, stderr = self._handle_merge_tree(args)
+            returncode, stdout, stderr = handle_fake_merge_tree(self, args)
         elif subcmd == "rebase":
-            returncode, stdout, stderr = self._handle_rebase(args)
+            returncode, stdout, stderr = handle_fake_rebase(self, args)
         elif subcmd == "checkout":
-            returncode, stdout, stderr = self._handle_checkout(args)
+            returncode, stdout, stderr = handle_fake_checkout(self, args)
         elif subcmd == "push":
-            returncode, stdout, stderr = self._handle_push(args)
+            returncode, stdout, stderr = handle_fake_push(self, args)
         elif subcmd == "add":
             paths = [a for a in args[1:] if not a.startswith("-")]
             self.staged_files.extend(paths)
@@ -870,33 +853,7 @@ class FakeGitService(GitService):
                         updated_lines.append(ln)
                 self.status_output = "\n".join(updated_lines) + "\n"
         elif subcmd == "commit":
-            msg = ""
-            if "-m" in args:
-                idx = list(args).index("-m")
-                if idx + 1 < len(args):
-                    msg = args[idx + 1]
-            elif "-F" in args:
-                idx = list(args).index("-F")
-                if idx + 1 < len(args):
-                    msg_path = Path(args[idx + 1])
-                    if msg_path.is_file():
-                        msg = msg_path.read_text(encoding="utf-8")
-            elif "--no-edit" in args and self.commits:
-                msg = self.commits[-1].message
-            amend = "--amend" in args
-            new_sha = f"{len(self.commits) + 1:040x}"
-            parents: Sequence[str] = ()
-            if amend and self.commits:
-                prev = self.commits.pop()
-                parents = prev.parents
-                changed = tuple(self.staged_files) or prev.changed_files
-            else:
-                changed = tuple(self.staged_files)
-            self.seed_commit(
-                new_sha, msg, parents=parents, changed_files=changed
-            )
-            self.staged_files.clear()
-            self.status_output = ""
+            returncode, stdout, stderr = handle_fake_commit(self, args)
         elif subcmd == "reset":
             ref = args[-1] if not args[-1].startswith("-") else "HEAD"
             commit = self._resolve_commit(ref)

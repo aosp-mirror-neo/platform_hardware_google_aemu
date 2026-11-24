@@ -132,6 +132,10 @@ py_library(
             "**/test_*.py",
         ],
     ),
+    data = glob([
+        "src/core/web/*.js",
+        "src/core/web/*.json",
+    ]),
     # do not sort
     imports = [
         "src",
@@ -147,6 +151,8 @@ py_library(
             "workflows/**/*.py",
         ],
         exclude = [
+            "src/clients/**",
+            "src/core/**",
             "workflows/tests/**",
             "**/*_test.py",
             "**/test_*.py",
@@ -157,6 +163,7 @@ py_library(
             "benchmarks/*.json",
             "benchmarks/*.md",
             "docs/**/*.md",
+            "docs/verification/**/*.json",
             "harness/plugin/**",
             "skills/*.md",
             "src/templates/*.html",
@@ -181,6 +188,7 @@ py_library(
         "workflows",
     ],
     deps = [
+        ":emu_core",
         "//protos/aemu-grpc:aemu_grpc_lib",
         "@pypi_aemu//pyyaml",
     ],
@@ -207,10 +215,34 @@ cc_binary(
     data = [":emu-dev-cli-backend"],
 )
 
+_EMU_CORE_TESTLIB_SRCS = [
+    "tests/testlib/__init__.py",
+    "tests/testlib/gerrit_fakes.py",
+    "tests/testlib/git_repo.py",
+    "tests/testlib/repo_tree.py",
+]
+
+py_library(
+    name = "emu_core_testlib",
+    testonly = True,
+    srcs = _EMU_CORE_TESTLIB_SRCS,
+    # do not sort
+    imports = [
+        "src",
+        "tests",
+    ],
+    deps = [
+        ":emu_core",
+    ],
+)
+
 py_library(
     name = "emu_dev_cli_testlib",
     testonly = True,
-    srcs = glob(["tests/testlib/**/*.py"]),
+    srcs = glob(
+        ["tests/testlib/**/*.py"],
+        exclude = _EMU_CORE_TESTLIB_SRCS,
+    ),
     # do not sort
     imports = [
         "src",
@@ -219,7 +251,161 @@ py_library(
         "tests",
     ],
     deps = [
+        ":emu_core_testlib",
         ":emu_dev_cli_lib",
+    ],
+)
+
+filegroup(
+    name = "ratchet_test_tree_data",
+    srcs = glob(
+        ["**/*.py"],
+        exclude = [
+            "bazel-*/**",
+            "**/__pycache__/**",
+        ],
+    ) + glob(
+        [
+            "workflows/**/workflow.yaml",
+            "workflows/**/workflow.yml",
+        ],
+        allow_empty = True,
+    ) + [
+        "BUILD.bazel",
+        "//tools/emu-dev-cli/perf_probe:BUILD.bazel",
+        "//tools/emu-dev-cli/perf_probe:build_apk.py",
+    ],
+)
+
+TEST_GLOB_PATTERNS = [
+    "tests/**/*_test.py",
+    "tests/**/test_*.py",
+]
+
+STANDALONE_TEST_EXCLUDES = [
+    "tests/core/emu_core_import_test.py",
+]
+
+STANDALONE_TEST_TARGETS = [
+    ":core_emu_core_import_test",
+]
+
+PY_TEST_EXCLUDES = [
+    "tests/testlib/**",
+] + STANDALONE_TEST_EXCLUDES
+
+_ALL_PY_TEST_SRCS = glob(
+    TEST_GLOB_PATTERNS,
+    exclude = PY_TEST_EXCLUDES,
+)
+
+CORE_ONLY_ROOT_TEST_FILES = [
+    "tests/oauth_test.py",
+]
+
+CORE_ONLY_EXCLUDED_TESTS = [
+    "tests/core/architecture_ratchet_test.py",
+    "tests/core/emu_core_import_test.py",
+    # Imports Layer-4 commands.* and Layer-2 lib.tidy_engine parameter objects.
+    "tests/core/test_parameter_objects_test.py",
+]
+
+CORE_ONLY_TEST_FILES = glob(
+    [
+        "tests/core/**/*_test.py",
+        "tests/core/**/test_*.py",
+        "tests/clients/**/*_test.py",
+        "tests/clients/**/test_*.py",
+    ],
+    exclude = CORE_ONLY_EXCLUDED_TESTS,
+) + CORE_ONLY_ROOT_TEST_FILES
+
+TEST_EXTRA_DATA = {
+    "tests/core/architecture_ratchet_test.py": [":ratchet_test_tree_data"],
+    "tests/core/web_preview_sandbox_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+    "tests/formal/manifest_test.py": [
+        ":ratchet_test_tree_data",
+        "AGENTS.md",
+        "src/launcher.cpp",
+    ],
+    "tests/gerrit/ui_assets_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+    "tests/gerrit_ui_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+    "tests/installer_test.py": ["install.py"],
+}
+
+TEST_EXTRA_ENV = {
+    "tests/core/web_preview_sandbox_test.py": {"NODE_BIN": "$(NODE_PATH)"},
+    "tests/gerrit/ui_assets_test.py": {"NODE_BIN": "$(NODE_PATH)"},
+    "tests/gerrit_ui_test.py": {"NODE_BIN": "$(NODE_PATH)"},
+}
+
+TEST_EXTRA_TOOLCHAINS = {
+    "tests/core/web_preview_sandbox_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+    "tests/gerrit/ui_assets_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+    "tests/gerrit_ui_test.py": [
+        "@rules_nodejs//nodejs:current_node_toolchain",
+    ],
+}
+
+TEST_SHARD_COUNTS = {
+    "tests/gerrit_ui_test.py": 4,
+}
+
+# Load-time guard: fail fast if any declarative table references a missing or
+# mistyped test path absent from _ALL_PY_TEST_SRCS.
+[
+    fail("BUILD.bazel %s entry %r is not in _ALL_PY_TEST_SRCS" % (label, path))
+    for label, paths in [
+        ("CORE_ONLY_TEST_FILES", CORE_ONLY_TEST_FILES),
+        (
+            "TEST_EXTRA_DATA",
+            TEST_EXTRA_DATA.keys(),
+        ),
+        (
+            "TEST_EXTRA_ENV",
+            TEST_EXTRA_ENV.keys(),
+        ),
+        (
+            "TEST_EXTRA_TOOLCHAINS",
+            TEST_EXTRA_TOOLCHAINS.keys(),
+        ),
+        (
+            "TEST_SHARD_COUNTS",
+            TEST_SHARD_COUNTS.keys(),
+        ),
+    ]
+    for path in paths
+    if path not in _ALL_PY_TEST_SRCS
+]
+
+# Full-stack ratchet test imports Layer-4 modules and must stay outside
+# CORE_ONLY_TEST_FILES.
+[
+    fail("architecture_ratchet_test.py must stay outside CORE_ONLY_TEST_FILES")
+    for path in CORE_ONLY_TEST_FILES
+    if path == "tests/core/architecture_ratchet_test.py"
+]
+
+py_test(
+    name = "core_emu_core_import_test",
+    srcs = ["tests/core/emu_core_import_test.py"],
+    # do not sort
+    imports = [
+        "src",
+    ],
+    main = "tests/core/emu_core_import_test.py",
+    deps = [
+        ":emu_core",
     ],
 )
 
@@ -227,50 +413,40 @@ py_library(
     py_test(
         name = f.replace("tests/", "").replace("/", "_").replace(".py", ""),
         srcs = [f],
-        data = ["@rules_nodejs//nodejs:current_node_toolchain"] if f in ("tests/gerrit_ui_test.py", "tests/gerrit/ui_assets_test.py") else [],
-        env = {"NODE_BIN": "$(NODE_PATH)"} if f in ("tests/gerrit_ui_test.py", "tests/gerrit/ui_assets_test.py") else {},
+        data = TEST_EXTRA_DATA.get(f, []),
+        env = TEST_EXTRA_ENV.get(f, {}),
         # do not sort
         imports = [
+            "src",
+            "tests",
+        ] if f in CORE_ONLY_TEST_FILES else [
             "src",
             ".",
             "workflows",
             "tests",
         ],
         main = f,
-        shard_count = 4 if f == "tests/gerrit_ui_test.py" else None,
+        shard_count = TEST_SHARD_COUNTS.get(f),
         tags = ["manual"] if "benchmark" in f else [],
-        toolchains = ["@rules_nodejs//nodejs:current_node_toolchain"] if f in ("tests/gerrit_ui_test.py", "tests/gerrit/ui_assets_test.py") else [],
+        toolchains = TEST_EXTRA_TOOLCHAINS.get(f, []),
         deps = [
+            ":emu_core",
+            ":emu_core_testlib",
+        ] if f in CORE_ONLY_TEST_FILES else [
             ":emu_dev_cli_lib",
             ":emu_dev_cli_testlib",
         ],
     )
-    for f in glob([
-        "tests/*_test.py",
-        "tests/clients/*_test.py",
-        "tests/commands/*_test.py",
-        "tests/core/*_test.py",
-        "tests/gerrit/*_test.py",
-        "tests/refactoring/*_test.py",
-        "tests/workflows/*_test.py",
-    ])
+    for f in _ALL_PY_TEST_SRCS
 ]
 
 test_suite(
     name = "all_tests",
     tests = [
-        f.replace("tests/", "").replace("/", "_").replace(".py", "")
-        for f in glob(
-            [
-                "tests/*_test.py",
-                "tests/clients/*_test.py",
-                "tests/commands/*_test.py",
-                "tests/core/*_test.py",
-                "tests/gerrit/*_test.py",
-                "tests/refactoring/*_test.py",
-                "tests/workflows/*_test.py",
-            ],
-            exclude = ["tests/*benchmark*_test.py"],
-        )
-    ] + [":gerrit_ui_react_test"],
+        ":" + f.replace("tests/", "").replace("/", "_").replace(".py", "")
+        for f in _ALL_PY_TEST_SRCS
+        if "benchmark" not in f
+    ] + STANDALONE_TEST_TARGETS + [
+        ":gerrit_ui_react_test",
+    ],
 )

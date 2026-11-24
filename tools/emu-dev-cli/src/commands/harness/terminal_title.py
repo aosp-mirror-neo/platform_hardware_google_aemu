@@ -66,7 +66,7 @@ from commands.harness.ledger import (  # noqa: E402
     get_harness_base_dir,
     sanitize_conversation_id,
 )
-from commands.harness.shell_segments import iter_command_segments  # noqa: E402
+from core.shell_segments import iter_command_segments  # noqa: E402
 from lib.path_utils import atomic_write_text, read_json_dict  # noqa: E402
 
 OSC_TITLE_PREFIX: str = "\033]0;"

@@ -18,32 +18,40 @@ init:
     cmd: "python3 {workflow_dir}/../common/git_commit/verifier_cli.py --mode=setup-msg-files {current-msg-file} {proposed-msg-file}"
 
 steps:
+  # Keep the commit-dialect rules below in sync with
+  # workflows/create_commit/workflow.yaml and `lib.commit_dialects.DIALECT_SPECS`
+  # (defined in src/lib/commit_dialect_specs.py).
   - step: 0
     title: Draft Proposed Commit Message
     prompt: |
       Please copy the current commit message for the commit you wish to amend into '{current-msg-file}',
       and write the new proposed amended commit message into '{proposed-msg-file}'.
-      Follow Gerrit and Semantic Commit Message guidelines:
+      Follow the target repository's commit-message dialect (resolved from `lib.commit_dialects.DIALECT_SPECS` via the Gerrit project / `.repo` manifest / remote URL / repo path, never the branch name):
       1. Structure:
-         <type>[optional scope]: <description>
+         <type>[optional scope]: <description>   # aemu_semantic (aemu/goldfish/qemu; default fallback)
+         [Feature] <Summary>                     # studio_bracket (tools/base, tools/adt/idea, tools/vendor/google)
+         [Subsystem] <Summary>                   # android_platform (qball, extended-reality, frameworks, packages, system)
+         <summary>                               # generic (hardware/google/gfxstream; freeform dialect)
 
          [body]
 
          [footer(s)]
       2. Subject Line Constraints:
-         - Length: at most 50 characters, with no leading or trailing whitespace
-         - Format: '<type>[optional scope]: <description>'
-         - Allowed <type> (mandatory): feat, fix, build, docs, chore, test, refactor, perf, style
-         - Grammar & Style: use the imperative mood (e.g. "Add", "Fix", "Refactor"), capitalize the first letter of <description>, and do NOT include a trailing period ('.')
+         - aemu_semantic: at most 50 characters, format '<type>[optional scope]: <description>', allowed <type> (mandatory): feat, fix, build, docs, chore, test, refactor, perf, style
+         - studio_bracket: at most 72 characters, format '[Feature] <Summary>' (no `Flag:` trailer)
+         - android_platform: preferred 50 characters (hard max 72), format '[Subsystem] <Summary>', no confidential hardware codenames (go/xr-banned-word)
+         - generic: preferred 50 characters (hard max 72), freeform summary line (body and Bug:/Test: footers optional)
+         - No leading or trailing whitespace
+         - Grammar & Style: use the imperative mood (e.g. "Add", "Fix", "Refactor"), capitalize the first letter of <description> (optional in `generic`), and do NOT include a trailing period ('.')
       3. Separation & Body:
          - Separate the subject from the body with a blank line, and separate the body from the footers with a blank line
-         - Include a non-empty explanatory body wrapped at 72 characters explaining what and why vs. how (exempt: markdown code blocks, quotes, indented text, or URLs)
+         - Include a non-empty explanatory body (optional in `generic`) wrapped at 72 characters explaining what and why vs. how (exempt: markdown code blocks, quotes, indented text, or URLs)
       4. Footers & Bug Relevance:
-         - Include a 'Bug: ' line with a bug number (e.g. 'Bug: 12345678') or 'Bug: N/A' (cross-check the referenced Buganizer issue against the code changes to verify the bug exists and is relevant to the change)
-         - Include a 'Test: ' line describing the verification command or procedure, or 'TEST: N/A'
+         - Include a 'Bug: ' line with a bug number (e.g. 'Bug: 12345678') or 'Bug: N/A' (optional in `generic`; cross-check the referenced Buganizer issue against the code changes to verify the bug exists and is relevant to the change)
+         - Include a 'Test: ' line describing the verification command or procedure, or 'TEST: N/A' (optional in `generic`)
          - Exactly one Gerrit Change-Id line must be present and unmodified: match the Change-Id from '{current-msg-file}' (do not duplicate or include multiple Change-Id lines)
          - Include 'BREAKING CHANGE: <description>' in the footers if introducing breaking API changes
-         - No 'Tag=' or 'CONV=' lines
+         - No 'TAG=', 'CONV=', 'CONVERSATION=', 'AGY=', or 'ORIGINAL_AUTHOR=' trailers (case-insensitive; and no 'Flag:' in `studio_bracket`)
          - No trailing spaces on any line, no leading spaces on subject or footer lines, no '#' comment lines, and no consecutive blank lines
     verifier_cmd: "python3 {workflow_dir}/../common/git_commit/verifier_cli.py --mode=verify-proposed-msg {proposed-msg-file} --current-file {current-msg-file} --base-commit-file {base-commit-file} --cwd \"{repo}\""
     error_prompt: |

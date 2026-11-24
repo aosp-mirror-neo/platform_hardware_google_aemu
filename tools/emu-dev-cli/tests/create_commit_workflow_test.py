@@ -28,6 +28,7 @@ _SRC_DIR = os.path.join(_EMU_DEV_CLI_DIR, "src")
 
 
 from commands.workflow import find_workflow_target, list_available_workflows
+from testlib.commit_fixtures import make_remote_git_dir
 from testlib.git_repo import TempGitRepo
 from testlib.workflows import WorkflowTestCase
 from workflows.common.git_commit import (
@@ -250,6 +251,48 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
             )
             self.assertEqual(res.returncode, 1)
             self.assertIn("not a Git repository", res.stderr)
+
+    def test_workflow_yaml_forwards_cwd_and_lists_dialects(self):
+        wf_data = load_yaml(Path(self.workflow_yaml))
+        step0 = wf_data["steps"][0]
+        self.assertIn('--cwd "{repo}"', step0["verifier_cmd"])
+        self.assertIn("studio_bracket", step0["prompt"])
+        self.assertIn("android_platform", step0["prompt"])
+        self.assertIn("generic", step0["prompt"])
+        self.assertIn("aemu_semantic (aemu/goldfish/qemu; default fallback)", step0["prompt"])
+        self.assertNotIn("freeform fallback dialect", step0["prompt"])
+        self.assertIn("DIALECT_SPECS", step0["prompt"])
+
+    def test_verify_proposed_msg_accepts_studio_bracket_and_rejects_flag_trailer(self):
+        ok_msg = (
+            "[Inspector] Display pairing status inside layout tree cleanly\n\n"
+            "Provide concise body context for the inspector entry.\n\n"
+            "Bug: 485291270\n"
+            "Test: bazel test //tools/base/...\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            studio_repo = make_remote_git_dir(
+                Path(tmpdir) / "studio-main" / "tools" / "base",
+                "https://android.googlesource.com/platform/tools/base",
+            )
+            msg_file = Path(tmpdir) / "proposed.txt"
+            with self.subTest(case="valid_studio_bracket"):
+                msg_file.write_text(ok_msg, encoding="utf-8")
+                res_ok = subprocess.run(
+                    [sys.executable, self.verify_proposed_msg_py, str(msg_file), "--cwd", str(studio_repo)],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            with self.subTest(case="forbidden_flag_trailer"):
+                msg_file.write_text(ok_msg + "Flag: EXEMPT bugfix\n", encoding="utf-8")
+                res_flag = subprocess.run(
+                    [sys.executable, self.verify_proposed_msg_py, str(msg_file), "--cwd", str(studio_repo)],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_flag.returncode, 1)
+                self.assertIn("Flag:", res_flag.stderr)
 
 
 if __name__ == "__main__":

@@ -5395,6 +5395,129 @@ class TestNetsimWindowsTrackerAndLoggedIniGate(unittest.TestCase):
                 self.assertIn(['capture', 'patch', 'off', '1', 'Phone', 'WIFI'],
                               cli_calls)
 
+    def test_build_summary_snapshot_single_source_sorting_and_device_filter(
+            self):
+        import dataclasses
+        import emulator_resource_monitor as erm
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tracker = erm.NetsimTracker(pcap_dir='',
+                                        pcap_max_mb=500,
+                                        enable_log=False,
+                                        out_dir=tmpdir)
+            tracker.restart_count = 2
+            tracker.stale_inis = {
+                os.path.join(tmpdir, 'z_stale.ini'): {},
+                os.path.join(tmpdir, 'a_stale.ini'): {},
+            }
+            tracker.daemons = {
+                (200, 20.0): {
+                    'pid': 200,
+                    'create_time': 20.0,
+                    'spawner': 'EMULATOR',
+                    'version': '1.0.31',
+                    'grpc_port': 43929,
+                    'netsim_daemon_ready_s': 0.25,
+                    'exited': False,
+                    'orphaned': False,
+                    'client_mode_recorded': False,
+                },
+                (100, 10.0): {
+                    'pid': 100,
+                    'create_time': 10.0,
+                    'spawner': 'EXTERNAL',
+                    'version': '1.0.30',
+                    'grpc_port': 43928,
+                    'netsim_daemon_ready_s': 0.1,
+                    'exited': False,
+                    'orphaned': True,
+                    'client_mode_recorded': False,
+                },
+                (300, 30.0): {
+                    'pid': 300,
+                    'create_time': 30.0,
+                    'spawner': 'CLI',
+                    'version': None,
+                    'grpc_port': None,
+                    'netsim_daemon_ready_s': None,
+                    'exited': True,
+                    'orphaned': False,
+                    'client_mode_recorded': True,
+                },
+            }
+            tracker.emulator_records = {
+                'Z_AVD_emulator-5556': {
+                    'serial': 'emulator-5556',
+                    'avd_id': 'Z_AVD',
+                    'device_name': 'Z Phone',
+                    'state': 'CONNECTED',
+                    'ambiguous': False,
+                    'netsim_daemon_ready_s': 0.2,
+                    'netsim_connect_s': 0.4,
+                    'chip_attach_s': {
+                        'WIFI': (0.8, False),
+                        'BT': (0.3, True),
+                    },
+                    'unknown_chip_count': 0,
+                    'wifi_associated_s': 1.2,
+                    'disconnect_count': 1,
+                    'connected_total_s': 5.0,
+                    'connected_start_mono': 10.0,
+                    'missing_since_mono': None,
+                },
+                'A_AVD_emulator-5554': {
+                    'serial': 'emulator-5554',
+                    'avd_id': 'A_AVD',
+                    'device_name': 'A Phone',
+                    'state': 'CONNECTING',
+                    'ambiguous': False,
+                    'netsim_daemon_ready_s': None,
+                    'netsim_connect_s': None,
+                    'chip_attach_s': {},
+                    'unknown_chip_count': 2,
+                    'wifi_associated_s': None,
+                    'disconnect_count': 0,
+                    'connected_total_s': 0.0,
+                    'connected_start_mono': None,
+                    'missing_since_mono': None,
+                },
+            }
+            tracker.pcap_mgr.copied_files = {
+                'b.pcap': (200, 1),
+                'a.pcap': (100, 1),
+            }
+            tracker.pcap_mgr.skipped_notes = ['note1']
+
+            snap = tracker.build_summary_snapshot(now_mono=15.0)
+            self.assertTrue(dataclasses.is_dataclass(snap))
+            # Frozen dataclass enforces immutability.
+            with self.assertRaises(dataclasses.FrozenInstanceError):
+                snap.restart_count = 99  # type: ignore[misc]
+            # Client-mode daemon excluded; remaining sorted by (create_time, pid).
+            self.assertEqual([d.pid for d in snap.daemons], [100, 200])
+            self.assertEqual(snap.daemons[0].status, erm.DaemonStatus.ORPHANED)
+            self.assertEqual(snap.daemons[1].status, erm.DaemonStatus.RUNNING)
+            self.assertEqual(snap.stale_inis, ('a_stale.ini', 'z_stale.ini'))
+            self.assertEqual([e.key for e in snap.emulators],
+                             ['A_AVD_emulator-5554', 'Z_AVD_emulator-5556'])
+            self.assertEqual([c.kind for c in snap.emulators[1].chips],
+                             ['BT', 'WIFI'])
+            self.assertEqual(snap.emulators[1].connected_time_s, 10.0)
+            self.assertEqual([f.path for f in snap.pcap.files],
+                             ['a.pcap', 'b.pcap'])
+
+            # Single source of truth: text formatting equals snapshot formatting.
+            self.assertEqual(tracker.format_summary_sections(now_mono=15.0),
+                             tracker.format_summary_sections_for_snapshot(snap))
+
+            # Device filter scopes emulators while preserving host-wide daemons/stale_inis.
+            target = erm.DeviceTarget.parse('Z Phone')
+            scoped = tracker.build_summary_snapshot(now_mono=15.0,
+                                                    device_filter=target)
+            self.assertEqual([e.key for e in scoped.emulators],
+                             ['Z_AVD_emulator-5556'])
+            self.assertEqual([d.pid for d in scoped.daemons], [100, 200])
+            self.assertEqual(scoped.stale_inis, ('a_stale.ini', 'z_stale.ini'))
+
 
 if __name__ == '__main__':
     unittest.main()

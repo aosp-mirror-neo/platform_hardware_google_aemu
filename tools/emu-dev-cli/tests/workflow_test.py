@@ -613,6 +613,670 @@ steps:
             self.assertEqual(rc, 0)
 
 
+class FormalWorkflowSpecsTest(unittest.TestCase):
+    """Validates declarative formal workflow YAMLs and test-driven-bug-fixer schema."""
+
+    _BUILTIN_PLACEHOLDERS = frozenset({
+        "workflow_name",
+        "workflow_dir",
+        "state_id",
+        "cache-dir",
+        "cache_dir",
+        "output-dir",
+        "output_dir",
+        "step",
+        "iteration",
+        "retries",
+        "max_retries",
+        "verifier_error",
+        "verifier_output",
+        "continuation_cmd",
+    })
+
+    @staticmethod
+    def _collect_strings(obj):
+        if isinstance(obj, str):
+            yield obj
+        elif isinstance(obj, list):
+            for item in obj:
+                yield from FormalWorkflowSpecsTest._collect_strings(item)
+        elif isinstance(obj, dict):
+            for v in obj.values():
+                yield from FormalWorkflowSpecsTest._collect_strings(v)
+
+    def _assert_all_placeholders_valid(self, spec_path: str) -> dict:
+        import re
+        import yaml
+
+        with open(spec_path, "r", encoding="utf-8") as fh:
+            spec = yaml.safe_load(fh)
+        self.assertIsInstance(spec, dict)
+        allowed = set(self._BUILTIN_PLACEHOLDERS)
+        for arg in spec.get("args") or []:
+            if isinstance(arg, dict) and arg.get("name"):
+                allowed.add(arg["name"])
+        for key in (spec.get("init") or {}):
+            if not str(key).startswith("_"):
+                allowed.add(str(key))
+        for step in spec.get("steps") or []:
+            sub = step.get("workflow")
+            if isinstance(sub, dict):
+                sub_name = sub.get("name", "")
+                for parent_k in (sub.get("outputs") or {}).values():
+                    allowed.add(str(parent_k))
+                    if sub_name:
+                        allowed.add(f"{sub_name}.{parent_k}")
+
+        pat = re.compile(r"\{([a-zA-Z0-9_.-]+)\}")
+        unknown = []
+        for s in self._collect_strings(spec):
+            for m in pat.finditer(s):
+                tok = m.group(1)
+                if tok not in allowed:
+                    unknown.append(tok)
+        self.assertEqual(
+            unknown,
+            [],
+            f"Unsupported placeholder(s) in {spec_path}: {unknown}",
+        )
+        return spec
+
+    def test_formal_workflows_discovered_hermetically(self):
+        from unittest import mock
+        from workflows.core.yaml_runner import WorkflowRegistry
+
+        self.addCleanup(WorkflowRegistry.clear)
+        WorkflowRegistry.clear()
+        with mock.patch("commands.workflow.get_source_directory", return_value=None):
+            workflows = list_available_workflows()
+
+        for expected in ("statechart-audit", "lean-invariant-check"):
+            self.assertIn(expected, workflows)
+            wf = workflows[expected]
+            self.assertEqual(wf["name"], expected)
+            self.assertEqual(wf["target_type"], "yaml")
+            self.assertTrue(os.path.isfile(wf["target_path"]))
+
+    def test_statechart_audit_and_lean_invariant_yaml_contracts(self):
+        sc_path = os.path.join(
+            ROOT_DIR, "workflows", "statechart_audit", "workflow.yaml"
+        )
+        lean_path = os.path.join(
+            ROOT_DIR, "workflows", "lean_invariant_check", "workflow.yaml"
+        )
+        self.assertTrue(os.path.isfile(sc_path))
+        self.assertTrue(os.path.isfile(lean_path))
+
+        sc_spec = self._assert_all_placeholders_valid(sc_path)
+        lean_spec = self._assert_all_placeholders_valid(lean_path)
+
+        self.assertEqual(sc_spec["name"], "statechart-audit")
+        self.assertEqual(lean_spec["name"], "lean-invariant-check")
+        self.assertGreaterEqual(len(sc_spec["steps"]), 3)
+        self.assertGreaterEqual(len(lean_spec["steps"]), 3)
+        self.assertIsNone(sc_spec["steps"][-1].get("verifier_cmd"))
+        self.assertIsNone(lean_spec["steps"][-1].get("verifier_cmd"))
+
+        # Interactive exit-0 steps must omit unreachable `max_retries`.
+        for label, spec in (
+            ("statechart-audit", sc_spec),
+            ("lean-invariant-check", lean_spec),
+        ):
+            self.assertIsInstance(spec["init"]["formal-dir"], dict, label)
+            formal_cmd = spec["init"]["formal-dir"]["cmd"]
+            self.assertIn("formal_workflow_helper.py", formal_cmd)
+            self.assertIn("--mode=formal-dir", formal_cmd)
+            self.assertIn("--slug={slug}", formal_cmd)
+            self.assertIn("--state-id={state_id}", formal_cmd)
+            for idx in (0, 1):
+                self.assertNotIn("max_retries", spec["steps"][idx], label)
+            step2_cmd = " ".join(spec["steps"][2]["verifier_cmd"])
+            self.assertIn("formal_workflow_helper.py", step2_cmd)
+            self.assertIn("--mode=verify-report", step2_cmd)
+            self.assertEqual(spec["steps"][2].get("max_retries"), 3)
+
+        # No broken verifier invocations referencing missing `emu-dev-cli formal`.
+        for label, spec in (
+            ("statechart-audit", sc_spec),
+            ("lean-invariant-check", lean_spec),
+        ):
+            for step in spec["steps"]:
+                vcmd = step.get("verifier_cmd")
+                if vcmd is None:
+                    continue
+                flat = " ".join(vcmd) if isinstance(vcmd, list) else str(vcmd)
+                self.assertNotIn(
+                    "formal ", flat, msg=f"{label} step verifier uses missing CLI"
+                )
+
+        # Validate hygiene (no google3/depot paths, no UseZGC, no tabs).
+        for path in (sc_path, lean_path):
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = fh.read()
+            for forbidden in ("google3/", "//depot/", "/google/src/", "UseZGC"):
+                self.assertNotIn(forbidden, raw, msg=f"Forbidden token in {path}")
+            self.assertNotIn("\t", raw, msg=f"Tab indentation in {path}")
+
+        with open(sc_path, "r", encoding="utf-8") as fh:
+            sc_raw = fh.read()
+        self.assertIn("TypeOK", sc_raw)
+        self.assertIn("UNCHANGED", sc_raw)
+        self.assertIn("UseParallelGC", sc_raw)
+        self.assertIn(".tla", sc_raw)
+
+        # lean-invariant-check must require a concrete --witness on quantified k >= 1 theorems.
+        lean_args = {a["name"]: a for a in lean_spec.get("args", [])}
+        self.assertIn("witness", lean_args)
+        with open(lean_path, "r", encoding="utf-8") as fh:
+            lean_raw = fh.read()
+        self.assertIn("--witness", lean_raw)
+        self.assertIn("k >= 1", lean_raw)
+        self.assertIn("sorry", lean_raw)
+        self.assertIn("axiom", lean_raw)
+        self.assertIn("autoImplicit false", lean_raw)
+
+    def test_formal_workflows_step_execution_and_report_gate(self):
+        from pathlib import Path
+        import tempfile
+        from unittest import mock
+        from workflows.core.yaml_runner import (
+            execute_workflow_step,
+            init_workflow_session,
+            load_state_yaml,
+        )
+
+        for wf_dir, wf_name, extra_args in (
+            ("statechart_audit", "statechart-audit", ["--slug", "lease_测试"]),
+            (
+                "lean_invariant_check",
+                "lean-invariant-check",
+                [
+                    "--slug",
+                    "codec_é",
+                    "--theorem",
+                    "roundtrip_ok",
+                    "--witness",
+                    "roundtrip_witness",
+                ],
+            ),
+        ):
+            with self.subTest(workflow=wf_name), tempfile.TemporaryDirectory() as td:
+                spec_path = os.path.join(ROOT_DIR, "workflows", wf_dir, "workflow.yaml")
+                state_dir = os.path.join(td, "state")
+                cache_dir = os.path.join(td, "cache")
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "EMU_DEV_CLI_WORKFLOW_STATE_DIR": state_dir,
+                        "EMU_DEV_CLI_WORKFLOW_CACHE_DIR": cache_dir,
+                    },
+                ):
+                    sid = init_workflow_session(spec_path, extra_args)
+                    sf = os.path.join(state_dir, wf_name, f"STATE-{sid}.yaml")
+                    st = load_state_yaml(sf)
+                    formal_dir = st["metadata"]["formal-dir"]
+                    self.assertFalse(formal_dir.startswith("~"))
+                    expected_formal_root = (
+                        Path.home().resolve()
+                        / ".cache"
+                        / "emu-dev-cli"
+                        / "formal"
+                        / wf_name
+                    )
+                    self.assertEqual(Path(formal_dir).parent, expected_formal_root)
+
+                    report_file = st["metadata"]["report-file"]
+                    Path(report_file).resolve().relative_to(Path(cache_dir).resolve())
+
+                    out_buf = io.StringIO()
+                    err_buf = io.StringIO()
+                    # Step 0 prompt -> Step 0 pass -> Step 1 pass -> Step 2 entered.
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_buf
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_buf
+                        ),
+                        0,
+                    )
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_buf
+                        ),
+                        0,
+                    )
+                    self.assertEqual(load_state_yaml(sf)["step"], 2)
+
+                    # Step 2 fails when report file is missing.
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_buf
+                        ),
+                        1,
+                    )
+                    # Step 2 fails on symlink and emits a distinct symlink message.
+                    real_target = os.path.join(td, "outside.md")
+                    with open(real_target, "w", encoding="utf-8") as fh:
+                        fh.write("# Outside\n")
+                    os.symlink(real_target, report_file)
+                    err_sym = io.StringIO()
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_sym
+                        ),
+                        1,
+                    )
+                    self.assertIn("symlink", err_sym.getvalue().lower())
+                    os.unlink(report_file)
+
+                    # Step 2 passes once a non-empty regular report file exists.
+                    with open(report_file, "w", encoding="utf-8") as fh:
+                        fh.write("# Formal Audit Report 🚀\n")
+                    self.assertEqual(
+                        execute_workflow_step(
+                            spec_path, sid, output_stream=out_buf, error_stream=err_buf
+                        ),
+                        0,
+                    )
+                    self.assertEqual(load_state_yaml(sf)["state"], "DONE")
+
+    def test_formal_workflows_reject_unsafe_slugs(self):
+        import tempfile
+        from unittest import mock
+        from workflows.core.yaml_runner import init_workflow_session
+
+        bad_slugs = (
+            "",
+            "   ",
+            "../../escape",
+            "..\\escape",
+            "a/b",
+            "-leading",
+            "bad'quote",
+            'bad"quote',
+            "bad\nslug",
+            "x" * 65,
+        )
+        for wf_dir in ("statechart_audit", "lean_invariant_check"):
+            spec_path = os.path.join(ROOT_DIR, "workflows", wf_dir, "workflow.yaml")
+            with tempfile.TemporaryDirectory() as td:
+                with mock.patch.dict(
+                    os.environ,
+                    {
+                        "EMU_DEV_CLI_WORKFLOW_STATE_DIR": os.path.join(td, "state"),
+                        "EMU_DEV_CLI_WORKFLOW_CACHE_DIR": os.path.join(td, "cache"),
+                    },
+                ):
+                    for bad_slug in bad_slugs:
+                        with self.subTest(wf=wf_dir, slug=repr(bad_slug)):
+                            with self.assertRaises(RuntimeError):
+                                init_workflow_session(
+                                    spec_path, [f"--slug={bad_slug}"]
+                                )
+
+    def test_formal_report_helper_boundary_gates(self):
+        import errno
+        from pathlib import Path
+        import tempfile
+        from unittest import mock
+        from workflows.common import formal_workflow_helper as fwh
+
+        with tempfile.TemporaryDirectory() as td:
+            base = Path(td)
+            self.assertIn("missing", (fwh.verify_report_file(base / "none.md") or "").lower())
+            self.assertIn("placeholder", (fwh.verify_report_file("{report-file}") or "").lower())
+
+            empty = base / "empty.md"
+            empty.write_bytes(b"")
+            self.assertIn("empty", (fwh.verify_report_file(empty) or "").lower())
+
+            ws = base / "ws.md"
+            ws.write_text("  \n\t\r\n  ", encoding="utf-8")
+            self.assertIn("whitespace", (fwh.verify_report_file(ws) or "").lower())
+
+            bom_ws = base / "bom_ws.md"
+            bom_ws.write_bytes(b"\xef\xbb\xbf   \n")
+            self.assertIn("whitespace", (fwh.verify_report_file(bom_ws) or "").lower())
+
+            binary = base / "bin.md"
+            binary.write_bytes(b"# title\x00data")
+            self.assertIn("nul", (fwh.verify_report_file(binary) or "").lower())
+
+            bad_utf8 = base / "bad.md"
+            bad_utf8.write_bytes(b"\xff\xfe# report")
+            bad_utf8_err = fwh.verify_report_file(bad_utf8) or ""
+            self.assertIn("utf-8", bad_utf8_err.lower())
+            self.assertIn("position 0", bad_utf8_err)
+            self.assertIn("invalid start byte", bad_utf8_err)
+
+            truncated = base / "trunc.md"
+            truncated.write_bytes(b"# ok \xc3")
+            trunc_err = fwh.verify_report_file(truncated) or ""
+            self.assertIn("utf-8", trunc_err.lower())
+            self.assertIn("unexpected end of data", trunc_err)
+
+            dangling = base / "dangling.md"
+            os.symlink(base / "does_not_exist.md", dangling)
+            self.assertIn("symlink", (fwh.verify_report_file(dangling) or "").lower())
+
+            subdir = base / "subdir.md"
+            subdir.mkdir()
+            self.assertIn("non-regular", (fwh.verify_report_file(subdir) or "").lower())
+
+            if os.name == "posix" and hasattr(os, "mkfifo"):
+                fifo = base / "fifo.md"
+                os.mkfifo(fifo)
+                self.assertIn("non-regular", (fwh.verify_report_file(fifo) or "").lower())
+
+            # Multibyte UTF-8 boundary scanning cases at `max_scan_bytes`.
+            split_ok = base / "split.md"
+            split_ok.write_bytes(b"a" * 3 + "🚀".encode("utf-8") + b"\n")
+            self.assertIsNone(fwh.verify_report_file(split_ok, max_scan_bytes=5))
+
+            ws_emoji = base / "ws_emoji.md"
+            ws_emoji.write_bytes(b" " * 3 + "🚀".encode("utf-8"))
+            self.assertIsNone(fwh.verify_report_file(ws_emoji, max_scan_bytes=5))
+
+            four_byte_lead = base / "lead_4b.md"
+            four_byte_lead.write_bytes(b"aaaa" + "🚀".encode("utf-8"))
+            self.assertIsNone(
+                fwh.verify_report_file(four_byte_lead, max_scan_bytes=5)
+            )
+
+            bad_cont = base / "bad_cont.md"
+            bad_cont.write_bytes(b"aaaa\xc3\x28")
+            bad_cont_err = fwh.verify_report_file(bad_cont, max_scan_bytes=5) or ""
+            self.assertIn("utf-8", bad_cont_err.lower())
+            self.assertIn("invalid continuation byte", bad_cont_err)
+
+            trunc_emoji = base / "trunc_emoji.md"
+            trunc_emoji.write_bytes(b"aaa\xf0\x9f\x9a")
+            trunc_e_err = (
+                fwh.verify_report_file(trunc_emoji, max_scan_bytes=5) or ""
+            )
+            self.assertIn("utf-8", trunc_e_err.lower())
+            self.assertIn("unexpected end of data", trunc_e_err)
+
+            trunc_4b_lead = base / "trunc_4b_lead.md"
+            trunc_4b_lead.write_bytes(b"aaaa\xf0\x9f\x9a")
+            self.assertIn(
+                "unexpected end of data",
+                fwh.verify_report_file(trunc_4b_lead, max_scan_bytes=5) or "",
+            )
+
+            bad_4b_cont = base / "bad_4b_cont.md"
+            bad_4b_cont.write_bytes(b"aaaa\xf0\x9f\x9a\x28")
+            self.assertIn(
+                "invalid continuation byte",
+                fwh.verify_report_file(bad_4b_cont, max_scan_bytes=5) or "",
+            )
+
+            nul_drain = base / "nul_drain.md"
+            nul_drain.write_bytes(b"aaaa\xf0\x00")
+            self.assertIn(
+                "nul",
+                (fwh.verify_report_file(nul_drain, max_scan_bytes=5) or "").lower(),
+            )
+
+            bom_only = base / "bom_only.md"
+            bom_only.write_bytes(b"\xef\xbb\xbf")
+            self.assertIn(
+                "whitespace",
+                (fwh.verify_report_file(bom_only, max_scan_bytes=2) or "").lower(),
+            )
+
+            for bad_limit in (0, -1, -100, False, True):
+                with self.subTest(bad_limit=repr(bad_limit)):
+                    with self.assertRaises(ValueError):
+                        fwh.verify_report_file(
+                            split_ok, max_scan_bytes=bad_limit
+                        )
+
+            # Simulate symlink swap race caught by `os.open(..., O_NOFOLLOW)`.
+            reg = base / "race.md"
+            reg.write_text("# Valid\n", encoding="utf-8")
+            orig_open = os.open
+
+            def _eloop_open(p, flags, *args):
+                if Path(p) == reg:
+                    raise OSError(errno.ELOOP, "symlink loop")
+                return orig_open(p, flags, *args)
+
+            with mock.patch("os.open", side_effect=_eloop_open):
+                self.assertIn("symlink", (fwh.verify_report_file(reg) or "").lower())
+
+            # CLI entrypoint `main` returns 0 on valid report / formal-dir and 1 on errors.
+            ok_out = io.StringIO()
+            with mock.patch("sys.stdout", ok_out):
+                rc_dir = fwh.main([
+                    "--mode=formal-dir",
+                    "--workflow=statechart-audit",
+                    "--slug=lease_测试",
+                    "--state-id=-dash01",
+                ])
+            self.assertEqual(rc_dir, 0)
+            self.assertTrue(ok_out.getvalue().strip().endswith("lease_测试--dash01"))
+            self.assertEqual(fwh.main(["--mode=verify-report", f"--path={reg}"]), 0)
+            with mock.patch("sys.stderr", io.StringIO()):
+                self.assertEqual(
+                    fwh.main([
+                        "--mode=formal-dir",
+                        "--workflow=statechart-audit",
+                        "--slug=../escape",
+                        "--state-id=abc1",
+                    ]),
+                    1,
+                )
+                self.assertEqual(
+                    fwh.main([
+                        "--mode=verify-report",
+                        f"--path={base / 'none.md'}",
+                    ]),
+                    1,
+                )
+
+    def test_formal_dir_validation_errors_symlinks_and_home_failures(self):
+        from pathlib import Path
+        import tempfile
+        from unittest import mock
+        from workflows.common import formal_workflow_helper as fwh
+
+        # Descriptive ValueError diagnostics for slug, workflow, and state-id.
+        with self.assertRaises(ValueError) as wf_ctx:
+            fwh.resolve_formal_dir("bad/wf!", "audit", "s1")
+        self.assertIn("bad/wf!", str(wf_ctx.exception))
+        self.assertIn("[A-Za-z0-9][A-Za-z0-9_-]{0,63}", str(wf_ctx.exception))
+
+        with self.assertRaises(ValueError) as sid_ctx:
+            fwh.resolve_formal_dir("statechart-audit", "audit", "bad id")
+        self.assertIn("bad id", str(sid_ctx.exception))
+        self.assertIn("[A-Za-z0-9_-]{1,64}", str(sid_ctx.exception))
+
+        with self.assertRaises(ValueError) as char_ctx:
+            fwh.validate_slug("a" * 65)
+        self.assertIn("64", str(char_ctx.exception))
+        self.assertIn("65", str(char_ctx.exception))
+        self.assertIn("...", str(char_ctx.exception))
+
+        with self.assertRaises(ValueError) as byte_ctx:
+            fwh.validate_slug("测" * 43)
+        self.assertIn("128", str(byte_ctx.exception))
+        self.assertIn("129", str(byte_ctx.exception))
+
+        # Empty, whitespace, NUL, newline, and placeholder `home_dir` rejected.
+        for bad_home in (
+            "",
+            "   ",
+            "/tmp/bad\x00home",
+            "/tmp/bad\nhome",
+            "{home-dir}",
+        ):
+            with self.subTest(bad_home=repr(bad_home)):
+                with self.assertRaises(ValueError):
+                    fwh.resolve_formal_dir(
+                        "statechart-audit",
+                        "audit",
+                        "abc1",
+                        home_dir=bad_home,
+                    )
+
+        # Unset HOME (`Path.home()` raises RuntimeError) handled cleanly by `main()`.
+        err_home = io.StringIO()
+        with (
+            mock.patch.object(
+                Path, "home", side_effect=RuntimeError("no home dir")
+            ),
+            mock.patch("sys.stderr", err_home),
+        ):
+            rc = fwh.main([
+                "--mode=formal-dir",
+                "--workflow=statechart-audit",
+                "--slug=audit",
+                "--state-id=abc1",
+            ])
+        self.assertEqual(rc, 1)
+        self.assertIn("no home dir", err_home.getvalue())
+
+        # Symlinked ~/.cache itself is allowed, while symlinks at `formal`,
+        # `base`, or `target` are rejected.
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            outside = root / "outside"
+            outside.mkdir()
+
+            ext_cache = root / "fast_cache"
+            ext_cache.mkdir()
+            h_ok = root / "home_cache_link"
+            h_ok.mkdir()
+            os.symlink(ext_cache, h_ok / ".cache")
+            resolved = fwh.resolve_formal_dir(
+                "statechart-audit", "audit", "abc1", home_dir=h_ok
+            )
+            self.assertEqual(
+                resolved,
+                h_ok.resolve()
+                / ".cache"
+                / "emu-dev-cli"
+                / "formal"
+                / "statechart-audit"
+                / "audit-abc1",
+            )
+
+            # Symlink at `emu-dev-cli` cache dir.
+            h_cli = root / "home_sym_cli"
+            (h_cli / ".cache").mkdir(parents=True)
+            os.symlink(outside, h_cli / ".cache" / "emu-dev-cli")
+            with self.assertRaises(ValueError) as sym_c:
+                fwh.resolve_formal_dir(
+                    "statechart-audit", "audit", "abc1", home_dir=h_cli
+                )
+            self.assertIn("symlink", str(sym_c.exception).lower())
+
+            # Symlink at `formal`.
+            h_formal = root / "home_sym_formal"
+            (h_formal / ".cache" / "emu-dev-cli").mkdir(parents=True)
+            os.symlink(outside, h_formal / ".cache" / "emu-dev-cli" / "formal")
+            with self.assertRaises(ValueError) as sym_f:
+                fwh.resolve_formal_dir(
+                    "statechart-audit", "audit", "abc1", home_dir=h_formal
+                )
+            self.assertIn("symlink", str(sym_f.exception).lower())
+
+            # Symlink at `base` (<workflow>).
+            h_base = root / "home_sym_base"
+            (h_base / ".cache" / "emu-dev-cli" / "formal").mkdir(parents=True)
+            os.symlink(
+                outside,
+                h_base
+                / ".cache"
+                / "emu-dev-cli"
+                / "formal"
+                / "statechart-audit",
+            )
+            with self.assertRaises(ValueError) as sym_b:
+                fwh.resolve_formal_dir(
+                    "statechart-audit", "audit", "abc1", home_dir=h_base
+                )
+            self.assertIn("symlink", str(sym_b.exception).lower())
+
+            # Dangling symlink at `target` (<slug>-<state-id>).
+            h_tgt = root / "home_sym_target"
+            wf_dir = (
+                h_tgt
+                / ".cache"
+                / "emu-dev-cli"
+                / "formal"
+                / "statechart-audit"
+            )
+            wf_dir.mkdir(parents=True)
+            os.symlink(root / "dangling_dest", wf_dir / "audit-abc1")
+            with self.assertRaises(ValueError) as sym_t:
+                fwh.resolve_formal_dir(
+                    "statechart-audit", "audit", "abc1", home_dir=h_tgt
+                )
+            self.assertIn("symlink", str(sym_t.exception).lower())
+
+    def test_tdd_bug_fixer_workflow_schema_and_placeholders(self):
+        from workflows.core.yaml_runner import build_cmd_args
+
+        wf_path = os.path.join(
+            ROOT_DIR, "workflows", "test_driven_bug_fixer", "workflow.yaml"
+        )
+        spec = self._assert_all_placeholders_valid(wf_path)
+        args_by_name = {a["name"]: a for a in spec.get("args", [])}
+        self.assertIn("test-cmd", args_by_name)
+        self.assertFalse(args_by_name["test-cmd"]["required"])
+        self.assertEqual(args_by_name["test-cmd"]["default"], "")
+
+        with open(wf_path, "r", encoding="utf-8") as fh:
+            raw = fh.read()
+        self.assertNotIn("TODO: Add test execution verification", raw)
+        self.assertNotIn("test verification TODO", raw)
+
+        # Verify build_cmd_args preserves single-token `=`-joined quoting on init command.
+        init_ctx = {
+            "workflow_dir": "/wf",
+            "cache-dir": "/tmp/my cache",
+            "state_id": "-abc123",
+            "test-cmd": "bazel test --test_output=errors //demo:t",
+        }
+        init_argv = build_cmd_args(spec["init"]["test-target-file"]["cmd"], init_ctx)
+        self.assertIn("--cache-dir=/tmp/my cache", init_argv)
+        self.assertIn("--state-id=-abc123", init_argv)
+        self.assertIn(f"--test-cmd={init_ctx['test-cmd']}", init_argv)
+
+        # Verify build_cmd_args preserves single-token quoting on Step 1 and Step 3 verifiers.
+        ctx = {
+            "workflow_dir": "/wf",
+            "repo-root": "/repo",
+            "compile-cmd": "bazel build //demo:app",
+            "test-cmd": "bazel test --test_output=errors //demo:t",
+            "test-target-file": "/cache/test_target_abc12345.txt",
+            "red-verdict-file": "/cache/red_verdict_abc12345.json",
+            "green-verdict-file": "/cache/green_verdict_abc12345.json",
+        }
+        step1_argv = build_cmd_args(spec["steps"][1]["verifier_cmd"], ctx)
+        self.assertIn("--phase", step1_argv)
+        self.assertIn("test", step1_argv)
+        self.assertIn(f"--cmd={ctx['compile-cmd']}", step1_argv)
+        self.assertIn(f"--test-cmd={ctx['test-cmd']}", step1_argv)
+        self.assertIn(f"--test-target-file={ctx['test-target-file']}", step1_argv)
+        self.assertIn(f"--verdict-out={ctx['red-verdict-file']}", step1_argv)
+
+        step3_argv = build_cmd_args(spec["steps"][3]["verifier_cmd"], ctx)
+        self.assertIn("--phase", step3_argv)
+        self.assertIn("fix", step3_argv)
+        self.assertIn(f"--cmd={ctx['compile-cmd']}", step3_argv)
+        self.assertIn(f"--test-cmd={ctx['test-cmd']}", step3_argv)
+        self.assertIn(f"--test-target-file={ctx['test-target-file']}", step3_argv)
+        self.assertIn(f"--verdict-out={ctx['green-verdict-file']}", step3_argv)
+        self.assertIn(f"--prior-verdict={ctx['red-verdict-file']}", step3_argv)
+
+
 if __name__ == "__main__":
     unittest.main()
 

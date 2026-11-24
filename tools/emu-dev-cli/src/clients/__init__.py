@@ -97,6 +97,7 @@ from clients.chat_service import (
     is_bot_or_agent_chat_email,
     normalize_chat_dm_recipient,
     parse_gchat_dm_output,
+    resolve_default_chat_sender_email,
     resolve_gchat_cli_binary,
     validate_chat_dm_message,
 )
@@ -126,6 +127,7 @@ from clients.git_service import (
     FakeGitService,
     GitCommitInfo,
     GitService,
+    PrePushHook,
     ProdGitService,
 )
 from clients.oauth import (
@@ -134,10 +136,15 @@ from clients.oauth import (
     get_ssl_context,
 )
 from core.context import (
+    ActorKind,
+    ActorPolicy,
     AppConfig,
     ExecutionContext,
     FakeServiceFactory,
+    HostUidClassification,
+    PrincipalResolution,
     ProdServiceFactory,
+    SERVICE_ACTOR_POLICY,
     SERVICE_AGENT_RUNTIME,
     SERVICE_ARTIFACT,
     SERVICE_BUGANIZER,
@@ -148,6 +155,7 @@ from core.context import (
     SERVICE_PROCESS_RUNNER,
     ServiceContainer,
     ServiceFactory,
+    StateGateMode,
 )
 from core.process import (
     FakeProcessCall,
@@ -158,6 +166,8 @@ from core.process import (
 )
 
 __all__ = [
+    "ActorKind",
+    "ActorPolicy",
     "AgentDispatchRequest",
     "AgentDispatchResult",
     "AgentRuntimeService",
@@ -216,6 +226,7 @@ __all__ = [
     "GitCommitInfo",
     "GitService",
     "HEADER_QUOTA_PROJECT",
+    "HostUidClassification",
     "HttpResponse",
     "HttpStatusError",
     "HttpTransport",
@@ -229,6 +240,8 @@ __all__ = [
     "MODEL_GEMINI_NEXT",
     "MODEL_PRO",
     "OAuthTokenManager",
+    "PrePushHook",
+    "PrincipalResolution",
     "ProcessResult",
     "ProcessRunner",
     "ProdAgentRuntimeService",
@@ -239,6 +252,7 @@ __all__ = [
     "ProdGitService",
     "ProdServiceFactory",
     "ReviewPingItem",
+    "SERVICE_ACTOR_POLICY",
     "SERVICE_AGENT_RUNTIME",
     "SERVICE_ARTIFACT",
     "SERVICE_BUGANIZER",
@@ -250,6 +264,7 @@ __all__ = [
     "SIMPLE_LDAP_RE",
     "ServiceContainer",
     "ServiceFactory",
+    "StateGateMode",
     "SubprocessRunner",
     "UrllibHttpTransport",
     "build_capacitor_preamble",
@@ -276,6 +291,7 @@ __all__ = [
     "parse_issues_cli_output",
     "quote_sql_string",
     "resolve_agentapi_binary",
+    "resolve_default_chat_sender_email",
     "resolve_gchat_cli_binary",
     "resolve_standalone_cli_binary",
     "strip_ansi",

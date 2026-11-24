@@ -736,14 +736,16 @@ class TestGuestAdbErrorAndSudoValidation(test_support.MockedCmdTestCase):
 
         seen_cmds = []
 
-        def fake_subproc_run(cmd, *args, **kwargs):
-            seen_cmds.append(list(cmd))
-            res = MagicMock()
-            res.stdout = 'ok'
-            return res
+        class _FakePopen:
+
+            def __init__(self, cmd, *_a, **_kw):
+                seen_cmds.append(list(cmd))
+
+            def communicate(self, timeout=None):
+                return ('ok', None)
 
         with patch.object(erm, 'run_cmd', _REAL_RUN_CMD), \
-                patch('subprocess.run', side_effect=fake_subproc_run), \
+                patch('subprocess.Popen', _FakePopen), \
                 patch('os.geteuid', return_value=0, create=True), \
                 patch.object(erm, 'ADB_PATH', '/sdk/adb'):
             for bad_user in ('root', '-u#0', 'bad user', 'alice;id',
@@ -758,7 +760,8 @@ class TestGuestAdbErrorAndSudoValidation(test_support.MockedCmdTestCase):
                 erm.run_cmd(['adb', 'devices'])
             self.assertEqual(
                 seen_cmds,
-                [['sudo', '-n', '-u', 'alice.dev-1_ok', '/sdk/adb', 'devices']])
+                [['sudo', '-n', '-u', 'alice.dev-1_ok', '--', '/sdk/adb',
+                  'devices']])
 
         if os.name != 'posix' or not hasattr(os, 'getuid'):
             self.skipTest('the rest of this test needs POSIX ownership')
@@ -795,6 +798,193 @@ class TestGuestAdbErrorAndSudoValidation(test_support.MockedCmdTestCase):
                     patch.dict(os.environ, {'SUDO_USER': '-bad'}, clear=False):
                 erm.find_adb()
         self.assertEqual(pwnam_calls, [])
+
+    def test_get_guest_stats_flags_shell_failed_on_top_or_truncated_batch(
+            self):
+        import emulator_resource_monitor as erm
+
+        good_batch = (
+            'MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n'
+            '===ADB_MON_SPLIT===\n/dev/block/dm-0 6G 1G 5G 20% /data\n'
+            '===ADB_MON_SPLIT===\n0\n'
+            '===ADB_MON_SPLIT===\n1\n'
+            '===ADB_MON_SPLIT===\n')
+        good_top = '400%cpu  40%user   0%nice  20%sys 340%idle\n'
+
+        # Healthy batch + healthy top -> shell_failed is False.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[good_batch, good_top]):
+            res_ok = erm.get_guest_stats('emulator-5554',
+                                         _guest_model('Pixel 8'), False,
+                                         'device')
+        self.assertFalse(res_ok.shell_failed)
+
+        # Healthy batch + timed-out top ("") -> shell_failed is True.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[good_batch, '']):
+            res_top_empty = erm.get_guest_stats('emulator-5554',
+                                                _guest_model('Pixel 8'), False,
+                                                'device')
+        self.assertTrue(res_top_empty.shell_failed)
+
+        # Healthy batch + ADB error from top -> shell_failed is True.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[good_batch, 'error: device offline']):
+            res_top_err = erm.get_guest_stats('emulator-5554',
+                                              _guest_model('Pixel 8'), False,
+                                              'device')
+        self.assertTrue(res_top_err.shell_failed)
+
+        # Mid-stream truncated batch (0, 1, 2, or 3 markers with empty boot
+        # section) + healthy top -> shell_failed is True.
+        truncated_batches = (
+            'MemTotal: 4000000 kB\n',
+            'MemTotal: 4000000 kB\n===ADB_MON_SPLIT===\n/data 20%\n',
+            'MemTotal: 4000000 kB\n===ADB_MON_SPLIT===\n/data 20%\n'
+            '===ADB_MON_SPLIT===\n0\n',
+            'MemTotal: 4000000 kB\n===ADB_MON_SPLIT===\n/data 20%\n'
+            '===ADB_MON_SPLIT===\n0\n===ADB_MON_SPLIT===\n',
+        )
+        for idx, trunc in enumerate(truncated_batches):
+            with self.subTest(truncated_markers=idx):
+                with patch('emulator_resource_monitor.run_cmd',
+                           side_effect=[trunc, good_top]):
+                    res_trunc = erm.get_guest_stats('emulator-5554',
+                                                    _guest_model('Pixel 8'),
+                                                    False, 'device')
+                self.assertTrue(res_trunc.shell_failed)
+
+        # Subprocess TimeoutExpired returning partial/framed stdout still
+        # flags shell_failed=True.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[
+                       erm._CmdOutput(good_batch, timed_out=True), good_top
+                   ]):
+            res_batch_to = erm.get_guest_stats('emulator-5554',
+                                               _guest_model('Pixel 8'), False,
+                                               'device')
+        self.assertTrue(res_batch_to.shell_failed)
+
+        # Timed-out top flags shell_failed=True.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[
+                       good_batch, erm._CmdOutput(good_top, timed_out=True)
+                   ]):
+            res_top = erm.get_guest_stats('emulator-5554',
+                                          _guest_model('Pixel 8'), False,
+                                          'device')
+        self.assertTrue(res_top.shell_failed)
+
+    def test_unparseable_healthy_top_does_not_mark_shell_failed(self):
+        import emulator_resource_monitor as erm
+
+        good_batch = (
+            'MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n'
+            '===ADB_MON_SPLIT===\n/dev/block/dm-0 6G 1G 5G 20% /data\n'
+            '===ADB_MON_SPLIT===\n0\n'
+            '===ADB_MON_SPLIT===\n1\n'
+            '===ADB_MON_SPLIT===\n')
+        for label, bad_top in (
+            ('partial_header_no_cpu', 'Tasks: 100 total, 1 running\n'),
+            ('zero_cpu_header', '0%cpu 0%user 0%nice 0%sys 0%idle\n'),
+        ):
+            with self.subTest(top_case=label):
+                with patch('emulator_resource_monitor.run_cmd',
+                           side_effect=[good_batch, bad_top]):
+                    res = erm.get_guest_stats('emulator-5554',
+                                              _guest_model('Pixel 8'), None,
+                                              'device')
+                self.assertFalse(res.shell_failed)
+                self.assertFalse(res[1])
+                self.assertEqual(res[3], 'N/A')
+
+    def test_top_process_named_offline_parses_cpu_without_shell_failed(self):
+        import emulator_resource_monitor as erm
+
+        good_batch = (
+            'MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n'
+            '===ADB_MON_SPLIT===\n/dev/block/dm-0 6G 1G 5G 20% /data\n'
+            '===ADB_MON_SPLIT===\n0\n'
+            '===ADB_MON_SPLIT===\n1\n'
+            '===ADB_MON_SPLIT===\n')
+        top_with_offline_proc = (
+            'Tasks: 120 total, 1 running, 119 sleeping\n'
+            '400%cpu  40%user   0%nice  20%sys 340%idle\n'
+            ' 1234 u0_a120 20 0 1G 100M 50M S 0.0 2.0 0:01 com.example.offline\n'
+        )
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[good_batch, top_with_offline_proc]):
+            res = erm.get_guest_stats('emulator-5554',
+                                      _guest_model('Pixel 8'), None, 'device')
+        self.assertFalse(res.shell_failed)
+        self.assertTrue(res.boot_state_known)
+        self.assertFalse(res[1])
+        self.assertEqual(res[2], '60%')
+        self.assertEqual(res[3], '15.0% (over 4 cores)')
+
+    def test_top_timeout_preserves_batch_boot_state_known(self):
+        import emulator_resource_monitor as erm
+
+        good_batch = (
+            'MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n'
+            '===ADB_MON_SPLIT===\n/dev/block/dm-0 6G 1G 5G 20% /data\n'
+            '===ADB_MON_SPLIT===\n0\n'
+            '===ADB_MON_SPLIT===\n1\n'
+            '===ADB_MON_SPLIT===\n')
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[good_batch, '']):
+            res = erm.get_guest_stats('emulator-5554',
+                                      _guest_model('Pixel 8'), None, 'device')
+        self.assertTrue(res.shell_failed)
+        self.assertTrue(res.boot_state_known)
+        self.assertFalse(res[1])
+
+    def test_model_probe_boot_state_survives_truncated_batch(self):
+        import emulator_resource_monitor as erm
+
+        model_done = 'Pixel 8|!|14|!|34|!|UP1A|!|Physical size: 1080x2400|!|1'
+        model_boot = 'Pixel 8|!|14|!|34|!|UP1A|!|Physical size: 1080x2400|!|0'
+        trunc_batch = (
+            'MemTotal: 4000000 kB\nMemAvailable: 2000000 kB\n'
+            '===ADB_MON_SPLIT===\n/dev/block/dm-0 6G 1G 5G 20% /data\n'
+            '===ADB_MON_SPLIT===\n0\n')
+        good_top = '400%cpu  40%user   0%nice  20%sys 340%idle\n'
+
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[model_done, trunc_batch, good_top]):
+            res = erm.get_guest_stats('emulator-5554', '', True, 'device')
+        self.assertIsInstance(res, erm._GuestStatsTuple)
+        self.assertTrue(res.shell_failed)
+        self.assertTrue(res.boot_state_known)
+        self.assertFalse(res[1])
+
+        # Verify a timed-out model probe does not latch boot_state_known.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[
+                       erm._CmdOutput(model_done, timed_out=True),
+                       trunc_batch,
+                       good_top,
+                   ]):
+            res_to = erm.get_guest_stats('emulator-5554', '', True, 'device')
+        self.assertTrue(res_to.shell_failed)
+        self.assertFalse(res_to.boot_state_known)
+
+        # Model probe showing still booting survives an empty batch reply.
+        with patch('emulator_resource_monitor.run_cmd',
+                   side_effect=[model_boot, '', '']):
+            res_b = erm.get_guest_stats('emulator-5554', '', False, 'device')
+        self.assertTrue(res_b.shell_failed)
+        self.assertTrue(res_b.boot_state_known)
+        self.assertTrue(res_b[1])
+
+    def test_offline_status_returns_unknown_boot_state(self):
+        import emulator_resource_monitor as erm
+
+        res = erm.get_guest_stats('emulator-5554', '', False, 'offline')
+        self.assertIsInstance(res, erm._GuestStatsTuple)
+        self.assertFalse(res.shell_failed)
+        self.assertFalse(res.boot_state_known)
+        self.assertEqual(res[0], 'Unknown (offline)')
 
 
 if __name__ == '__main__':

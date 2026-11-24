@@ -69,7 +69,7 @@ pub(super) fn current_uid() -> Option<u32> {
 }
 
 /// An existing non-symlink directory (`lstat` on the final component).
-pub fn is_real_dir(path: &Path) -> bool {
+pub(crate) fn is_real_dir(path: &Path) -> bool {
     !path.as_os_str().is_empty()
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_dir())
 }
@@ -371,7 +371,7 @@ fn is_trusted_ini_path_with(ini_path: &Path, uid: u32, root_uid: u32) -> bool {
 /// full ancestor chain is trusted and `ini_dir` is either owned by the monitor's user,
 /// or a sticky / non-group-world-writable root-owned temp directory (`/tmp`, `/var/tmp`,
 /// `/private/tmp`) when `ini_path` (if present) is a regular file owned by the monitor's user.
-pub fn is_trusted_ini_path(ini_path: &Path) -> bool {
+pub(crate) fn is_trusted_ini_path(ini_path: &Path) -> bool {
     let Some(ini_dir) = ini_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
         return true;
     };
@@ -447,7 +447,7 @@ pub(super) fn can_adopt_logged_ini_path(
 /// write): unlike a data file, a program swapped in by a member of the user's group would
 /// run as the user. A symlink is followed only if the user or root owns it, under the same
 /// rules. Windows has no POSIX ownership; there only the regular-file check applies.
-pub fn is_trusted_executable(path: &Path) -> bool {
+pub(crate) fn is_trusted_executable(path: &Path) -> bool {
     #[cfg(unix)]
     {
         owner_uid().is_some_and(|uid| is_trusted_executable_for(path, uid))
@@ -506,7 +506,7 @@ fn is_trusted_executable_for(path: &Path, uid: u32) -> bool {
 /// the monitor's user and the sibling passes `is_trusted_executable`.
 /// Otherwise the bare name (`"netsim.exe"` on `HostOs::Windows`, `"netsim"` elsewhere)
 /// resolves through the monitor's own PATH.
-pub fn resolve_netsim_cli_bin_for_os(
+pub(crate) fn resolve_netsim_cli_bin_for_os(
     daemon_exe: Option<&Path>,
     same_user: bool,
     host_os: super::HostOs,
@@ -528,7 +528,7 @@ pub fn resolve_netsim_cli_bin_for_os(
 }
 
 #[cfg(test)]
-pub fn resolve_netsim_cli_bin(daemon_exe: Option<&Path>, same_user: bool) -> String {
+pub(crate) fn resolve_netsim_cli_bin(daemon_exe: Option<&Path>, same_user: bool) -> String {
     resolve_netsim_cli_bin_for_os(daemon_exe, same_user, super::HostOs::current())
 }
 
@@ -655,7 +655,7 @@ pub(super) fn copy_owned_regular_file(
 
 /// Copies `src` to `dst` without following a symlink at `src`.
 #[cfg(test)]
-pub fn copy_regular_file(src: &Path, dst: &Path) -> Option<u64> {
+pub(crate) fn copy_regular_file(src: &Path, dst: &Path) -> Option<u64> {
     copy_owned_regular_file(src, dst, None)
 }
 

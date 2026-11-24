@@ -37,10 +37,10 @@ fn test_windows_gpu_parser_and_provider_integration() {
     let mut prov = RealHostProvider::new(System::new());
     prov.windows_gpu.last_fetch = Some(std::time::Instant::now());
     prov.windows_gpu.reading = Some(33.5);
-    assert_eq!(prov.sample_windows_gpu(), Some(33.5));
+    assert_eq!(prov.sample_windows_gpu(false), Some(33.5));
     assert!(!prov.windows_gpu.failed);
     prov.windows_gpu.failed = true;
-    assert_eq!(prov.sample_windows_gpu(), None);
+    assert_eq!(prov.sample_windows_gpu(false), None);
 }
 
 #[test]
@@ -59,7 +59,7 @@ fn test_gpu_and_hardware_cli_failure_handling() {
 
     let mut prov = RealHostProvider::new(System::new());
     prov.mac_gpu.failed = true;
-    assert_eq!(prov.sample_mac_gpu(), (None, None));
+    assert_eq!(prov.sample_mac_gpu(false), (None, None));
 }
 
 #[test]
@@ -129,14 +129,14 @@ fn test_disk_and_paging_counter_rates_use_counter_timestamps() {
     let mut prov = RealHostProvider::new(System::new());
     // Baseline snapshot at t0 (before 200ms baseline sleep + 1.0s GPU CLI).
     assert_eq!(prov.record_disk_counters(10 * mib, 20 * mib, t0), (0.0, 0.0));
-    let first_pg = prov.record_paging_counters(Some((1000, 2000)), t0, 0.2, "KB/s");
+    let first_pg = prov.record_paging_counters(Some((1000, 2000)), t0, Some(0.2), 0.2, "KB/s");
     assert_eq!(first_pg.display, "Calculating...");
 
     // Tick 1 counter read at t0 + 1.2s divides by 1.2s (not refresh_system's 0.2s).
     let (r1, w1) = prov.record_disk_counters(22 * mib, 44 * mib, t1);
     assert!((r1 - 10.0).abs() < 1e-6);
     assert!((w1 - 20.0).abs() < 1e-6);
-    let pg1 = prov.record_paging_counters(Some((1120, 2240)), t1, 0.2, "KB/s");
+    let pg1 = prov.record_paging_counters(Some((1120, 2240)), t1, Some(0.2), 0.2, "KB/s");
     assert!((pg1.in_rate - 100.0).abs() < 1e-6);
     assert!((pg1.out_rate - 200.0).abs() < 1e-6);
 
@@ -145,16 +145,16 @@ fn test_disk_and_paging_counter_rates_use_counter_timestamps() {
     let (r2, w2) = prov.record_disk_counters(30 * mib, 52 * mib, t2);
     assert!((r2 - 10.0).abs() < 1e-6);
     assert!((w2 - 10.0).abs() < 1e-6);
-    let pg2 = prov.record_paging_counters(Some((1200, 2320)), t2, 1.8, "KB/s");
+    let pg2 = prov.record_paging_counters(Some((1200, 2320)), t2, Some(1.8), 1.8, "KB/s");
     assert!((pg2.in_rate - 100.0).abs() < 1e-6);
     assert!((pg2.out_rate - 100.0).abs() < 1e-6);
 
     // A transient None paging sample preserves last_paging_at = t2 so recovery at t4
     // divides the 2-tick delta by t4 - t2 = 2.0s.
-    let pg_miss = prov.record_paging_counters(None, t3, 1.0, "pages/s");
+    let pg_miss = prov.record_paging_counters(None, t3, Some(1.0), 1.0, "pages/s");
     assert_eq!(pg_miss.display, "N/A");
     assert_eq!(prov.last_paging_at, Some(t2));
-    let pg_rec = prov.record_paging_counters(Some((1400, 2720)), t4, 1.0, "pages/s");
+    let pg_rec = prov.record_paging_counters(Some((1400, 2720)), t4, Some(1.0), 1.0, "pages/s");
     assert!((pg_rec.in_rate - 100.0).abs() < 1e-6);
     assert!((pg_rec.out_rate - 200.0).abs() < 1e-6);
 }
@@ -169,8 +169,44 @@ fn test_format_static_os_name_and_mac_gpu_valid_cache() {
     let mut prov = RealHostProvider::new(System::new());
     prov.mac_gpu.last_fetch = Some(std::time::Instant::now());
     prov.mac_gpu.reading = Some((Some(0.0), Some(416.6)));
-    assert_eq!(prov.sample_mac_gpu(), (Some(0.0), Some(416.6)));
+    assert_eq!(prov.sample_mac_gpu(false), (Some(0.0), Some(416.6)));
     assert!(!prov.mac_gpu.failed);
+}
+
+#[test]
+fn test_timed_probe_cache_wait_initial_awaits_in_flight_gpu_probe() {
+    let mut cache: TimedProbeCache<(Option<f32>, Option<f32>)> = TimedProbeCache::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let initial = cache.poll(std::time::Duration::from_secs(10), move || {
+        let _ = release_rx.recv();
+        Some((Some(18.5), Some(512.0)))
+    });
+    assert_eq!(initial, None);
+    release_tx.send(()).expect("release in-flight probe");
+    // wait_initial blocks until the in-flight first-tick probe resolves.
+    assert_eq!(cache.wait_initial(), Some((Some(18.5), Some(512.0))));
+    assert!(!cache.failed);
+}
+
+#[test]
+fn test_first_run_rate_interval_ignores_microsecond_caller_elapsed() {
+    // When RealHostProvider falls back to sample_interval (no prior last_paging_at),
+    // a microsecond caller elapsed_secs on Tick 1 must not inflate rates.
+    let mut prov = RealHostProvider::new(System::new());
+    prov.last_pgin = 1000;
+    prov.last_pgout = 2000;
+    let t1 = std::time::Instant::now();
+    let pg = prov.record_paging_counters(Some((1020, 2040)), t1, Some(0.2), 1e-6, "KB/s");
+    assert!((pg.in_rate - 100.0).abs() < 1e-6);
+    assert!((pg.out_rate - 200.0).abs() < 1e-6);
+
+    // Without sample_interval or last_paging_at, elapsed_secs is used as fallback.
+    let mut prov2 = RealHostProvider::new(System::new());
+    prov2.last_pgin = 1000;
+    prov2.last_pgout = 2000;
+    let pg2 = prov2.record_paging_counters(Some((1020, 2040)), t1, None, 0.5, "KB/s");
+    assert!((pg2.in_rate - 40.0).abs() < 1e-6);
+    assert!((pg2.out_rate - 80.0).abs() < 1e-6);
 }
 
 #[test]

@@ -26,55 +26,24 @@ import time
 from core.errors import (
     ExitCode,
     SubprocessError,
-    UsageError,
     redact_command_args,
 )
 from core.events import EventBus, SubprocessInvoked
 from core.poller import PollOutcome, poll_until
+from core.process_group import (
+    TIMEOUT_EXIT_CODE,
+    coerce_subprocess_text as _coerce_timeout_text,
+    normalize_command_args as _normalize_command_args,
+    normalize_cwd as _normalize_cwd,
+    run_in_process_group,
+)
 
 LOGGER = logging.getLogger(__name__)
 
 DEFAULT_SUBPROCESS_TIMEOUT_SEC: float = 300.0
-TIMEOUT_EXIT_CODE: int = 124
 COMMAND_NOT_FOUND_EXIT_CODE: int = 127
 PERMISSION_DENIED_EXIT_CODE: int = 126
 MAX_ERROR_STDERR_CHARS: int = 400
-
-
-def _normalize_command_args(
-    args: Sequence[str | os.PathLike[str]],
-) -> tuple[str, ...]:
-    """Validates and converts command arguments to a non-empty tuple of strings."""
-    if isinstance(args, (str, bytes)):
-        raise UsageError(
-            "Subprocess command must be a sequence of arguments, not a raw string.",
-            remediation="Pass a list or tuple of arguments such as ['git', 'status'] with shell=False.",
-        )
-    normalized = tuple(os.fspath(arg) for arg in args)
-    if not normalized or not normalized[0].strip():
-        raise UsageError(
-            "Subprocess command sequence cannot be empty.",
-            remediation="Provide a valid executable name as the first element of args.",
-        )
-    return normalized
-
-
-def _normalize_cwd(cwd: str | os.PathLike[str] | None) -> str | None:
-    """Converts a working directory path to string if provided."""
-    if cwd is None:
-        return None
-    return os.fspath(cwd)
-
-
-def _coerce_timeout_text(raw: str | bytes | None) -> str:
-    """Decodes stdout/stderr captured on TimeoutExpired into UTF-8 text."""
-    if raw is None:
-        return ""
-    if isinstance(raw, bytes):
-        return raw.decode("utf-8", errors="replace")
-    if isinstance(raw, str):
-        return raw
-    return ""
 
 
 def _coerce_returncode(raw_code: object) -> int:
@@ -160,6 +129,7 @@ class FakeProcessCall:
     check: bool = False
     input_text: str | None = None
     stream_output: bool = False
+    kill_process_group: bool = False
 
 
 class ProcessRunner(ABC):
@@ -178,13 +148,9 @@ class ProcessRunner(ABC):
         input_text: str | None = None,
         remediation: str | None = None,
         stream_output: bool = False,
+        kill_process_group: bool = False,
     ) -> ProcessResult:
-        """Executes `args` without a shell and returns a structured ProcessResult.
-
-        With `stream_output=True` the child writes straight to this process's
-        stdout/stderr (long builds, interactive tools), so the result carries
-        empty stdout/stderr.
-        """
+        """Executes `args` without a shell and returns a `ProcessResult`."""
 
 
 class SubprocessRunner(ProcessRunner):
@@ -220,6 +186,7 @@ class SubprocessRunner(ProcessRunner):
         input_text: str | None = None,
         remediation: str | None = None,
         stream_output: bool = False,
+        kill_process_group: bool = False,
     ) -> ProcessResult:
         effective_timeout = timeout if timeout is not None else timeout_sec
         normalized_args = _normalize_command_args(args)
@@ -233,91 +200,69 @@ class SubprocessRunner(ProcessRunner):
         )
 
         start_time = time.monotonic()
+        err_remediation = remediation
+        stdout, stderr, timed_out = "", "", False
         try:
-            completed = subprocess.run(
-                list(normalized_args),
-                cwd=normalized_cwd,
-                env=dict(env) if env is not None else None,
-                input=input_text,
-                capture_output=not stream_output,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=effective_timeout,
-                check=False,
-                shell=False,
-            )
-            duration = time.monotonic() - start_time
-            result = ProcessResult(
-                args=normalized_args,
-                returncode=_coerce_returncode(completed.returncode),
-                stdout=_coerce_timeout_text(completed.stdout),
-                stderr=_coerce_timeout_text(completed.stderr),
-                duration_sec=duration,
-                timed_out=False,
-            )
+            if kill_process_group:
+                outcome = run_in_process_group(
+                    normalized_args,
+                    cwd=normalized_cwd,
+                    env=env,
+                    timeout_sec=effective_timeout,
+                    input_text=input_text,
+                    stream_output=stream_output,
+                )
+                rc, stdout, stderr, timed_out = (outcome.returncode,
+                                                 outcome.stdout, outcome.stderr,
+                                                 outcome.timed_out)
+            else:
+                completed = subprocess.run(
+                    list(normalized_args),
+                    cwd=normalized_cwd,
+                    env=dict(env) if env is not None else None,
+                    input=input_text,
+                    capture_output=not stream_output,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=effective_timeout,
+                    check=False,
+                    shell=False,
+                )
+                rc = _coerce_returncode(completed.returncode)
+                stdout = _coerce_timeout_text(completed.stdout)
+                stderr = _coerce_timeout_text(completed.stderr)
         except subprocess.TimeoutExpired as exc:
-            duration = time.monotonic() - start_time
-            result = ProcessResult(
-                args=normalized_args,
-                returncode=TIMEOUT_EXIT_CODE,
-                stdout=_coerce_timeout_text(exc.stdout),
-                stderr=_coerce_timeout_text(exc.stderr),
-                duration_sec=duration,
-                timed_out=True,
-            )
+            rc, timed_out = TIMEOUT_EXIT_CODE, True
+            stdout = _coerce_timeout_text(exc.stdout)
+            stderr = _coerce_timeout_text(exc.stderr)
         except FileNotFoundError as exc:
-            duration = time.monotonic() - start_time
-            result = ProcessResult(
-                args=normalized_args,
-                returncode=COMMAND_NOT_FOUND_EXIT_CODE,
-                stdout="",
-                stderr=f"Executable not found: {normalized_args[0]} ({exc})",
-                duration_sec=duration,
-                timed_out=False,
-            )
-            self._emit_event(result, normalized_cwd)
-            if check:
-                result.check_returncode(
-                    remediation=remediation
-                    or f"Verify that '{normalized_args[0]}' is installed and available on PATH."
-                )
-            return result
+            rc = COMMAND_NOT_FOUND_EXIT_CODE
+            stderr = f"Executable not found: {normalized_args[0]} ({exc})"
+            err_remediation = remediation or (
+                f"Verify that '{normalized_args[0]}' is installed and "
+                "available on PATH.")
         except PermissionError as exc:
-            duration = time.monotonic() - start_time
-            result = ProcessResult(
-                args=normalized_args,
-                returncode=PERMISSION_DENIED_EXIT_CODE,
-                stdout="",
-                stderr=f"Permission denied executing {normalized_args[0]}: {exc}",
-                duration_sec=duration,
-                timed_out=False,
-            )
-            self._emit_event(result, normalized_cwd)
-            if check:
-                result.check_returncode(
-                    remediation=remediation
-                    or f"Ensure '{normalized_args[0]}' has executable permissions (chmod +x)."
-                )
-            return result
+            rc = PERMISSION_DENIED_EXIT_CODE
+            stderr = f"Permission denied executing {normalized_args[0]}: {exc}"
+            err_remediation = remediation or (
+                f"Ensure '{normalized_args[0]}' has executable permissions "
+                "(chmod +x).")
         except OSError as exc:
-            duration = time.monotonic() - start_time
-            result = ProcessResult(
-                args=normalized_args,
-                returncode=int(ExitCode.FAILURE),
-                stdout="",
-                stderr=f"OS error executing {normalized_args[0]}: {exc}",
-                duration_sec=duration,
-                timed_out=False,
-            )
-            self._emit_event(result, normalized_cwd)
-            if check:
-                result.check_returncode(remediation=remediation)
-            return result
+            rc = int(ExitCode.FAILURE)
+            stderr = f"OS error executing {normalized_args[0]}: {exc}"
 
+        result = ProcessResult(
+            args=normalized_args,
+            returncode=rc,
+            stdout=stdout,
+            stderr=stderr,
+            duration_sec=time.monotonic() - start_time,
+            timed_out=timed_out,
+        )
         self._emit_event(result, normalized_cwd)
         if check:
-            result.check_returncode(remediation=remediation)
+            result.check_returncode(remediation=err_remediation)
         return result
 
 
@@ -386,6 +331,34 @@ class FakeProcessRunner(ProcessRunner):
             timed_out=timed_out,
         )
 
+    @staticmethod
+    def _matches_prefix(
+        call_args: tuple[str, ...], prefix: tuple[str, ...]
+    ) -> bool:
+        """Returns True if `call_args` matches `prefix` (exact or exe-stem)."""
+        if call_args[: len(prefix)] == prefix:
+            return True
+        if (
+            prefix
+            and len(call_args) >= len(prefix)
+            and "/" not in prefix[0]
+            and "\\" not in prefix[0]
+        ):
+            exe_stem = os.path.splitext(os.path.basename(call_args[0]))[0].lower()
+            pref_stem = os.path.splitext(prefix[0])[0].lower()
+            return exe_stem == pref_stem and call_args[1 : len(prefix)] == prefix[1:]
+        return False
+
+    def has_override_for(self, args: Sequence[str | os.PathLike[str]]) -> bool:
+        """Returns True if a queued response or matching prefix rule applies."""
+        if self._queued_results:
+            return True
+        normalized = _normalize_command_args(args)
+        return any(
+            self._matches_prefix(normalized, prefix)
+            for prefix, _ in self._prefix_rules
+        )
+
     def _resolve_result(self, call: FakeProcessCall) -> ProcessResult:
         if self._queued_results:
             template = self._queued_results.popleft()
@@ -399,21 +372,7 @@ class FakeProcessRunner(ProcessRunner):
             )
 
         for prefix, rule in self._prefix_rules:
-            matched = call.args[: len(prefix)] == prefix
-            if (
-                not matched
-                and prefix
-                and len(call.args) >= len(prefix)
-                and "/" not in prefix[0]
-                and "\\" not in prefix[0]
-            ):
-                exe_stem = os.path.splitext(os.path.basename(call.args[0]))[0].lower()
-                pref_stem = os.path.splitext(prefix[0])[0].lower()
-                matched = (
-                    exe_stem == pref_stem
-                    and call.args[1 : len(prefix)] == prefix[1:]
-                )
-            if matched:
+            if self._matches_prefix(call.args, prefix):
                 if callable(rule):
                     built = rule(call)
                     return ProcessResult(
@@ -457,6 +416,7 @@ class FakeProcessRunner(ProcessRunner):
         input_text: str | None = None,
         remediation: str | None = None,
         stream_output: bool = False,
+        kill_process_group: bool = False,
     ) -> ProcessResult:
         effective_timeout = timeout if timeout is not None else timeout_sec
         normalized_args = _normalize_command_args(args)
@@ -469,6 +429,7 @@ class FakeProcessRunner(ProcessRunner):
             check=check,
             input_text=input_text,
             stream_output=stream_output,
+            kill_process_group=kill_process_group,
         )
         self.calls.append(call)
         result = self._resolve_result(call)

@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any, Callable, Optional, Sequence, TypeVar, Union
 
 from core.errors import ExecutionError, ExitCode
+from core.git import GitService
+from core.process import ProcessRunner
 from lib.agent_dispatcher import AgentDispatcher
 from lib.bazel import BazelRunner
 from lib.compiler_oracle import CompilerOracle, CompilerOracleReport
@@ -50,9 +52,20 @@ class BaseRefactoringEngine(ABC):
         """Returns the normalized Path to the workspace source root."""
         return Path(self.source_dir)
 
-    def resolve_repo_dir(self, target: str) -> Path:
+    def resolve_repo_dir(
+        self,
+        target: str,
+        *,
+        git_service: Optional[GitService] = None,
+        process_runner: Optional[ProcessRunner] = None,
+    ) -> Path:
         """Resolves the Git repository directory corresponding to a Bazel target."""
-        return resolve_git_repo_for_target(target, root_hint=self.source_path)
+        return resolve_git_repo_for_target(
+            target,
+            root_hint=self.source_path,
+            git_service=git_service,
+            process_runner=process_runner,
+        )
 
     def resolve_declaration_path(self, repo_dir: Path, relative_path: str) -> Path:
         """Resolves a diagnostic file path against repo_dir with fallback to source_path."""

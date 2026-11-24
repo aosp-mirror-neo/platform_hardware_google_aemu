@@ -1,6 +1,7 @@
 load("@grpc//bazel:cc_grpc_library.bzl", "cc_grpc_library")
 load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("//protos/services_v2:ts_proto.bzl", "ts_proto_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -25,4 +26,13 @@ cc_grpc_library(
     generate_mocks = True,
     grpc_only = True,
     deps = [":service_forwarder_cc_proto"],
+)
+
+ts_proto_library(
+    name = "service_forwarder_ts_proto",
+    proto = ":service_forwarder_proto",
+    deps = [
+        "//protos/client:grpc_endpoint_description_proto",
+        "@protobuf//:empty_proto",
+    ],
 )

@@ -47,9 +47,9 @@ for _pkg, _sub in (
     if hasattr(_pkg, "__path__") and _test_sub not in _pkg.__path__:
         _pkg.__path__.append(_test_sub)
 
-import commands.source_directory as _source_directory  # noqa: E402
+import lib.source_config as _source_config  # noqa: E402
 
-_ORIG_GET_SOURCE_DIR = _source_directory.get_source_directory
+_ORIG_GET_SOURCE_DIR = _source_config.get_source_directory
 _HERMETIC_WS_DIR: str | None = None
 
 
@@ -99,16 +99,29 @@ def _ensure_hermetic_workspace() -> str:
 _ensure_hermetic_workspace()
 
 
-def _hermetic_get_source_directory(branch: str) -> str | None:
-    res = _ORIG_GET_SOURCE_DIR(branch)
+def _hermetic_get_source_directory(
+    branch: str,
+    *,
+    config_path: str | os.PathLike[str] | None = None,
+    home_dir: str | os.PathLike[str] | None = None,
+) -> str | None:
+    res = _ORIG_GET_SOURCE_DIR(
+        branch, config_path=config_path, home_dir=home_dir
+    )
     if res is not None:
         return res
-    if branch == "emu-main-next":
+    if (
+        config_path is None
+        and home_dir is None
+        and _source_config.CONFIG_FILE_PATH == _source_config.DEFAULT_CONFIG_PATH
+        and not os.environ.get("EMU_DEV_CLI_CONFIG_PATH", "").strip()
+        and branch == "emu-main-next"
+    ):
         return _ensure_hermetic_workspace()
     return None
 
 
-_source_directory.get_source_directory = _hermetic_get_source_directory
+_source_config.get_source_directory = _hermetic_get_source_directory
 
 
 class BootstrapTest(unittest.TestCase):

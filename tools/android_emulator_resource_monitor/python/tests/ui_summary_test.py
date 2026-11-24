@@ -1755,6 +1755,237 @@ class TestSummaryOptionalPlotilleAndUtf8Paths(
             self.assertIn('täst_中文_🚀', dash)
             self.assertIn('…', dash)
 
+    def test_partial_bare_migration_isolates_timeouts_and_evicted_cleanup(self):
+        import emulator_resource_monitor as erm
+        summary = {
+            'iterations': 2,
+            'emulators': {
+                'emulator-5554': {
+                    'name':
+                        'emulator-5554 | NewPhone',
+                    'current_serial':
+                        'emulator-5554',
+                    'boot_log': [],
+                    '_series_start_iter':
+                        2,
+                    '_start_guest_timeouts':
+                        2,
+                    '_prior_device_meta':
+                        erm.DeviceSummaryMeta(serial='emulator-5554',
+                                              model='OldPhone',
+                                              pid=111),
+                    '_retired_prior_bare': {
+                        'name': 'emulator-5554 | OldPhone',
+                        'retired': True,
+                        'boot_log': [],
+                    },
+                }
+            },
+            'time_series': [
+                {
+                    'emu_ram_emulator-5554': 30.0
+                },
+                {
+                    'emu_ram_emulator-5554': 55.0
+                },
+            ],
+            'extra_series': [
+                {
+                    'qemu_threads_emulator-5554': 10.0
+                },
+                {
+                    'qemu_threads_emulator-5554': 20.0
+                },
+            ],
+            'guest_timeout_ticks': {
+                'emulator-5554': 3
+            },
+            'device_metadata': {
+                'emulator-5554':
+                    erm.DeviceSummaryMeta(serial='emulator-5554',
+                                          model='NewPhone',
+                                          pid=222),
+            },
+        }
+        erm._migrate_summary_keys(summary, 'emulator-5554',
+                                  'NewAvd_emulator-5554')
+        self.assertEqual(summary['guest_timeout_ticks']['emulator-5554'], 2)
+        self.assertEqual(summary['guest_timeout_ticks']['NewAvd_emulator-5554'],
+                         1)
+        self.assertEqual(summary['device_metadata']['emulator-5554'].model,
+                         'OldPhone')
+        self.assertEqual(
+            summary['device_metadata']['NewAvd_emulator-5554'].model,
+            'NewPhone')
+        self.assertEqual(
+            summary['extra_series'][0]['qemu_threads_emulator-5554'], 10.0)
+        self.assertEqual(
+            summary['extra_series'][1]['qemu_threads_NewAvd_emulator-5554'],
+            20.0)
+
+        # Ring-buffer eviction: no unmigrated entries remain on bare key -> purge orphans.
+        evicted = {
+            'iterations': 5,
+            'emulators': {
+                'emulator-5554': {
+                    'name': 'emulator-5554',
+                    'current_serial': 'emulator-5554',
+                    'boot_log': [],
+                    '_series_start_iter': 5,
+                    '_start_guest_timeouts': 4,
+                }
+            },
+            'time_series': [{
+                'emu_ram_emulator-5554': 60.0
+            }],
+            'extra_series': [{}],
+            'guest_timeout_ticks': {
+                'emulator-5554': 5
+            },
+            'device_metadata': {
+                'emulator-5554': erm.DeviceSummaryMeta(serial='emulator-5554'),
+            },
+        }
+        erm._migrate_summary_keys(evicted, 'emulator-5554',
+                                  'FreshAvd_emulator-5554')
+        self.assertNotIn('emulator-5554', evicted['guest_timeout_ticks'])
+        self.assertNotIn('emulator-5554', evicted['device_metadata'])
+        self.assertEqual(
+            evicted['guest_timeout_ticks']['FreshAvd_emulator-5554'], 1)
+
+    def test_zero_iteration_interrupt_refreshes_netsim_snapshot_and_boot_latches(
+            self):
+        import emulator_resource_monitor as erm
+        args = erm.parse_cli_args([
+            '--headless', '--no-summary', '--no-netsim-log',
+            '--auto-save-interval', '0'
+        ])
+        cfg = erm.ValidatedCliConfig(
+            adb_path=None,
+            device_filter=None,
+            duration=None,
+            output_plan=erm.OutputWritePlan.from_args(args),
+        )
+        with patch('emulator_resource_monitor.get_host_stats',
+                   side_effect=KeyboardInterrupt), \
+                patch('emulator_resource_monitor.get_devices', return_value={}), \
+                patch('sys.stdout', io.StringIO()):
+            # Simulate immediate KeyboardInterrupt before any tick completes.
+            with patch('concurrent.futures.wait',
+                       side_effect=KeyboardInterrupt):
+                outcome = erm.run_session(args, cfg)
+        self.assertEqual(outcome.summary_data['iterations'], 0)
+        self.assertEqual(outcome.summary_data['exit_reason'],
+                         erm.ExitReason.INTERRUPTED)
+        self.assertIsInstance(outcome.summary_data['netsim_summary'],
+                              erm.NetsimSummarySnapshot)
+
+        # Shared _collect_host_environment respects custom adb_path.
+        seen_adb = []
+
+        def fake_run(cmd, timeout=5, stderr_devnull=False, adb_path=None):
+            seen_adb.append((list(cmd), adb_path))
+            if cmd[:2] == ['adb', 'version']:
+                return 'Android Debug Bridge version 1.0.99\n'
+            return ''
+
+        with patch('emulator_resource_monitor.run_cmd', side_effect=fake_run):
+            env = erm._collect_host_environment({'hardware_specs': 'MockCPU'},
+                                                adb_path='/custom/adb')
+        self.assertEqual(env.adb_version, 'Android Debug Bridge version 1.0.99')
+        self.assertEqual(env.host_specs, 'MockCPU')
+        self.assertIn((['adb', 'version'], '/custom/adb'), seen_adb)
+
+        # Boot latches ignore unknown boot states and reset on PID replacement.
+        session = erm._MonitorSession(args, cfg)
+        e_entry: dict[str, object] = {'first_seen': 10.0}
+        session._update_boot_latches(e_entry,
+                                     is_fresh=True,
+                                     status='device',
+                                     is_booting=False,
+                                     boot_state_known=False)
+        self.assertFalse(e_entry.get('boot_state_known', False))
+        self.assertNotIn('boot_completed', e_entry)
+
+        # PID 101 transitions from booting -> completed.
+        session._update_boot_latches(e_entry,
+                                     is_fresh=True,
+                                     status='device',
+                                     is_booting=True,
+                                     boot_state_known=True)
+        self.assertTrue(e_entry['boot_state_known'])
+        self.assertTrue(e_entry['boot_observed_booting'])
+        self.assertFalse(e_entry['boot_completed'])
+        with patch('time.monotonic', return_value=25.0):
+            session._update_boot_latches(e_entry,
+                                         is_fresh=True,
+                                         status='device',
+                                         is_booting=False,
+                                         boot_state_known=True)
+        self.assertTrue(e_entry['boot_completed'])
+        summary_boot = {'device_metadata': {}}
+        e_entry['current_pid'] = 101
+        erm._update_device_summary_meta(summary_boot, 'Pixel_8_emulator-5554',
+                                        'emulator-5554', 'Pixel_8', 'Pixel 8',
+                                        'Pixel 8', e_entry)
+        m1 = summary_boot['device_metadata']['Pixel_8_emulator-5554']
+        self.assertTrue(m1.boot_completed)
+        self.assertAlmostEqual(m1.boot_duration_secs, 15.0)
+
+        # Fresh emulator dict after replacement PID 202 resets completed latch.
+        e_replaced: dict[str, object] = {
+            'first_seen': 40.0,
+            'current_pid': 202,
+        }
+        session._update_boot_latches(e_replaced,
+                                     is_fresh=True,
+                                     status='device',
+                                     is_booting=True,
+                                     boot_state_known=True)
+        erm._update_device_summary_meta(summary_boot, 'Pixel_8_emulator-5554',
+                                        'emulator-5554', 'Pixel_8', 'Pixel 8',
+                                        'Pixel 8', e_replaced)
+        m2 = summary_boot['device_metadata']['Pixel_8_emulator-5554']
+        self.assertEqual(m2.pid, 202)
+        self.assertTrue(m2.boot_state_known)
+        self.assertTrue(m2.boot_observed_booting)
+        self.assertFalse(m2.boot_completed)
+        self.assertIsNone(m2.boot_duration_secs)
+
+    def test_get_guest_stats_fallback_top_returns_preserve_shell_failed(self):
+        import emulator_resource_monitor as erm
+        cases = [
+            (
+                'toolbox_ticks',
+                'User 10 + Nice 0 + Sys 5 + Idle 85 = 100\n'
+                'User 20 + Nice 0 + Sys 10 + Idle 70 = 100\n',
+            ),
+            (
+                'toybox_pct_cpu_idle',
+                'Tasks: 1 total\n400%cpu  60%user  20%sys 320%idle\n',
+            ),
+            (
+                'procps_id_pct',
+                'Tasks: 1 total\n%Cpu(s): 12.0 us, 3.0 sy, 85.0 id\n',
+            ),
+        ]
+        for label, top_out in cases:
+            with self.subTest(case=label):
+                # Batch shell fails (empty output), fallback `top` succeeds.
+                with patch('emulator_resource_monitor.run_cmd',
+                           side_effect=['', top_out]):
+                    res = erm.get_guest_stats(
+                        'emulator-5554',
+                        'Pixel 8 | Android 14 (API 34) | Build: UP1A | Res: 1080x2400',
+                        False,
+                        'device',
+                    )
+                self.assertIsInstance(res, erm._GuestStatsTuple)
+                self.assertTrue(
+                    res.shell_failed,
+                    f'fallback top branch {label} must preserve shell_failed=True'
+                )
+
 
 if __name__ == '__main__':
     unittest.main()

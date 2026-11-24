@@ -295,7 +295,7 @@ def get_android_build_token(
     user_token: Optional[str] = None, force_refresh: bool = False
 ) -> str:
     """Acquires OAuth2 token for Android Build API via OAuthTokenManager."""
-    from lib.oauth import OAuthTokenManager
+    from clients.oauth import OAuthTokenManager
 
     manager = OAuthTokenManager(
         scopes=["https://www.googleapis.com/auth/androidbuild.internal"],

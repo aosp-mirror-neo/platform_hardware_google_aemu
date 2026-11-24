@@ -15,29 +15,26 @@
 
 """Jetski Web AuxPane UI Sidecar for the Android Emulator Custom Agent Harness."""
 
+from collections.abc import Iterator
+import contextlib
 from http.server import ThreadingHTTPServer
+import importlib
 import importlib.util
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import sys
 from types import ModuleType
 from typing import Any, Dict, List, Optional
 
-try:
-    import yaml
-except ImportError:
-    yaml = None  # type: ignore
-
-
 PORT: int = int(os.environ.get("ANTIGRAVITY_SIDECAR_WEB_PORT", "8765"))
 UI_TOKEN: str = os.environ.get("ANTIGRAVITY_SIDECAR_UI_TOKEN", "")
 UI_TOKEN_HINT: str = "Open this panel from Jetski, which supplies ANTIGRAVITY_SIDECAR_UI_TOKEN."
 WEB_SECURITY_FILENAME: str = "web_security.py"
 CONFIGURED_SRC_DIR: str = "__EMU_DEV_CLI_SRC_DIR__"
+_SRC_BOOTSTRAP_PACKAGES: tuple[str, ...] = ("core", "clients", "lib")
 
 
 def _resolve_cli_src_dir() -> Optional[Path]:
@@ -61,6 +58,18 @@ def _resolve_cli_src_dir() -> Optional[Path]:
     return None
 
 
+@contextlib.contextmanager
+def _rollback_sys_modules_on_error() -> Iterator[None]:
+    """Removes any `sys.modules` entries added within the block if an exception occurs."""
+    before_modules = set(sys.modules)
+    try:
+        yield
+    except BaseException:
+        for loaded_name in set(sys.modules) - before_modules:
+            sys.modules.pop(loaded_name, None)
+        raise
+
+
 def _ensure_package_loaded(pkg_name: str, pkg_dir: Path) -> ModuleType:
     """Loads a package into `sys.modules` via `importlib.util` without mutating `sys.path`."""
     existing = sys.modules.get(pkg_name)
@@ -74,25 +83,32 @@ def _ensure_package_loaded(pkg_name: str, pkg_dir: Path) -> ModuleType:
     )
     if spec is None or spec.loader is None:
         raise ImportError(f"Cannot load package {pkg_name} from {pkg_dir}")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[pkg_name] = module
-    spec.loader.exec_module(module)
+    with _rollback_sys_modules_on_error():
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[pkg_name] = module
+        spec.loader.exec_module(module)
     return module
 
 
-def _load_core_web() -> ModuleType:
-    """Imports `core.web` directly or via `importlib.util` package bootstrap."""
-    try:
-        import core.web as core_web_mod
+def _bootstrap_src_packages(src_dir: Path) -> None:
+    """Idempotently loads `core`, `clients`, and `lib` in order without mutating `sys.path`."""
+    with _rollback_sys_modules_on_error():
+        for pkg_name in _SRC_BOOTSTRAP_PACKAGES:
+            pkg_dir = src_dir / pkg_name
+            if pkg_name not in sys.modules and (pkg_dir / "__init__.py").is_file():
+                _ensure_package_loaded(pkg_name, pkg_dir)
 
-        return core_web_mod
+
+def _import_src_module(module_name: str) -> ModuleType:
+    """Imports `module_name` directly or after bootstrapping `src/` packages."""
+    try:
+        return importlib.import_module(module_name)
     except ImportError:
         src_dir = _resolve_cli_src_dir()
         if src_dir is None:
             raise
-        _ensure_package_loaded("core", src_dir / "core")
-        _ensure_package_loaded("clients", src_dir / "clients")
-        return _ensure_package_loaded("core.web", src_dir / "core" / "web")
+        _bootstrap_src_packages(src_dir)
+        return importlib.import_module(module_name)
 
 
 def _load_web_security() -> ModuleType:
@@ -122,7 +138,10 @@ def _load_web_security() -> ModuleType:
     )
 
 
-core_web = _load_core_web()
+core_web = _import_src_module("core.web")
+workflow_state_summary = _import_src_module("lib.workflow_state_summary")
+commit_dialects = _import_src_module("lib.commit_dialects")
+commit_dialect_inputs = _import_src_module("lib.commit_dialect_inputs")
 web_security = _load_web_security()
 AgentProxy = core_web.AgentProxy
 JsonRequestHandler = core_web.JsonRequestHandler
@@ -132,12 +151,6 @@ SIDECAR_PRELOAD_JS: str = core_web.SIDECAR_PRELOAD_JS
 SIDECAR_PRELOAD_SCRIPT_TAG: str = core_web.SIDECAR_PRELOAD_SCRIPT_TAG
 WebRequest = core_web.WebRequest
 
-SEMANTIC_SUBJECT_RE = re.compile(
-    r"^(feat|fix|build|docs|chore|test|refactor|perf|style)(?:\(([^)]+)\))?:\s+(.+)$"
-)
-BUG_FOOTER_RE = re.compile(r"(?im)^\s*Bug:\s*(?:b/)?(\d+|N/A|None)\s*$")
-TEST_FOOTER_RE = re.compile(r"(?im)^\s*Test:\s*(\S.*?)\s*$")
-
 LIBS_CATALOG_PATH: Path = Path(__file__).with_name("libs_catalog.json")
 
 
@@ -145,7 +158,7 @@ def _load_libs_catalog() -> List[Dict[str, str]]:
     """Loads the reusable-library catalog rendered next to this file.
 
     The sidecar runs standalone and cannot import the CLI, so `emu-dev-cli harness install`
-    writes `libs_catalog.json` from `commands.harness.goldfish_libs.REUSABLE_LIBS_CATALOG`.
+    writes `libs_catalog.json` from `lib.goldfish_libs_catalog.REUSABLE_LIBS_CATALOG`.
     Returns an empty list, with a warning, if the file is missing or malformed.
     """
     try:
@@ -177,10 +190,7 @@ def _get_harness_dir() -> Path:
 
 
 def _get_workflow_state_dir() -> Path:
-    env_dir = os.environ.get("EMU_DEV_CLI_WORKFLOW_STATE_DIR")
-    if env_dir:
-        return Path(env_dir)
-    return Path.home() / ".cache" / "emu-dev-cli" / "workflows" / "state"
+    return workflow_state_summary.resolve_default_state_base_dir(create=False)
 
 
 def _sanitize_conv_id(conv_id: Optional[str]) -> str:
@@ -189,67 +199,45 @@ def _sanitize_conv_id(conv_id: Optional[str]) -> str:
     return safe or "default"
 
 
-def validate_commit_message_live(message: str) -> Dict[str, Any]:
-    """Validates a commit message against Erwin's Semantic Commit Message rules."""
-    raw = (message or "").strip()
-    if not raw:
-        return {
-            "valid": False,
-            "subject_length": 0,
-            "max_body_line_length": 0,
-            "errors": ["Commit message is empty."],
-        }
+def validate_commit_message_live(
+    message: Optional[str],
+    *,
+    dialect: object = None,
+    repo_dir: object = None,
+    project_name: object = None,
+    rel_path: object = None,
+) -> Dict[str, Any]:
+    """Validates `message` (`dialect` -> `project_name`/`rel_path` -> `repo_dir`/`WORKSPACE_DIR`).
 
-    lines = raw.splitlines()
-    subject = lines[0].strip()
-    errors: List[str] = []
-
-    if len(subject) > 50:
-        errors.append(f"Subject length ({len(subject)}) exceeds 50-char limit.")
-
-    match = SEMANTIC_SUBJECT_RE.match(subject)
-    if not match:
-        errors.append(
-            "Subject must match '<type>[optional scope]: <Description>' "
-            "(feat|fix|build|docs|chore|test|refactor|perf|style)."
-        )
-    else:
-        desc = match.group(3).strip()
-        if not desc or not desc[0].isupper():
-            errors.append("Subject <Description> must start with a capital letter.")
-        if desc.endswith("."):
-            errors.append("Subject must not end with a period '.'.")
-
-    if len(lines) > 1 and lines[1].strip():
-        errors.append("Line 2 must be a blank line separating subject and body.")
-
-    body_lines = [
-        ln
-        for ln in lines[2:]
-        if ln.strip()
-        and not re.match(r"^(Bug|Test|TEST|Change-Id|BREAKING CHANGE):", ln.strip())
-    ]
-    if not body_lines:
-        errors.append(
-            "Missing explanatory body paragraph between subject and footers (what & why)."
-        )
-
-    max_body_len = max((len(ln) for ln in body_lines), default=0)
-    if max_body_len > 72:
-        errors.append(f"Body line length ({max_body_len}) exceeds 72-char limit.")
-
-    if not BUG_FOOTER_RE.search(raw):
-        errors.append("Missing required 'Bug: <id>' or 'Bug: N/A' footer.")
-    if not TEST_FOOTER_RE.search(raw):
-        errors.append("Missing required 'Test: <command>' footer.")
-    if re.search(r"(?i)\b(TAG|CONV)\s*=", raw):
-        errors.append("Forbidden 'Tag=' or 'CONV=' tag present.")
-
+    Blank `dialect` falls back to auto-resolution. Raises `TypeError` (bad
+    `message`/`dialect` type) or `ValueError` (unknown dialect / invalid `repo_dir`).
+    """
+    message_text = commit_dialect_inputs.require_optional_str(
+        message, "message"
+    ) or ""
+    spec, source = commit_dialect_inputs.resolve_dialect_input(
+        dialect,
+        repo_root=commit_dialect_inputs.pick_workspace_repo_path(
+            repo_dir, project_name=project_name, rel_path=rel_path
+        ),
+        project_name=project_name,
+        rel_path=rel_path,
+        path_label="repo_dir",
+    )
+    result = commit_dialects.audit_commit_message(
+        message_text, dialect=spec, check_imperative=False)
     return {
-        "valid": len(errors) == 0,
-        "subject_length": len(subject),
-        "max_body_line_length": max_body_len,
-        "errors": errors,
+        "valid": result.valid,
+        "dialect": result.dialect.value,
+        "display_name": spec.display_name,
+        "source": source,
+        "max_subject_length": spec.max_subject_len,
+        "preferred_subject_length": spec.preferred_subject_len,
+        "max_line_length": spec.max_line_len,
+        "subject_length": result.subject_length,
+        "max_body_line_length": result.max_body_line_length,
+        "errors": list(result.error_messages),
+        "warnings": list(result.warning_messages),
     }
 
 
@@ -293,40 +281,31 @@ def load_ledger_data(conversation_id: Optional[str]) -> Dict[str, Any]:
 
 
 def list_workflow_sessions(conversation_id: Optional[str] = None) -> List[Dict[str, Any]]:
-    """Reads recent `emu-dev-cli` workflow state files."""
+    """Reads recent `emu-dev-cli` workflow state files via `workflow_state_summary`."""
     state_root = _get_workflow_state_dir()
-    if not state_root.is_dir() or yaml is None:
-        return []
-
-    sessions: List[Dict[str, Any]] = []
-    state_files = sorted(
-        state_root.rglob("STATE-*.yaml"),
-        key=lambda p: p.stat().st_mtime if p.exists() else 0,
-        reverse=True,
+    summaries = workflow_state_summary.list_workflow_summaries(
+        state_root=state_root,
+        active_only=False,
+        include_sub_workflows=False,
+        limit=15,
     )
-    for sf in state_files[:15]:
-        try:
-            data = yaml.safe_load(sf.read_text(encoding="utf-8")) or {}
-        except Exception:
-            continue
-        if not isinstance(data, dict):
-            continue
-        meta = data.get("metadata") or {}
-        if meta.get("_parent_state_id"):
-            continue
-
-        wf_conv = str(meta.get("conversation_id") or "")
-        raw_state = data.get("state") or data.get("status", "UNKNOWN")
-        raw_step = data.get("step") if data.get("step") is not None else data.get("current_step", 0)
+    sessions: List[Dict[str, Any]] = []
+    for item in summaries:
+        wf_conv = item["conversation_id"]
         sessions.append({
-            "workflow_name": data.get("workflow_name") or sf.parent.name,
-            "state_id": data.get("state_id") or sf.stem.replace("STATE-", ""),
-            "status": str(raw_state).upper(),
-            "current_step": int(raw_step),
-            "retries": int(data.get("retries", 0)),
+            "workflow_name": item["workflow_name"],
+            "state_id": item["state_id"],
+            "state": item["state"],
+            "step": item["step"],
+            "retries": item["retries"],
+            "stuck_reason": item["stuck_reason"],
             "conversation_id": wf_conv,
             "matches_conversation": bool(conversation_id and wf_conv == conversation_id),
-            "updated_at": str(data.get("updated_at", "")),
+            "updated_at": item["updated_at"],
+            "is_runner_active": item["is_runner_active"],
+            "runner_lease_status": item["runner_lease_status"],
+            "is_display_active": item["is_display_active"],
+            "is_auto_resumable": item["is_auto_resumable"],
         })
     return sessions
 
@@ -527,6 +506,7 @@ INDEX_HTML: str = """<!DOCTYPE html>
     .status-STUCK, .status-RETRY { background: rgba(248, 113, 113, 0.2); color: #f87171; }
     .muted { color: var(--muted); font-size: 11px; }
     .ok-text { color: #3ddc84; font-weight: 600; }
+    .warn-text { color: #fbbf24; }
     .err-text { color: #f87171; }
   </style>
 </head>
@@ -568,10 +548,10 @@ INDEX_HTML: str = """<!DOCTYPE html>
     <div class="section">
       <div class="section-title">⚡ One-Click Workflow & Swarm Dispatch</div>
       <div class="btn-grid">
-        <button onclick="dispatchPrompt('Run `emu-dev-cli workflow create-commit init` to create a Semantic Commit for my current changes.')">
-          📝 Create Semantic Commit
+        <button onclick="dispatchPrompt('Run `emu-dev-cli workflow create-commit init` to create a verified commit for my current changes.')">
+          📝 Create Verified Commit
         </button>
-        <button onclick="dispatchPrompt('Run `emu-dev-cli workflow amend-commit init` to amend HEAD with a verified Semantic Commit.')">
+        <button onclick="dispatchPrompt('Run `emu-dev-cli workflow amend-commit init` to amend HEAD with a verified commit message.')">
           ✏️ Amend HEAD Commit
         </button>
         <button onclick="dispatchPrompt('Run `emu-dev-cli harness review-swarm` to launch the 8-Specialist Single-Wave Parallel Code-Review Swarm on my current commit/CL.')">
@@ -603,11 +583,11 @@ INDEX_HTML: str = """<!DOCTYPE html>
   <div id="tab-commit" class="tab-pane">
     <div class="section">
       <div class="section-title">
-        <span>📝 Live Semantic Commit Validator</span>
-        <span id="commit-rulers" class="muted">Subject: 0/50 · Body: 0/72</span>
+        <span>📝 Live Commit Message Validator</span>
+        <span id="commit-rulers" class="muted">Subject: 0 · Body: 0</span>
       </div>
-      <textarea id="commit-input" rows="8" oninput="checkCommitLive()" placeholder="feat(scope): Capitalized imperative summary&#10;&#10;Explain what changed and why (wrapped at <= 72 chars).&#10;&#10;Bug: 485291270&#10;Test: bazel test //emulator/..."></textarea>
-      <div id="commit-feedback" class="muted" style="margin-bottom:8px;">Type a commit message above to validate against Semantic Commit rules.</div>
+      <textarea id="commit-input" rows="8" oninput="checkCommitLive()" placeholder="Subject line (e.g. feat(scope): Summary or [Feature] Summary)&#10;&#10;Explain what changed and why.&#10;&#10;Bug: 485291270&#10;Test: bazel test //emulator/..."></textarea>
+      <div id="commit-feedback" class="muted" style="margin-bottom:8px;">Type a commit message above to validate against repository commit rules.</div>
       <button onclick="sendVerifiedCommit()">🚀 Send Verified Commit Message to Agent</button>
     </div>
   </div>
@@ -672,26 +652,26 @@ INDEX_HTML: str = """<!DOCTYPE html>
     async function checkCommitLive() {
       const msg = document.getElementById("commit-input").value;
       const res = await fetch("/api/commit/validate?token=" + encodeURIComponent(uiToken), {
-        method: "POST",
-        headers: { "Content-Type": "application/json", "X-Sidecar-Token": uiToken },
-        body: JSON.stringify({ message: msg })
-      });
+        method: "POST", headers: { "Content-Type": "application/json", "X-Sidecar-Token": uiToken },
+        body: JSON.stringify({ message: msg }) });
       if (!res.ok) return;
       const data = await res.json();
+      const maxSubj = data.max_subject_length || 50;
+      const maxLine = data.max_line_length || 72;
       document.getElementById("commit-rulers").textContent =
-        `Subject: ${data.subject_length}/50 · Max Body Line: ${data.max_body_line_length}/72`;
+        `Subject: ${data.subject_length}/${maxSubj} · Max Body Line: ${data.max_body_line_length}/${maxLine}`;
       const fb = document.getElementById("commit-feedback");
-      if (data.valid) {
-        fb.innerHTML = '<span class="ok-text">✓ Valid Semantic Commit message!</span>';
-      } else {
-        fb.innerHTML = (data.errors || []).map(e => `<div class="err-text">• ${e}</div>`).join("");
-      }
+      fb.textContent = "";
+      const row = (tag, cls, txt) => { const el = document.createElement(tag); el.className = cls; el.textContent = txt; fb.appendChild(el); };
+      if (data.valid) row("span", "ok-text", `✓ Valid ${data.display_name || "commit"} message!`);
+      else (data.errors || []).forEach(e => row("div", "err-text", `• ${e}`));
+      (data.warnings || []).forEach(w => row("div", "warn-text", `⚠ ${w}`));
     }
 
     function sendVerifiedCommit() {
       const msg = document.getElementById("commit-input").value.trim();
       if (!msg) return;
-      dispatchPrompt("Commit the current staged changes using this exact Semantic Commit message:\\n\\n```\\n" + msg + "\\n```");
+      dispatchPrompt("Commit the current staged changes using this exact verified commit message:\\n\\n```\\n" + msg + "\\n```");
     }
 
     function launchReviewSwarm(mode) {
@@ -757,14 +737,16 @@ INDEX_HTML: str = """<!DOCTYPE html>
           wfList.innerHTML = '<div class="muted">No workflows found in ~/.cache/emu-dev-cli/workflows/state.</div>';
         } else {
           wfList.innerHTML = workflows.slice(0, 6).map(wf => {
-            const approveBtn = wf.status === "WAITING_HUMAN"
+            const wfState = wf.state || wf.status || "UNKNOWN";
+            const wfStep = wf.step !== undefined ? wf.step : (wf.current_step ?? 0);
+            const approveBtn = wfState === "WAITING_HUMAN"
               ? ` <button style="padding:2px 6px;font-size:11px;" onclick="approveWorkflow('${wf.state_id}')">Approve</button>`
               : "";
             return `<div class="wf-item">
               <div>
                 <strong>${wf.workflow_name}</strong>
-                <span class="status-pill status-${wf.status}">${wf.status}</span>
-                <span class="muted">step ${wf.current_step} · ${wf.state_id}</span>
+                <span class="status-pill status-${wfState}">${wfState}</span>
+                <span class="muted">step ${wfStep} · ${wf.state_id}</span>
                 ${approveBtn}
               </div>
             </div>`;
@@ -843,8 +825,21 @@ class HarnessSidecarHandler(JsonRequestHandler):
 
     def handle_post_commit_validate(self, request: WebRequest) -> None:
         """Serves `POST /api/commit/validate`."""
-        msg = request.body_str("message")
-        self.send_json(validate_commit_message_live(msg))
+        try:
+            raw_repo = commit_dialect_inputs.first_repo_path(
+                request.body.get("repo_dir"), request.body.get("workspace_dir")
+            )
+            payload = validate_commit_message_live(
+                request.body.get("message"),
+                dialect=request.body.get("dialect"),
+                repo_dir=raw_repo,
+                project_name=request.body.get("project_name"),
+                rel_path=request.body.get("rel_path"),
+            )
+        except (TypeError, ValueError) as exc:
+            self.send_json({"error": str(exc)}, status=400)
+            return
+        self.send_json(payload)
 
     def handle_post_workflow_approve(self, request: WebRequest) -> None:
         """Serves `POST /api/workflow/approve`."""

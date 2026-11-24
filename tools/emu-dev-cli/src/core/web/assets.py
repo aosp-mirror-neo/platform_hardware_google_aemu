@@ -19,10 +19,15 @@ from __future__ import annotations
 import codecs
 from collections.abc import Iterable, Mapping, Sequence
 import hashlib
-import json
+import os
 from pathlib import Path
 from typing import Any
 
+from core.web.preview_sandbox import (
+    PREVIEW_SANDBOX_SCRIPT_TAG,
+    escape_json_for_inline_script,
+    render_preview_sandbox_js,
+)
 from core.web.security import resolve_within_roots
 
 ASSET_VERSION_HEX_LENGTH: int = 12
@@ -180,20 +185,41 @@ def render_html_text(
     html: str,
     *,
     inline_preload: bool = True,
+    inline_preview_sandbox: bool = True,
+    preview_sandbox_placeholder: str | None = None,
     version_placeholder: str | None = None,
     version: str | None = None,
     bootstrap_placeholder: str | None = None,
     bootstrap_payload: Mapping[str, Any] | None = None,
 ) -> str:
-    """Renders HTML text with optional inlined `window.sidecar` JS and JSON bootstrap data."""
-    if inline_preload:
+    """Renders HTML text with optional inlined `window.sidecar`/sandbox JS and bootstrap JSON."""
+    if inline_preload and SIDECAR_PRELOAD_SCRIPT_TAG in html:
         inline_script = f"<script>\n{SIDECAR_PRELOAD_JS}\n</script>"
         html = html.replace(SIDECAR_PRELOAD_SCRIPT_TAG, inline_script)
-    if version_placeholder is not None:
-        html = html.replace(version_placeholder, json.dumps(version or "0"))
-    if bootstrap_placeholder is not None:
-        bootstrap_json = json.dumps(dict(bootstrap_payload or {}), ensure_ascii=False).replace(
-            "</", "<\\/"
+    need_tag = inline_preview_sandbox and PREVIEW_SANDBOX_SCRIPT_TAG in html
+    need_ph = (
+        preview_sandbox_placeholder is not None
+        and preview_sandbox_placeholder in html
+    )
+    if need_tag or need_ph:
+        sandbox_js = render_preview_sandbox_js()
+        if need_tag:
+            html = html.replace(
+                PREVIEW_SANDBOX_SCRIPT_TAG, f"<script>\n{sandbox_js}\n</script>"
+            )
+        if need_ph:
+            assert preview_sandbox_placeholder is not None
+            html = html.replace(preview_sandbox_placeholder, sandbox_js)
+    if version_placeholder is not None and version_placeholder in html:
+        html = html.replace(
+            version_placeholder,
+            escape_json_for_inline_script(
+                version or "0", ensure_ascii=False, compact=False
+            ),
+        )
+    if bootstrap_placeholder is not None and bootstrap_placeholder in html:
+        bootstrap_json = escape_json_for_inline_script(
+            dict(bootstrap_payload or {}), ensure_ascii=False, compact=False
         )
         html = html.replace(bootstrap_placeholder, bootstrap_json)
     return html
@@ -203,12 +229,14 @@ def render_html_shell(
     template_path: Path,
     *,
     inline_preload: bool = True,
+    inline_preview_sandbox: bool = True,
+    preview_sandbox_placeholder: str | None = None,
     version_placeholder: str | None = None,
     version: str | None = None,
     bootstrap_placeholder: str | None = None,
     bootstrap_payload: Mapping[str, Any] | None = None,
 ) -> str:
-    """Renders an HTML template with optional inlined `window.sidecar` JS and JSON bootstrap data."""
+    """Renders an HTML template with optional inlined JS bridges and bootstrap JSON."""
     html = template_path.read_text(encoding="utf-8")
     effective_version = (
         version
@@ -218,6 +246,8 @@ def render_html_shell(
     return render_html_text(
         html,
         inline_preload=inline_preload,
+        inline_preview_sandbox=inline_preview_sandbox,
+        preview_sandbox_placeholder=preview_sandbox_placeholder,
         version_placeholder=version_placeholder,
         version=effective_version,
         bootstrap_placeholder=bootstrap_placeholder,
@@ -233,23 +263,30 @@ def read_bounded_utf8_preview(
 ) -> dict[str, Any] | None:
     """Reads up to `max_bytes` of a UTF-8 file inside `roots` without splitting multi-byte chars.
 
-    Returns None when `file_path` resolves outside `roots`.
-    Raises `FileNotFoundError` when the resolved path is not a regular file, or `OSError` on read
-    failure.
+    Reads `max_bytes + 1` bytes from the opened descriptor to determine
+    `truncated` without a `read`/`stat` TOCTOU race. Returns None when
+    `file_path` resolves outside `roots`. Raises `ValueError` for negative
+    `max_bytes`, `FileNotFoundError` when the resolved path is not a regular
+    file, or `OSError` on read failure.
     """
+    if max_bytes < 0:
+        raise ValueError(f"max_bytes must be >= 0, got {max_bytes}.")
     resolved = resolve_within_roots(file_path, roots)
     if resolved is None:
         return None
     if not resolved.is_file():
         raise FileNotFoundError(str(resolved))
     with resolved.open("rb") as f:
-        head = f.read(max_bytes)
+        size_bytes = os.fstat(f.fileno()).st_size
+        raw = f.read(max_bytes + 1)
+    truncated = len(raw) > max_bytes
     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
     return {
         "path": str(resolved),
         "filename": resolved.name,
-        "size": resolved.stat().st_size,
-        "content": decoder.decode(head, final=len(head) < max_bytes),
+        "size": size_bytes,
+        "truncated": truncated,
+        "content": decoder.decode(raw[:max_bytes], final=not truncated),
     }
 
 
@@ -279,6 +316,7 @@ class StaticAssetResolver:
 __all__ = [
     "ASSET_VERSION_HEX_LENGTH",
     "DEFAULT_PREVIEW_MAX_BYTES",
+    "PREVIEW_SANDBOX_SCRIPT_TAG",
     "SIDECAR_PRELOAD_JS",
     "SIDECAR_PRELOAD_SCRIPT_TAG",
     "StaticAssetResolver",

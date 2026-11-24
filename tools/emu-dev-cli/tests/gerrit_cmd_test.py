@@ -291,6 +291,34 @@ class GerritCommandTest(unittest.TestCase):
         self.assertEqual(payload["state_id"], "abc12345")
         self.assertEqual(payload["wake_status"], "agentapi_sent")
 
+    def test_queue_service_uses_role_agent_prefixes(self) -> None:
+        from commands.gerrit.services.queue_service import (
+            is_agent_or_bot_email,
+        )
+        from core.actor_policy import ROLE_AGENT_PREFIXES
+
+        for prefix in ROLE_AGENT_PREFIXES:
+            self.assertTrue(is_agent_or_bot_email(f"{prefix}sample@google.com"))
+        self.assertFalse(is_agent_or_bot_email("alice@google.com", "Alice"))
+
+    def test_main_register_global_flags_parses_enforce_formal_state_gate(
+        self,
+    ) -> None:
+        import argparse
+        import importlib.util
+
+        main_path = Path(__file__).absolute().parents[1] / "src" / "__main__.py"
+        spec = importlib.util.spec_from_file_location("emu_main_test_mod", main_path)
+        self.assertIsNotNone(spec)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        parser = argparse.ArgumentParser(prog="emu-dev-cli")
+        module.register_global_flags(parser)
+        default_ns = parser.parse_args([])
+        self.assertFalse(default_ns.enforce_formal_state_gate)
+        flagged_ns = parser.parse_args(["--enforce-formal-state-gate"])
+        self.assertTrue(flagged_ns.enforce_formal_state_gate)
+
 
 if __name__ == "__main__":
     unittest.main()

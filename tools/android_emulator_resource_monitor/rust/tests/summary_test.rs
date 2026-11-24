@@ -54,12 +54,8 @@ fn test_export_csv() {
         start_time: std::time::SystemTime::now(),
         iterations: 2,
         host_cpu_max: 20.0,
-        host_ram_max: 0.0,
         time_series: ts,
-        time_series_str: Vec::new(),
-        boot_logs: HashMap::new(),
-        device_names: HashMap::new(),
-        netsim_summary_lines: Vec::new(),
+        ..SessionSummary::new()
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -148,12 +144,8 @@ fn test_save_summary() {
         start_time: std::time::SystemTime::now(),
         iterations: 1,
         host_cpu_max: 10.0,
-        host_ram_max: 0.0,
         time_series: ts,
-        time_series_str: Vec::new(),
-        boot_logs: HashMap::new(),
-        device_names: HashMap::new(),
-        netsim_summary_lines: Vec::new(),
+        ..SessionSummary::new()
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -248,12 +240,9 @@ fn test_save_summary_deduplicates_emulators() {
         start_time: std::time::SystemTime::now(),
         iterations: 1,
         host_cpu_max: 10.0,
-        host_ram_max: 0.0,
         time_series: ts,
-        time_series_str: Vec::new(),
-        boot_logs: HashMap::new(),
         device_names,
-        netsim_summary_lines: Vec::new(),
+        ..SessionSummary::new()
     };
 
     let dir = tempfile::tempdir().unwrap();
@@ -362,6 +351,7 @@ fn build_representative_summary() -> SessionSummary {
             "  BLE Captures:      1".to_string(),
             "".to_string(),
         ],
+        ..SessionSummary::new()
     }
 }
 
@@ -1336,6 +1326,15 @@ fn test_save_summary_expands_tilde_out_dir_via_pathbuf() {
         expand_tilde_with("~\\erm_logs", Some(fake_home.path())),
         fake_home.path().join("erm_logs")
     );
+    assert_eq!(
+        expand_tilde_with("~//erm_logs", Some(fake_home.path())),
+        fake_home.path().join("erm_logs")
+    );
+    assert_eq!(expand_tilde_with("~///", Some(fake_home.path())), fake_home.path());
+    assert_eq!(
+        expand_tilde_with("~\\\\erm_logs", Some(fake_home.path())),
+        fake_home.path().join("erm_logs")
+    );
 
     let mut summary = SessionSummary::new();
     summary.iterations = 1;
@@ -1463,7 +1462,7 @@ fn test_compute_series_stats_skips_infinities_and_header_handles_extreme_times()
     let mut summary = SessionSummary::new();
     summary.start_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000_000_000);
     let end_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000_000_010);
-    let header = build_header_section(&summary, end_time, "Mock Specs", 4);
+    let header = build_header_section(&summary, end_time, "Mock Specs", 4, None);
     assert!(header.iter().any(|l| l.starts_with("Start Time:  ")));
     assert!(header.iter().any(|l| l.starts_with("End Time:    ")));
 }
@@ -1584,7 +1583,7 @@ fn test_non_ascii_utf8_paths_tmpdir_and_avd_names() {
         ("emu_cpu_adj_emulator-5554".to_string(), 10.0),
         ("emu_ram_emulator-5554".to_string(), 55.0),
     ]));
-    summary.migrate_keys_from("emulator-5554", "täst_中文_🚀_emulator-5554", 0, 0);
+    summary.migrate_keys_from("emulator-5554", "täst_中文_🚀_emulator-5554", 0, 0, 0);
     summary
         .device_names
         .insert("täst_中文_🚀_emulator-5554".to_string(), "täst_中文_🚀 | Pixel 9".to_string());
@@ -1632,7 +1631,7 @@ fn test_non_ascii_utf8_paths_tmpdir_and_avd_names() {
         },
     );
     let dash = crate::ui::build_dashboard(crate::ui::DashboardInput {
-        host_stats: &crate::initial_host_stats(),
+        host_stats: &crate::host::HostStats::initial(),
         guest_results: &guest_results,
         prev_stats: &mut HashMap::new(),
         iter_count: 1,
@@ -1657,4 +1656,73 @@ fn test_parse_hv_vmm_present() {
     assert!(!parse_hv_vmm_present(""));
     assert!(!parse_hv_vmm_present("10"));
     assert!(!parse_hv_vmm_present("true"));
+}
+
+#[test]
+fn test_disabled_save_kind_preserves_existing_autosave_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let auto_txt = dir.path().join("device_monitor_summary_autosave.txt");
+    let auto_csv = dir.path().join("device_monitor_summary_autosave.csv");
+    std::fs::write(&auto_txt, "keep txt").unwrap();
+    std::fs::write(&auto_csv, "keep csv").unwrap();
+
+    let mut summary = SessionSummary::new();
+    summary.iterations = 1;
+    summary
+        .time_series
+        .push(HashMap::from([("time".to_string(), 1.0), ("host_cpu".to_string(), 10.0)]));
+
+    // Only CSV requested -> autosave.csv is superseded, autosave.txt must remain intact.
+    let csv_only = save_summary_with_options(
+        &summary,
+        &SaveOptions {
+            out_dir: dir.path(),
+            save_csv: true,
+            save_txt: false,
+            print_console: false,
+            print_status_lines: false,
+            hardware_specs: "Mock",
+            cpu_cores: 4,
+            is_autosave: false,
+            adb_path: None,
+        },
+    );
+    assert!(csv_only.errors.is_empty());
+    assert!(csv_only.csv_path.is_some());
+    assert!(auto_txt.is_file(), "disabled save_txt must not delete pre-existing autosave.txt");
+    assert!(!auto_csv.exists(), "written final csv should supersede autosave.csv");
+
+    // Re-create autosave.csv and run with only TXT requested -> autosave.csv must remain intact.
+    std::fs::write(&auto_csv, "keep csv 2").unwrap();
+    let txt_only = save_summary_with_options(
+        &summary,
+        &SaveOptions {
+            out_dir: dir.path(),
+            save_csv: false,
+            save_txt: true,
+            print_console: false,
+            print_status_lines: false,
+            hardware_specs: "Mock",
+            cpu_cores: 4,
+            is_autosave: false,
+            adb_path: None,
+        },
+    );
+    assert!(txt_only.errors.is_empty());
+    assert!(txt_only.txt_path.is_some());
+    assert!(!auto_txt.exists(), "written final txt should supersede autosave.txt");
+    assert!(auto_csv.is_file(), "disabled save_csv must not delete pre-existing autosave.csv");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_resolve_adb_version_with_explicit_binary() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fake_adb = dir.path().join("adb");
+    std::fs::write(&fake_adb, "#!/bin/sh\necho 'Android Debug Bridge version 1.0.99'\n").unwrap();
+    std::fs::set_permissions(&fake_adb, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    assert_eq!(resolve_adb_version(Some(&fake_adb)), "Android Debug Bridge version 1.0.99");
 }

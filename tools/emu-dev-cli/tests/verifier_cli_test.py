@@ -16,6 +16,7 @@
 
 import contextlib
 import io
+import os
 from pathlib import Path
 import runpy
 import sys
@@ -25,7 +26,14 @@ from unittest.mock import patch
 
 from core.git import FakeGitService
 from core.process import ProcessResult
-from workflows.common.git_commit import verifier_cli
+from lib.commit_dialects import UNIVERSAL_FORBIDDEN_EQ_TRAILERS
+from testlib.commit_fixtures import (
+    UNIVERSAL_FORBIDDEN_TRAILERS,
+    make_remote_git_dir,
+    sample_restricted_codename,
+)
+from testlib.git_repo import TempGitRepo
+from workflows.common.git_commit import verifier_cli, verifier_cli_parser
 from workflows.common.git_commit.verifier_cli import (
     CHECK_CHANGE_ID_PRESENT,
     CHECK_CLEAN_TREE,
@@ -543,6 +551,284 @@ class VerifierCliErrorPathTest(unittest.TestCase):
         )
         self.assertEqual(rc, 0)
         self.assertIn("Commit amendment verification passed.", out)
+
+    @staticmethod
+    def _studio_msg() -> str:
+        return (
+            "[Pairing] Extend device manager with a sixty-char subject line\n\n"
+            "Add pairing flow context for Studio checkout.\n\n"
+            "Bug: 485291270\n"
+            "Test: bazel test //tools/base/...\n"
+            f"Change-Id: {CHANGE_ID}\n"
+        )
+
+    def test_strategy_registry_keys_remain_preserved(self) -> None:
+        self.assertEqual(
+            set(verifier_cli.STRATEGY_REGISTRY.keys()),
+            {"clean_tree", "change_id_present", "footer_valid"},
+        )
+        self.assertIs(
+            verifier_cli.build_arg_parser,
+            verifier_cli_parser.build_arg_parser,
+        )
+        parser = verifier_cli.build_arg_parser()
+        help_text = parser.format_help()
+        for flag in (
+            "--current-file",
+            "--include-untracked",
+            "--dialect",
+            "--project-name",
+            "--rel-path",
+        ):
+            self.assertIn(flag, help_text)
+        parsed = parser.parse_args([
+            "--current-file=cur.txt",
+            "--dialect=generic",
+            "--project-name=p",
+            "--rel-path=r",
+            "--include-untracked",
+        ])
+        self.assertEqual(parsed.current_file, "cur.txt")
+        self.assertEqual(
+            (parsed.dialect, parsed.project_name, parsed.rel_path),
+            ("generic", "p", "r"),
+        )
+        self.assertTrue(parsed.include_untracked)
+
+    def test_dialect_project_and_rel_path_cli_flags_accept_studio_bracket(self) -> None:
+        studio_msg = self._studio_msg()
+        studio_file = self._write("studio_ok.txt", studio_msg)
+        for flag in (
+            "--dialect=studio_bracket",
+            "--project-name=platform/tools/base",
+            "--rel-path=tools/base",
+        ):
+            with self.subTest(mode="verify-proposed-msg", flag=flag):
+                rc, out, _ = _capture(
+                    verifier_main,
+                    ["--mode=verify-proposed-msg", studio_file, flag],
+                )
+                self.assertEqual(rc, 0, msg=out)
+                self.assertIn("verified successfully", out)
+
+        for mode, extra in (
+            ("verify-commit", ["--msg", studio_msg]),
+            ("verify-amend", ["--msg", studio_msg, f"--expected-change-id={CHANGE_ID}"]),
+            ("check", ["--check=footer_valid", "--msg", studio_msg]),
+        ):
+            with self.subTest(mode=mode):
+                rc, _, err = _capture(
+                    verifier_main,
+                    [f"--mode={mode}", "--rel-path=tools/base", *extra],
+                )
+                self.assertEqual(rc, 0, msg=err)
+
+    def test_verify_proposed_msg_rejects_studio_flag_and_restricted_codename(self) -> None:
+        flag_file = self._write("studio_flag.txt", self._studio_msg() + "Flag: EXEMPT\n")
+        rc_flag, _, err_flag = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", flag_file, "--dialect=studio_bracket"],
+        )
+        self.assertEqual(rc_flag, 1)
+        self.assertIn("Flag:", err_flag)
+
+        codename = sample_restricted_codename()
+        banned_file = self._write(
+            "platform_banned.txt",
+            f"[XR] Route {codename} sensor frame\n\nBody.\n\nBug: 1\nTest: unit\n",
+        )
+        rc_ban, _, err_ban = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", banned_file, "--dialect=android_platform"],
+        )
+        self.assertEqual(rc_ban, 1)
+        self.assertIn("Error:", err_ban)
+
+    def test_verify_proposed_msg_rejects_universal_trailers_and_unknown_dialect(self) -> None:
+        self.assertEqual(
+            {t.split("=", 1)[0] for t in UNIVERSAL_FORBIDDEN_TRAILERS},
+            set(UNIVERSAL_FORBIDDEN_EQ_TRAILERS),
+        )
+        studio_msg = self._studio_msg()
+        for trailer in UNIVERSAL_FORBIDDEN_TRAILERS:
+            with self.subTest(trailer=trailer):
+                bad_file = self._write(
+                    f"bad_{trailer.split('=')[0]}.txt",
+                    f"{studio_msg}{trailer}\n",
+                )
+                rc_t, _, _ = _capture(
+                    verifier_main,
+                    ["--mode=verify-proposed-msg", bad_file, "--dialect=studio_bracket"],
+                )
+                self.assertEqual(rc_t, 1)
+
+        studio_file = self._write("studio_unk.txt", studio_msg)
+        rc_blank, _, err_blank = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", studio_file, "--dialect=   ", "--rel-path=tools/base"],
+        )
+        self.assertEqual(rc_blank, 0, msg=err_blank)
+        rc_unk, _, err_unk = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", studio_file, "--dialect=not_a_real_dialect"],
+        )
+        self.assertEqual(rc_unk, 1)
+        self.assertIn("Error:", err_unk)
+
+    def test_verify_cli_handles_unexpandable_tilde_and_relative_non_git_cwd(self) -> None:
+        studio_msg = self._studio_msg()
+        studio_file = self._write("studio_rel.txt", studio_msg)
+
+        # Unexpandable ~user returns rc=1 with formatted ValueError (no raw RuntimeError).
+        rc_prop, _, err_prop = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", studio_file, "--cwd=~nosuchuser_999"],
+        )
+        self.assertEqual(rc_prop, 1)
+        self.assertIn("Invalid repository path", err_prop)
+
+        rc_chk, _, err_chk = _capture(
+            verifier_main,
+            ["--mode=check", "--check=footer_valid", "--msg", studio_msg, "--cwd=~nosuchuser_999"],
+        )
+        self.assertEqual(rc_chk, 1)
+        self.assertIn("Invalid repository path", err_chk)
+
+        # Relative '.' in a non-git dir ending in tools/base resolves studio_bracket.
+        non_git_base = self.tmp / "studio-main" / "tools" / "base"
+        non_git_base.mkdir(parents=True)
+        prev_cwd = os.getcwd()
+        os.chdir(non_git_base)
+        try:
+            rc_dot, out_dot, err_dot = _capture(
+                verifier_main,
+                ["--mode=verify-proposed-msg", studio_file, "--cwd=."],
+            )
+            self.assertEqual(rc_dot, 0, msg=err_dot)
+            self.assertIn("verified successfully", out_dot)
+        finally:
+            os.chdir(prev_cwd)
+
+        # Directory names with trailing spaces must be preserved under --cwd.
+        spaced_repo = make_remote_git_dir(
+            self.tmp / "studio_spaced ",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        rc_sp, out_sp, err_sp = _capture(
+            verifier_main,
+            ["--mode=verify-proposed-msg", studio_file, f"--cwd={spaced_repo}"],
+        )
+        self.assertEqual(rc_sp, 0, msg=err_sp)
+        self.assertIn("verified successfully", out_sp)
+
+    def test_direct_cli_without_cwd_uses_live_cwd_for_git_and_isolates_inline_and_fakes(
+        self,
+    ) -> None:
+        studio_msg = self._studio_msg()
+        studio_base_dir = self.tmp / "live_studio_repo"
+        repo = TempGitRepo(root_dir=studio_base_dir)
+        repo.init(
+            initial_commit_msg=(
+                "[UI] Base commit\n\nInitial body.\n\nBug: 1\nTest: unit\n"
+            )
+        )
+        repo.git.run_git(
+            [
+                "remote",
+                "add",
+                "goog",
+                "https://android.googlesource.com/platform/tools/base",
+            ],
+            cwd=str(repo.path),
+            check=True,
+        )
+        base_sha = repo.git.head_sha(cwd=str(repo.path), check=True)
+        head_sha = repo.commit_file("foo.kt", "val x = 1\n", studio_msg)
+        proposed_file = self._write("live_studio_proposed.txt", studio_msg)
+        amended_msg = studio_msg.replace(
+            "sixty-char subject line", "updated sixty-char line"
+        )
+        msg_file = self._write("inline_aemu_msg.txt", VALID_COMMIT_MSG)
+
+        prev_cwd = os.getcwd()
+        os.chdir(repo.path)
+        try:
+            # All live CLI modes omitting `--cwd` inspect the live studio_bracket CWD.
+            rc_chk, _, err_chk = _capture(
+                verifier_main,
+                ["--mode=check", "--check=footer_valid", "--commit=HEAD"],
+            )
+            self.assertEqual(rc_chk, 0, msg=err_chk)
+
+            # Direct FooterValidCheckStrategy against live ProdGitService honors live CWD.
+            self.assertEqual(
+                run_check_strategies([CHECK_FOOTER_VALID], VerifierContext()),
+                [],
+            )
+
+            rc_prop, _, err_prop = _capture(
+                verifier_main,
+                ["--mode=verify-proposed-msg", proposed_file],
+            )
+            self.assertEqual(rc_prop, 0, msg=err_prop)
+
+            rc_commit, _, err_commit = _capture(
+                verifier_main,
+                ["--mode=verify-commit", base_sha],
+            )
+            self.assertEqual(rc_commit, 0, msg=err_commit)
+
+            # Amend HEAD in place and verify omitting `--cwd` resolves studio_bracket.
+            repo.git.run_git(
+                ["commit", "--amend", "-m", amended_msg],
+                cwd=str(repo.path),
+                check=True,
+            )
+            rc_amend, _, err_amend = _capture(
+                verifier_main,
+                ["--mode=verify-amend", head_sha, CHANGE_ID],
+            )
+            self.assertEqual(rc_amend, 0, msg=err_amend)
+
+            # Inline --msg / --msg-file stay isolated from ambient CWD (default aemu_semantic).
+            for extra in (
+                ["--mode=check", "--check=footer_valid", "--msg", studio_msg],
+                ["--mode=check", "--check=footer_valid", "--msg", VALID_COMMIT_MSG],
+                ["--mode=check", "--check=footer_valid", "--msg-file", msg_file],
+                ["--mode=verify-commit", "--msg", VALID_COMMIT_MSG],
+                ["--mode=verify-amend", "--msg", VALID_COMMIT_MSG, f"--expected-change-id={CHANGE_ID}"],
+            ):
+                expect_rc = 1 if studio_msg in extra else 0
+                rc_in, _, err_in = _capture(verifier_main, extra)
+                self.assertEqual(rc_in, expect_rc, msg=f"{extra}: {err_in}")
+
+            # Injected FakeGitService without --cwd stays isolated from ambient CWD.
+            fake_git = FakeGitService()
+            fake_git.seed_commit("aaaa1111", VALID_COMMIT_MSG)
+            rc_fake, _, err_fake = _capture(
+                verifier_main,
+                ["--mode=check", "--check=footer_valid", "--commit=HEAD"],
+                git_service=fake_git,
+            )
+            self.assertEqual(rc_fake, 0, msg=err_fake)
+        finally:
+            os.chdir(prev_cwd)
+
+        # ProdGitService(default_cwd=studio_repo) stays anchored even from a different CWD.
+        live_git = verifier_cli.ProdGitService(default_cwd=str(repo.path))
+        self.assertEqual(
+            run_check_strategies(
+                [CHECK_FOOTER_VALID],
+                VerifierContext(cwd=None, git_service=live_git),
+            ),
+            [],
+        )
+        rc_dflt, _, err_dflt = _capture(
+            verifier_main,
+            ["--mode=verify-commit", base_sha],
+            git_service=live_git,
+        )
+        self.assertEqual(rc_dflt, 0, msg=err_dflt)
 
     def test_cli_entrypoints_exit_with_main_status(self) -> None:
         with patch.object(sys, "argv", ["verifier_cli.py", "--check=bogus_check"]):

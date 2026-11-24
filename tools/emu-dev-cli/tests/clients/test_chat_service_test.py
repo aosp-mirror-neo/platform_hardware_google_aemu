@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import unittest
+from unittest.mock import patch
 
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -27,6 +28,7 @@ if SRC_DIR not in sys.path:
     sys.path.insert(0, SRC_DIR)
 
 from clients.chat_service import (
+    BOT_OR_AGENT_CHAT_PREFIXES,
     ChatDmRequest,
     ChatDmResult,
     FakeChatNotificationService,
@@ -34,14 +36,25 @@ from clients.chat_service import (
     ProdChatNotificationService,
     ReviewPingItem,
     describe_review_ping_cl,
+    execute_gchat_send_dm_command,
     format_review_ping_message,
     format_stack_review_ping_message,
     is_bot_or_agent_chat_email,
     normalize_chat_dm_recipient,
     parse_gchat_dm_output,
+    resolve_default_chat_sender_email,
     validate_chat_dm_message,
 )
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    ERROR_CODE_POLICY_DENIED,
+    HostUidClassification,
+    PrincipalResolution,
+    ROLE_AGENT_PREFIXES,
+)
 from core.errors import (
+    AuthError,
     ExecutionError,
     RetryableError,
     SubprocessError,
@@ -155,6 +168,9 @@ class ChatServiceTest(unittest.TestCase):
         service = ProdChatNotificationService(
             runner,
             gchat_bin="/usr/bin/gchat",
+            actor_policy=ActorPolicy.for_testing(
+                actor_kind=ActorKind.GROUP_AGENT
+            ),
         )
         result = service.send_review_ping(
             cl_number="43386500",
@@ -177,9 +193,11 @@ class ChatServiceTest(unittest.TestCase):
         self,
     ) -> None:
         runner = FakeProcessRunner()
+        auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
         missing_bin_service = ProdChatNotificationService(
             runner,
             binary_resolver=lambda: None,
+            actor_policy=auto_policy,
         )
         with self.assertRaisesRegex(ExecutionError, "was not found on this host"):
             missing_bin_service.send_direct_message(
@@ -190,7 +208,9 @@ class ChatServiceTest(unittest.TestCase):
             returncode=124,
             timed_out=True,
         )
-        service = ProdChatNotificationService(runner, gchat_bin="/usr/bin/gchat")
+        service = ProdChatNotificationService(
+            runner, gchat_bin="/usr/bin/gchat", actor_policy=auto_policy
+        )
         with self.assertRaisesRegex(RetryableError, "Timed out after 25s"):
             service.send_direct_message(
                 "joshuaduong", "Hello", cl_number="43386500"
@@ -254,6 +274,136 @@ class ChatServiceTest(unittest.TestCase):
         listed = len(lines) - 2
         self.assertEqual(lines[-1], f"- ...and {len(items) - listed} more")
         self.assertEqual(validate_chat_dm_message(message, recipient_email="jansene@google.com"), message)
+
+    def test_role_agent_prefixes_and_sender_resolution_via_actor_policy(
+        self,
+    ) -> None:
+        for prefix in ROLE_AGENT_PREFIXES:
+            self.assertIn(prefix, BOT_OR_AGENT_CHAT_PREFIXES)
+        self.assertTrue(
+            is_bot_or_agent_chat_email("corpagent-eng-alice@google.com")
+        )
+        self.assertTrue(
+            is_bot_or_agent_chat_email("corpagent-lean-bot@google.com")
+        )
+
+        human_principal = PrincipalResolution(
+            uid=1001,
+            kernel_username="alice",
+            classification=HostUidClassification.VERIFIED_UNPRIVILEGED_HUMAN,
+        )
+        role_principal = PrincipalResolution(
+            uid=2000,
+            kernel_username="groupagent-emu",
+            classification=HostUidClassification.VERIFIED_ROLE_AGENT,
+        )
+        root_principal = PrincipalResolution(
+            uid=0,
+            kernel_username="root",
+            classification=HostUidClassification.PRIVILEGED_OR_AMBIGUOUS,
+        )
+        with patch(
+            "clients.chat_service.resolve_host_principal",
+            return_value=human_principal,
+        ):
+            self.assertEqual(
+                resolve_default_chat_sender_email(), "alice@google.com"
+            )
+        with patch(
+            "clients.chat_service.resolve_host_principal",
+            return_value=role_principal,
+        ):
+            self.assertEqual(resolve_default_chat_sender_email(), "")
+        with patch(
+            "clients.chat_service.resolve_host_principal",
+            return_value=root_principal,
+        ):
+            self.assertEqual(resolve_default_chat_sender_email(), "")
+
+    def test_prod_chat_notification_service_enforces_actor_policy_fail_closed(
+        self,
+    ) -> None:
+        runner = FakeProcessRunner()
+        bin_called: list[bool] = []
+
+        def _fail_if_probed() -> str | None:
+            bin_called.append(True)
+            return "/usr/bin/gchat"
+
+        for blocked_policy in (
+            ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+            ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS),
+            ActorPolicy.for_testing(
+                actor_kind=ActorKind.GROUP_AGENT, can_mutate_remote=False
+            ),
+        ):
+            svc = ProdChatNotificationService(
+                runner,
+                binary_resolver=_fail_if_probed,
+                actor_policy=blocked_policy,
+            )
+            self.assertIs(svc.actor_policy, blocked_policy)
+            with self.assertRaises(AuthError) as cm:
+                svc.send_direct_message(
+                    "joshuaduong", "Hello", cl_number="43386500"
+                )
+            self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+            with self.assertRaises(AuthError):
+                svc.send_review_ping(
+                    cl_number="43386500", recipient="joshuaduong"
+                )
+            with self.assertRaises(AuthError):
+                svc.send_stack_review_ping(
+                    recipient="joshuaduong",
+                    items=[
+                        ReviewPingItem(cl_number="1"),
+                        ReviewPingItem(cl_number="2"),
+                    ],
+                )
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(bin_called, [])
+
+        # Lazy resolution (`actor_policy=None`) fails closed under human policy.
+        lazy_svc = ProdChatNotificationService(
+            runner, binary_resolver=_fail_if_probed
+        )
+        self.assertIsNone(lazy_svc.actor_policy)
+        with patch(
+            "clients.chat_service.resolve_actor_policy",
+            return_value=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+        ):
+            with self.assertRaises(AuthError):
+                lazy_svc.send_direct_message("joshuaduong", "Hi")
+        self.assertEqual(runner.calls, [])
+        self.assertEqual(bin_called, [])
+
+    def test_execute_gchat_send_dm_command_enforces_actor_policy(self) -> None:
+        runner = FakeProcessRunner()
+        human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        with self.assertRaises(AuthError) as cm:
+            execute_gchat_send_dm_command(
+                runner,
+                "/fake/gchat",
+                "joshuaduong@google.com",
+                "hi",
+                "43386500",
+                actor_policy=human,
+            )
+        self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+        self.assertEqual(runner.calls, [])
+
+        auto = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
+        runner.queue_response(returncode=0, stdout='{"space_name": "spaces/S1"}')
+        res = execute_gchat_send_dm_command(
+            runner,
+            "/fake/gchat",
+            "joshuaduong@google.com",
+            "hi",
+            "43386500",
+            actor_policy=auto,
+        )
+        self.assertEqual(res.returncode, 0)
+        self.assertEqual(len(runner.calls), 1)
 
 
 if __name__ == "__main__":

@@ -58,6 +58,7 @@ from commands.gerrit.services.diff_parser import (
     resolve_code_search_base_url,
 )
 from commands.harness.review_swarm_status import read_cl_swarm_status
+from core.actor_policy import ROLE_AGENT_PREFIXES
 from core.process import SubprocessRunner
 from lib.gerrit_api import (
     DEFAULT_GERRIT_HOST,
@@ -355,8 +356,7 @@ def is_agent_or_bot_email(email: str | None, name: str | None = None) -> bool:
     if not lowered_email and not lowered_name:
         return True
     agent_prefixes = (
-        "groupagent-",
-        "corpagent-",
+        *ROLE_AGENT_PREFIXES,
         "android-build-",
         "android-crystalball",
         "treehugger",
@@ -2009,7 +2009,7 @@ def _detect_os_user_email() -> str:
 
 
 def _detect_capsule_owner_email() -> str:
-    """Resolves the human capsule owner's `@google.com` email when running on a `cpl-` host."""
+    """Resolves read-only dashboard owner email on `cpl-` hosts (never for auth/ActorPolicy)."""
     try:
         hostname_short = socket.gethostname().split(".")[0].strip()
         if not hostname_short.startswith("cpl-"):
@@ -2031,8 +2031,6 @@ def _detect_capsule_owner_email() -> str:
         if owner_cand and not is_agent_or_bot_email(owner_cand):
             return owner_cand
     return ""
-
-
 
 
 class GerritQueueService(GerritServiceBase):

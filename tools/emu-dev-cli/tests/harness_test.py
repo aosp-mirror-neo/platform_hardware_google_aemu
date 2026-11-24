@@ -48,6 +48,7 @@ from commands.harness.plugin_installer import (
     uninstall_harness_plugin,
 )
 from commands.harness.presets import list_harness_presets
+from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
 
 
 class HarnessGuardrailTest(unittest.TestCase):
@@ -111,31 +112,55 @@ class HarnessGuardrailTest(unittest.TestCase):
         self.assertIn("explanatory body", reason)
 
     def test_gerrit_guardrail_blocks_unsafe_commands_and_missing_notify_owner(self) -> None:
-        v1 = evaluate_gerrit_command("gerrit vote 43134925 Code-Review=1")
-        self.assertIsNotNone(v1)
-        self.assertFalse(v1[0])  # type: ignore[index]
-
-        v2 = evaluate_gerrit_command("gerrit comments publish 43134925")
-        self.assertIsNotNone(v2)
-        self.assertFalse(v2[0])  # type: ignore[index]
-
-        v3 = evaluate_gerrit_command("gerrit comments publish --notify=OWNER 43134925")
-        self.assertIsNotNone(v3)
-        self.assertTrue(v3[0])  # type: ignore[index]
-
-        v4 = evaluate_gerrit_command(
-            'gob-curl -X POST -d \'{"message":"LGTM"}\' '
-            "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/current/review"
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = human_policy.with_overrides(disable_remote_mutation=True)
+        ambiguous_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AMBIGUOUS
         )
-        self.assertIsNotNone(v4)
-        self.assertFalse(v4[0])  # type: ignore[index]
-
-        v5 = evaluate_gerrit_command(
-            'gob-curl -X POST -d \'{"message":"LGTM","notify":"OWNER"}\' '
-            "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/current/review"
+        auto_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
         )
-        self.assertIsNotNone(v5)
-        self.assertTrue(v5[0])  # type: ignore[index]
+
+        # Under AMBIGUOUS or explicitly locked HUMAN (AEMU_DISABLE_REMOTE_MUTATION=1),
+        # ALL mutating Gerrit CLIs and non-GET/HEAD REST calls are blocked even with
+        # --notify=OWNER.
+        for pol in (locked_human, ambiguous_policy):
+            for cmd in (
+                "gerrit vote 43134925 Code-Review=1",
+                "gerrit reply 43134925",
+                "gerrit comments publish 43134925",
+                "gerrit comments publish --notify=OWNER 43134925",
+                'gob-curl -X POST -d \'{"message":"LGTM","notify":"OWNER"}\' '
+                "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/current/review",
+            ):
+                verdict = evaluate_gerrit_command(cmd, actor_policy=pol)
+                self.assertIsNotNone(verdict, msg=f"{pol.actor_kind}: {cmd}")
+                self.assertFalse(verdict[0], msg=cmd)  # type: ignore[index]
+
+        # Under verified interactive HUMAN (can_review_gerrit=True) and
+        # AUTONOMOUS_AGENT (can_mutate_remote=True), unsafe commands and missing
+        # notify=OWNER remain blocked while compliant review/reply calls pass.
+        cases = (
+            ("gerrit vote 43134925 Code-Review=1", False),
+            ("gerrit comments publish 43134925", False),
+            ("gerrit comments publish --notify=OWNER 43134925", True),
+            ('gob-curl -X POST -d \'{"message":"LGTM"}\' '
+             "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/current/review", False),
+            ('gob-curl -X POST -d \'{"message":"LGTM","notify":"OWNER"}\' '
+             "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/current/review", True),
+            ("emu-dev-cli gerrit reply 43134925 --comment-id c1 --resolve "
+             '--message "Done 测试_🚀_é"', True),
+            ('gob-curl -X POST -d \'{"message":"Done 测试_🚀_é","notify":"OWNER"}\' '
+             "https://googleplex-android-review.git.corp.google.com/a/changes/123/revisions/1/review", True),
+            ("gerrit submit 43134925", False),
+        )
+        for pol in (human_policy, auto_policy):
+            for cmd, expected_allowed in cases:
+                with self.subTest(actor=pol.actor_kind, cmd=cmd):
+                    verdict = evaluate_gerrit_command(cmd, actor_policy=pol)
+                    self.assertIsNotNone(verdict)
+                    self.assertEqual(verdict[0], expected_allowed)  # type: ignore[index]
 
     def test_pre_tool_and_post_tool_update_session_ledger(self) -> None:
         conv_id = "conv-test-123"
@@ -565,22 +590,54 @@ class HarnessGuardrailTest(unittest.TestCase):
 
     def test_pre_tool_command_auto_rewrite_overwrite(self) -> None:
         conv_id = "conv-rewrite-1"
-        gerrit_out = dispatch_hook_event(
-            HookEvent.PRE_TOOL.value,
-            {
-                "conversationId": conv_id,
-                "toolCall": {
-                    "name": "run_command",
-                    "args": {"CommandLine": "gerrit comments publish 43134925"},
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = human_policy.with_overrides(disable_remote_mutation=True)
+        ambiguous_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AMBIGUOUS
+        )
+        auto_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+
+        # Under AMBIGUOUS or explicitly locked HUMAN, gerrit comments publish is
+        # denied before rewriting and never auto-injected with --notify=OWNER.
+        for deny_pol in (locked_human, ambiguous_policy):
+            denied_out = dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": conv_id,
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "gerrit comments publish 43134925"},
+                    },
                 },
-            },
-            store=self.ledger_store,
-        )
-        self.assertEqual(gerrit_out["decision"], HookDecision.ALLOW.value)
-        self.assertEqual(
-            gerrit_out["overwrite"]["CommandLine"],
-            "gerrit comments publish --notify=OWNER 43134925",
-        )
+                store=self.ledger_store,
+                actor_policy=deny_pol,
+            )
+            self.assertEqual(denied_out["decision"], HookDecision.DENY.value)
+            self.assertNotIn("overwrite", denied_out)
+
+        # Under HUMAN and AUTONOMOUS_AGENT, post-guardrail rewrite injects
+        # --notify=OWNER.
+        for allow_pol in (human_policy, auto_policy):
+            gerrit_out = dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": conv_id,
+                    "toolCall": {
+                        "name": "run_command",
+                        "args": {"CommandLine": "gerrit comments publish 43134925"},
+                    },
+                },
+                store=self.ledger_store,
+                actor_policy=allow_pol,
+            )
+            self.assertEqual(gerrit_out["decision"], HookDecision.ALLOW.value)
+            self.assertEqual(
+                gerrit_out["overwrite"]["CommandLine"],
+                "gerrit comments publish --notify=OWNER 43134925",
+            )
 
         bazel_out = dispatch_hook_event(
             HookEvent.PRE_TOOL.value,
@@ -592,6 +649,7 @@ class HarnessGuardrailTest(unittest.TestCase):
                 },
             },
             store=self.ledger_store,
+            actor_policy=human_policy,
         )
         self.assertEqual(bazel_out["decision"], HookDecision.ALLOW.value)
         self.assertEqual(
@@ -599,7 +657,7 @@ class HarnessGuardrailTest(unittest.TestCase):
             "bazel test --test_output=errors //emulator/libs/file:all",
         )
         ledger = self.ledger_store.load(conv_id)
-        self.assertEqual(ledger["stats"]["commands_rewritten"], 2)
+        self.assertEqual(ledger["stats"]["commands_rewritten"], 3)
 
     def test_post_tool_failure_enrichment_overwrite_result(self) -> None:
         conv_id = "conv-diag-1"
@@ -750,23 +808,22 @@ class HarnessPluginInstallerAndSidecarTest(unittest.TestCase):
             self.base_path
             / "empty_install"
             / "lib"
-            / "commands"
-            / "harness"
-            / "plugin_installer.py"
+            / "install"
+            / "plugin_bundle_installer.py"
         )
         fake_installed_file.parent.mkdir(parents=True, exist_ok=True)
         fake_installed_file.write_text("# stub\n", encoding="utf-8")
 
         with patch(
-            "commands.harness.plugin_installer.__file__", str(fake_installed_file)
+            "install.plugin_bundle_installer.__file__", str(fake_installed_file)
         ), patch(
-            "commands.harness.plugin_installer.Path.home",
+            "install.plugin_bundle_installer.Path.home",
             return_value=self.base_path / "empty_home",
         ), patch(
-            "commands.harness.plugin_installer.Path.cwd",
+            "install.plugin_bundle_installer.Path.cwd",
             return_value=self.base_path / "empty_cwd",
         ), patch(
-            "commands.harness.plugin_installer.get_source_directory",
+            "install.plugin_bundle_installer.get_source_directory",
             side_effect=lambda branch: str(fake_workspace) if branch == "emu-main-next" else None,
         ):
             resolved = resolve_bundled_plugin_source_dir()
@@ -778,8 +835,8 @@ class HarnessPluginInstallerAndSidecarTest(unittest.TestCase):
         self.assertTrue(report["installed"], msg=str(report))
         self.assertTrue(Path(target_str, "plugin.json").is_file())
         reviewer_md = Path(target_str, "agents", "aemu-code-reviewer.md").read_text(encoding="utf-8")
-        self.assertIn("- view_file", reviewer_md)
-        self.assertNotIn("- read_file", reviewer_md)
+        self.assertIn("- read_file", reviewer_md)
+        self.assertNotIn("- view_file", reviewer_md)
         self.assertNotIn("- code_search", reviewer_md)
         deny_multi = dispatch_hook_event(
             HookEvent.PRE_TOOL.value,
@@ -1031,6 +1088,808 @@ class HarnessPluginInstallerAndSidecarTest(unittest.TestCase):
         self.assertTrue(
             any("simulated ledger failure" in entry for entry in log_ctx.output)
         )
+
+
+class HarnessSessionBindingAndWorkflowResumeTest(unittest.TestCase):
+    """37-state WorkflowResume.tla conformance and session-binding tests."""
+
+    def setUp(self) -> None:
+        env_patcher = mock.patch.dict(os.environ, {"EMU_HARNESS_NO_TITLE": "1"})
+        env_patcher.start()
+        self.addCleanup(env_patcher.stop)
+        self.temp_dir = tempfile.TemporaryDirectory(prefix="harness_resume_")
+        self.addCleanup(self.temp_dir.cleanup)
+        self.base_path = Path(self.temp_dir.name)
+        self.ledger_store = SessionLedgerStore(base_dir=self.base_path / "harness")
+        self.workflow_state_root = self.base_path / "workflows" / "state"
+        self.workflow_state_root.mkdir(parents=True, exist_ok=True)
+
+    @staticmethod
+    def _enumerate_workflow_resume_tla_states() -> list[tuple[Any, ...]]:
+        """Enumerates all 37 reachable states of WorkflowResume.tla (MaxStep=2, MaxCont=1)."""
+        from collections import deque
+
+        max_step, max_cont = 2, 1
+        init = ("NONE", 0, "IN_TURN", 0, "NONE", 0, True)
+        seen = {init}
+        queue = deque([init])
+        ordered: list[tuple[Any, ...]] = [init]
+        while queue:
+            ys, ystep, phase, cont, dec, seen_c, pre_ok = queue.popleft()
+            nexts: list[tuple[Any, ...]] = []
+            if phase == "IN_TURN" and ys == "NONE":
+                nexts.append(("INIT", 0, phase, cont, dec, seen_c, pre_ok))
+            if phase == "IN_TURN" and ys in {"INIT", "RUNNING"} and ystep < max_step:
+                nexts.append(("RUNNING", ystep + 1, phase, cont, dec, seen_c, pre_ok))
+            if phase == "IN_TURN" and ys == "RUNNING":
+                nexts.append(("WAITING_HUMAN", ystep, phase, cont, dec, seen_c, pre_ok))
+                nexts.append(("STUCK", ystep, phase, cont, dec, seen_c, pre_ok))
+            if phase == "IN_TURN" and ys == "RUNNING" and ystep == max_step:
+                nexts.append(("DONE", ystep, phase, cont, dec, seen_c, pre_ok))
+            if phase == "IN_TURN":
+                disc_st = "" if ys == "NONE" else ys
+                is_run = disc_st in {"RUNNING", "RETRY"}
+                if is_run and cont < max_cont:
+                    nexts.append((ys, ystep, "IN_TURN", cont + 1, "CONTINUE", cont, pre_ok))
+                else:
+                    nexts.append((ys, ystep, "STOPPED", 0, "STOP", cont, pre_ok))
+            if phase == "STOPPED" and ys != "DONE":
+                new_ys = "RUNNING" if ys in {"WAITING_HUMAN", "STUCK"} else ys
+                nexts.append((new_ys, ystep, "IN_TURN", cont, "NONE", seen_c, True))
+            if phase == "STOPPED" and ys == "DONE":
+                nexts.append((ys, ystep, phase, cont, dec, seen_c, pre_ok))
+            for nxt in nexts:
+                if nxt not in seen:
+                    seen.add(nxt)
+                    ordered.append(nxt)
+                    queue.append(nxt)
+        return ordered
+
+    def test_workflow_resume_tla_all_37_states_and_reachability_witness(self) -> None:
+        from commands.harness import session_binding as sb
+        from workflows.core.state_store import WorkflowStateStore
+
+        states = self._enumerate_workflow_resume_tla_states()
+        self.assertEqual(len(states), 37)
+        active_statuses = {"INIT", "RUNNING", "RETRY", "WAITING_HUMAN", "STUCK"}
+
+        # Exercise every single one of the 37 reachable states against the real
+        # WorkflowStateStore, handle_pre_invocation_hook, and handle_stop_hook.
+        with mock.patch.object(sb, "MAX_STOP_CONTINUATIONS", 1):
+            for idx, state_tuple in enumerate(states):
+                ys, ystep, phase, cont, _dec, _seen_c, _pre_ok = state_tuple
+                conv_id = f"conv-tla-{idx}"
+                case_root = self.base_path / f"tla_case_{idx}"
+                case_root.mkdir(parents=True, exist_ok=True)
+                wf_store = WorkflowStateStore(state_base_dir=case_root)
+                sid = f"tla{idx}"
+                if ys != "NONE":
+                    wf_store.save_session_state(
+                        sid,
+                        {
+                            "state": ys,
+                            "step": ystep,
+                            "retries": 0,
+                            "metadata": {"conversation_id": conv_id},
+                        },
+                        workflow_name="create-commit",
+                    )
+                self.ledger_store.mutate(
+                    conv_id,
+                    lambda l, c=cont, s=sid, st=ystep: l.update({
+                        "stop_continuations": c,
+                        "last_continued_watermark": (
+                            {"state_id": s, "step": st} if c > 0 else None
+                        ),
+                    }),
+                )
+
+                if phase == "IN_TURN":
+                    stop_out = dispatch_hook_event(
+                        HookEvent.STOP.value,
+                        {"conversationId": conv_id},
+                        store=self.ledger_store,
+                        state_root=case_root,
+                    )
+                    expected_continue = ys in {"RUNNING", "RETRY"} and cont < 1
+                    if expected_continue:
+                        self.assertEqual(
+                            stop_out["decision"],
+                            HookDecision.CONTINUE.value,
+                            msg=f"state={state_tuple}",
+                        )
+                        self.assertIn(
+                            f"emu-dev-cli workflow create-commit --state={sid}",
+                            stop_out["reason"],
+                        )
+                        self.assertNotIn(" run --state", stop_out["reason"])
+                    else:
+                        # NoOrphanedRunningSession: RUNNING only stops at cap.
+                        if ys == "RUNNING":
+                            self.assertEqual(cont, 1, msg=f"state={state_tuple}")
+                        self.assertEqual(
+                            stop_out["decision"],
+                            HookDecision.STOP.value,
+                            msg=f"state={state_tuple}",
+                        )
+                else:
+                    # AccuratePreInvocationContext: active states inject exact step & --state=.
+                    pre_out = dispatch_hook_event(
+                        HookEvent.PRE_INVOCATION.value,
+                        {"conversationId": conv_id},
+                        store=self.ledger_store,
+                        state_root=case_root,
+                    )
+                    if ys in active_statuses:
+                        self.assertIn("injectSteps", pre_out, msg=f"state={state_tuple}")
+                        msg = pre_out["injectSteps"][0]["ephemeralMessage"]
+                        self.assertIn(f"state={sid}", msg)
+                        self.assertIn(f"status={ys}", msg)
+                        self.assertIn(f"step={ystep}", msg)
+                        self.assertIn(
+                            f"emu-dev-cli workflow create-commit --state={sid}",
+                            msg,
+                        )
+                        self.assertNotIn(" run --state", msg)
+                    else:
+                        self.assertEqual(pre_out, {}, msg=f"state={state_tuple}")
+
+        # Reachability witness: NONE -> INIT -> RUNNING(1) -> CONTINUE -> RUNNING(2) -> DONE -> STOP.
+        witness_conv = "conv-witness"
+        wf_store = WorkflowStateStore(state_base_dir=self.workflow_state_root)
+        wf_store.save_session_state(
+            "w1",
+            {"state": "INIT", "step": 0, "metadata": {"conversation_id": witness_conv}},
+            workflow_name="create-commit",
+        )
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": witness_conv},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.STOP.value,
+        )
+        wf_store.save_session_state(
+            "w1",
+            {"state": "RUNNING", "step": 1, "metadata": {"conversation_id": witness_conv}},
+            workflow_name="create-commit",
+        )
+        cont = dispatch_hook_event(
+            HookEvent.STOP.value,
+            {"conversationId": witness_conv},
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(cont["decision"], HookDecision.CONTINUE.value)
+        wf_store.save_session_state(
+            "w1",
+            {"state": "DONE", "step": 2, "metadata": {"conversation_id": witness_conv}},
+            workflow_name="create-commit",
+        )
+        done = dispatch_hook_event(
+            HookEvent.STOP.value,
+            {"conversationId": witness_conv},
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(done["decision"], HookDecision.STOP.value)
+        self.assertEqual(self.ledger_store.load(witness_conv)["stop_continuations"], 0)
+
+    def test_cross_process_and_thread_file_lock_concurrency(self) -> None:
+        import subprocess
+        import sys
+        import threading
+
+        from commands.harness.constants import LedgerEventKind
+        from commands.harness.session_binding import PreToolSnapshotStore
+
+        # 1. Multi-thread concurrent ledger updates never lose a single event.
+        conv_thr = "conv-conc-threads"
+        num_threads, per_thread = 6, 8
+        errors: list[Exception] = []
+
+        def _worker(tid: int) -> None:
+            try:
+                for idx in range(per_thread):
+                    self.ledger_store.record_event(
+                        conv_thr,
+                        LedgerEventKind.GUARDRAIL_ALLOWED,
+                        f"t{tid}-{idx}",
+                    )
+            except Exception as exc:  # pragma: no cover
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_worker, args=(i,)) for i in range(num_threads)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual(errors, [])
+        self.assertEqual(
+            self.ledger_store.load(conv_thr)["stats"]["commits_verified"],
+            num_threads * per_thread,
+        )
+
+        # 2. Real multi-process hook subprocesses updating the same ledger and
+        #    PreToolSnapshotStore concurrently never lose updates or tear JSON.
+        conv_proc = "conv-conc-procs"
+        num_procs, per_proc = 4, 5
+        harness_dir = str(self.base_path / "harness")
+        src_dir = str(Path(__file__).resolve().parents[1] / "src")
+        worker_script = self.base_path / "conc_worker.py"
+        worker_script.write_text(
+            "from pathlib import Path\n"
+            "import sys\n"
+            f"sys.path.insert(0, {src_dir!r})\n"
+            "from commands.harness.constants import LedgerEventKind\n"
+            "from commands.harness.ledger import SessionLedgerStore\n"
+            "from commands.harness.session_binding import PreToolSnapshotStore\n"
+            "pid_tag = sys.argv[1]\n"
+            f"store = SessionLedgerStore(base_dir=Path({harness_dir!r}))\n"
+            f"snaps = PreToolSnapshotStore(base_dir=Path({harness_dir!r}))\n"
+            f"for i in range({per_proc}):\n"
+            f"    store.record_event({conv_proc!r}, LedgerEventKind.GUARDRAIL_ALLOWED, f'p{{pid_tag}}-{{i}}')\n"
+            f"    snaps.record({conv_proc!r}, {{'call_id': f'p{{pid_tag}}-{{i}}'}}, 'cmd', 'cmd', "
+            "pre_tool_state_ids=[], pre_tool_state_meta={})\n",
+            encoding="utf-8",
+        )
+        procs = [
+            subprocess.Popen([sys.executable, str(worker_script), str(p)])
+            for p in range(num_procs)
+        ]
+        try:
+            exit_codes = [proc.wait(timeout=30) for proc in procs]
+        finally:
+            for proc in procs:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=5)
+        self.assertEqual(exit_codes, [0] * num_procs)
+
+        self.assertEqual(
+            self.ledger_store.load(conv_proc)["stats"]["commits_verified"],
+            num_procs * per_proc,
+        )
+        snap_store = PreToolSnapshotStore(base_dir=self.base_path / "harness")
+        consumed = 0
+        for p in range(num_procs):
+            for i in range(per_proc):
+                entry = snap_store.consume(
+                    conv_proc, {"call_id": f"p{p}-{i}"}, "cmd"
+                )
+                if entry is not None:
+                    consumed += 1
+        self.assertEqual(consumed, num_procs * per_proc)
+
+    def test_backgrounded_wait_ms_lease_and_watermark_preservation(self) -> None:
+        from lib.workflow_execution_lease import SessionExecutionLease
+        from workflows.core.state_store import WorkflowStateStore
+
+        conv = "conv-bg-lease"
+        wf_store = WorkflowStateStore(state_base_dir=self.workflow_state_root)
+        cmd = "emu-dev-cli workflow create-commit init --repo ."
+
+        # PreToolUse allows and captures baseline snapshot.
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": conv,
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                },
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.ALLOW.value,
+        )
+
+        # Synchronous failure must NEVER create a PendingWorkflowLaunchLease.
+        dispatch_hook_event(
+            HookEvent.POST_TOOL.value,
+            {
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "error": "exit status 1",
+                "result": "Command exited with code 1.",
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(self.ledger_store.load(conv)["pending_workflow_launches"], [])
+
+        # Now backgrounded WaitMsBeforeAsync before STATE-<id>.yaml exists creates lease.
+        dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        dispatch_hook_event(
+            HookEvent.POST_TOOL.value,
+            {
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "result": "Command is still running in the background (TaskId: bg-1).",
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(len(self.ledger_store.load(conv)["pending_workflow_launches"]), 1)
+
+        # Stop while pending lease is unexpired yields STOP without duplicate launch.
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": conv},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.STOP.value,
+        )
+
+        # Background process materializes STATE-bg1.yaml AND holds .run.lock.
+        state_path = wf_store.save_session_state(
+            "bg1",
+            {"state": "RUNNING", "step": 1, "metadata": {}},
+            workflow_name="create-commit",
+        )
+        with SessionExecutionLease(state_path, session_id="bg1") as lease:
+            self.assertTrue(lease.acquired)
+            # Stop resolves & claims the pending lease, backfills conversation_id,
+            # sees is_runner_active=True, and yields STOP cleanly.
+            self.assertEqual(
+                dispatch_hook_event(
+                    HookEvent.STOP.value,
+                    {"conversationId": conv},
+                    store=self.ledger_store,
+                    state_root=self.workflow_state_root,
+                )["decision"],
+                HookDecision.STOP.value,
+            )
+            ledger_mid = self.ledger_store.load(conv)
+            self.assertIn("bg1", ledger_mid["bound_workflow_state_ids"])
+            self.assertEqual(ledger_mid["pending_workflow_launches"], [])
+
+        # Once background runner exits while still RUNNING step 1:
+        # Stop #1 -> CONTINUE (1/3), then active background Stop preserves counter=1!
+        c1 = dispatch_hook_event(
+            HookEvent.STOP.value,
+            {"conversationId": conv},
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(c1["decision"], HookDecision.CONTINUE.value)
+        self.assertEqual(self.ledger_store.load(conv)["stop_continuations"], 1)
+
+        with SessionExecutionLease(state_path, session_id="bg1"):
+            bg_yield = dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": conv},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )
+            self.assertEqual(bg_yield["decision"], HookDecision.STOP.value)
+            # Counter and watermark MUST be preserved (never reset to 0!).
+            self.assertEqual(self.ledger_store.load(conv)["stop_continuations"], 1)
+            self.assertEqual(
+                self.ledger_store.load(conv)["last_continued_watermark"],
+                {"state_id": "bg1", "step": 1},
+            )
+
+        # Remaining stalled idle Stops cap deterministically at MAX_STOP_CONTINUATIONS=3.
+        for expected in range(2, MAX_STOP_CONTINUATIONS + 1):
+            res = dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": conv},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )
+            self.assertEqual(res["decision"], HookDecision.CONTINUE.value)
+            self.assertEqual(self.ledger_store.load(conv)["stop_continuations"], expected)
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": conv},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.STOP.value,
+        )
+        self.assertEqual(
+            self.ledger_store.load(conv)["stop_continuations"],
+            MAX_STOP_CONTINUATIONS,
+        )
+
+    def test_coarse_tick_gerrit_resume_multi_shape_output_and_ttl(self) -> None:
+        from commands.harness.session_binding import PreToolSnapshotStore
+        from workflows.core.state_store import WorkflowStateStore
+
+        wf_store = WorkflowStateStore(state_base_dir=self.workflow_state_root)
+        # Seed two pre-existing address-review-local sessions for different CLs.
+        target_path = wf_store.save_session_state(
+            "rev_target",
+            {"state": "DONE", "step": 2, "metadata": {"cl": "43965368"}},
+            workflow_name="address-review-local",
+        )
+        other_path = wf_store.save_session_state(
+            "rev_other",
+            {"state": "DONE", "step": 2, "metadata": {"cl": "99999999"}},
+            workflow_name="address-review-local",
+        )
+        orig_stat = os.stat(target_path)
+
+        conv = "conv-gerrit-resume"
+        cmd = "emu-dev-cli --json -v gerrit resume 43965368"
+        dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+
+        # Simulate coarse Linux VFS tick lag: rewrite YAML with DIFFERENT size
+        # while pinning st_mtime_ns IDENTICAL to pre-tool baseline!
+        wf_store.save_session_state(
+            "rev_target",
+            {
+                "state": "RUNNING",
+                "step": 0,
+                "iteration": 1,
+                "metadata": {"cl": "43965368", "note": "extra-bytes-for-size-delta"},
+            },
+            workflow_name="address-review-local",
+        )
+        os.utime(target_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns))
+        # Also mutate the unrelated CL session to confirm target_cl filtering.
+        wf_store.save_session_state(
+            "rev_other",
+            {"state": "RUNNING", "step": 0, "metadata": {"cl": "99999999", "x": "1"}},
+            workflow_name="address-review-local",
+        )
+        self.assertTrue(other_path.is_file())
+
+        # PostToolUse receives truncated stdout (no state_id) -> fallback matches
+        # rev_target solely via (yaml_mtime_ns, yaml_size_bytes) delta + target_cl!
+        dispatch_hook_event(
+            HookEvent.POST_TOOL.value,
+            {
+                "conversationId": conv,
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                "tool_response": {"output": {"stdout": "ok (truncated)"}},
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertIn("rev_target", self.ledger_store.load(conv)["bound_workflow_state_ids"])
+        self.assertNotIn("rev_other", self.ledger_store.load(conv)["bound_workflow_state_ids"])
+
+        # Multi-shape tool_response extraction binds directly from nested content.
+        wf_store.save_session_state(
+            "shape1",
+            {"state": "RUNNING", "step": 1, "metadata": {}},
+            workflow_name="create-commit",
+        )
+        dispatch_hook_event(
+            HookEvent.POST_TOOL.value,
+            {
+                "conversationId": "conv-shape",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {"CommandLine": "emu-dev-cli workflow create-commit init"},
+                },
+                "tool_response": {
+                    "content": [{"type": "text", "text": "Run --state=shape1 now"}]
+                },
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertIn("shape1", self.ledger_store.load("conv-shape")["bound_workflow_state_ids"])
+
+        # >= 7200s TTL retention + sibling session namespace isolation.
+        snaps = PreToolSnapshotStore(base_dir=self.base_path / "harness")
+        t0 = 1_700_000_000 * 1_000_000_000
+        snaps.record(
+            "conv-ttl-a", {}, "emu-dev-cli workflow create-commit init",
+            "emu-dev-cli workflow create-commit init",
+            pre_tool_state_ids=["x"], pre_tool_state_meta={"x": (1, 2)}, now_ns=t0,
+        )
+        snaps.record(
+            "conv-ttl-b", {}, "emu-dev-cli workflow create-commit init",
+            "emu-dev-cli workflow create-commit init",
+            pre_tool_state_ids=["y"], pre_tool_state_meta={"y": (3, 4)}, now_ns=t0,
+        )
+        got_a = snaps.consume(
+            "conv-ttl-a", {}, "emu-dev-cli workflow create-commit init",
+            now_ns=t0 + 7199 * 1_000_000_000,
+        )
+        self.assertIsNotNone(got_a)
+        assert got_a is not None
+        self.assertEqual(got_a.pre_tool_state_ids, frozenset({"x"}))
+        # conv-ttl-b is completely unaffected by conv-ttl-a consuming.
+        got_b = snaps.consume(
+            "conv-ttl-b", {}, "emu-dev-cli workflow create-commit init",
+            now_ns=t0 + 7199 * 1_000_000_000,
+        )
+        self.assertIsNotNone(got_b)
+        assert got_b is not None
+        self.assertEqual(got_b.pre_tool_state_ids, frozenset({"y"}))
+
+    def test_dual_key_rewrite_denied_snapshot_isolation_and_non_hijacking(self) -> None:
+        from commands.harness.session_binding import PreToolSnapshotStore
+        from lib.workflow_state_summary import extract_workflow_summary
+        from workflows.core.state_store import WorkflowStateStore
+
+        wf_store = WorkflowStateStore(state_base_dir=self.workflow_state_root)
+
+        # 1. Interactive terminal starts an unbound workflow outside Jetski.
+        wf_store.save_session_state(
+            "term_wf",
+            {"state": "RUNNING", "step": 1, "metadata": {}},
+            workflow_name="create-commit",
+        )
+        # Empty conversation_id must NEVER wildcard-match unbound workflows!
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.PRE_INVOCATION.value,
+                {"conversationId": ""},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            ),
+            {},
+        )
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": ""},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.STOP.value,
+        )
+
+        # 2. Read-only workflow/gerrit commands NEVER record snapshots or hijack.
+        for ro_cmd in (
+            "emu-dev-cli workflow list",
+            "emu-dev-cli workflow ui --no-browser",
+            "emu-dev-cli workflow status",
+            "emu-dev-cli workflow create-commit --help",
+            "emu-dev-cli gerrit list",
+            "emu-dev-cli gerrit stack",
+        ):
+            dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": "conv-ro",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": ro_cmd}},
+                },
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )
+            dispatch_hook_event(
+                HookEvent.POST_TOOL.value,
+                {
+                    "conversationId": "conv-ro",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": ro_cmd}},
+                    "result": "STATE-term_wf",
+                },
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )
+        self.assertEqual(self.ledger_store.load("conv-ro")["bound_workflow_state_ids"], [])
+        self.assertEqual(self.ledger_store.load("conv-ro")["events"], [])
+
+        # 3. Denied PreToolUse never records or clobbers pending snapshots.
+        snaps = PreToolSnapshotStore(base_dir=self.base_path / "harness")
+        deny_out = dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": "conv-deny",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": 'git commit -m "wip" && emu-dev-cli workflow create-commit init'
+                    },
+                },
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(deny_out["decision"], HookDecision.DENY.value)
+        self.assertIsNone(
+            snaps.consume(
+                "conv-deny",
+                {},
+                'git commit -m "wip" && emu-dev-cli workflow create-commit init',
+            )
+        )
+
+        # 4. Rewritten command registers dual keys (raw + effective); PostToolUse
+        #    echoing raw command still correlates, binds freshly created workflow
+        #    (never hijacking pre-existing term_wf!), and evicts BOTH keys.
+        raw_cmd = "bazel test //a:b && emu-dev-cli workflow create-commit init"
+        pre_rw = dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": "conv-rw",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": raw_cmd}},
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(pre_rw["decision"], HookDecision.ALLOW.value)
+        rewritten_cmd = pre_rw["overwrite"]["CommandLine"]
+        self.assertNotEqual(rewritten_cmd, raw_cmd)
+
+        fresh_path = wf_store.save_session_state(
+            "fresh_rw",
+            {"state": "RUNNING", "step": 1, "metadata": {}},
+            workflow_name="create-commit",
+        )
+        dispatch_hook_event(
+            HookEvent.POST_TOOL.value,
+            {
+                "conversationId": "conv-rw",
+                "toolCall": {"name": "run_command", "args": {"CommandLine": raw_cmd}},
+                "result": "ok (truncated stdout)",
+            },
+            store=self.ledger_store,
+            state_root=self.workflow_state_root,
+        )
+        self.assertEqual(
+            self.ledger_store.load("conv-rw")["bound_workflow_state_ids"],
+            ["fresh_rw"],
+        )
+        # Rewritten alias key was atomically evicted too.
+        self.assertIsNone(snaps.consume("conv-rw", {}, rewritten_cmd))
+        # Interactive-terminal term_wf was NOT hijacked.
+        self.assertEqual(
+            extract_workflow_summary(
+                self.workflow_state_root / "create-commit" / "STATE-term_wf.yaml"
+            )["conversation_id"],  # type: ignore[index]
+            "",
+        )
+
+        # 5. Turn-2 --state=<id> retains backfilled conversation_id when env vars unset.
+        with mock.patch.dict(
+            os.environ,
+            {
+                "EMU_DEV_CLI_CONVERSATION_ID": "",
+                "JETSKI_CONVERSATION_ID": "",
+                "ANTIGRAVITY_CONVERSATION_ID": "",
+            },
+            clear=False,
+        ):
+            loaded = wf_store.load_session_state("fresh_rw", workflow_name="create-commit")
+            assert loaded is not None
+            self.assertEqual(loaded.metadata.get("conversation_id"), "conv-rw")
+            loaded["step"] = 2
+            wf_store.save_session_state("fresh_rw", loaded, workflow_name="create-commit")
+            after = extract_workflow_summary(fresh_path)
+            assert after is not None
+            self.assertEqual(after["conversation_id"], "conv-rw")
+            self.assertEqual(after["step"], 2)
+
+        # 6. Malformed and oversized YAML files fail closed cleanly without crashing.
+        bad_dir = self.workflow_state_root / "create-commit"
+        (bad_dir / "STATE-corrupt.yaml").write_text(":::[unclosed\n", encoding="utf-8")
+        (bad_dir / "STATE-list.yaml").write_text("- item1\n- item2\n", encoding="utf-8")
+        (bad_dir / "STATE-huge.yaml").write_text("x" * 1_100_000, encoding="utf-8")
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.PRE_INVOCATION.value,
+                {"conversationId": "conv-malformed"},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            ),
+            {},
+        )
+        self.assertEqual(
+            dispatch_hook_event(
+                HookEvent.STOP.value,
+                {"conversationId": "conv-malformed"},
+                store=self.ledger_store,
+                state_root=self.workflow_state_root,
+            )["decision"],
+            HookDecision.STOP.value,
+        )
+
+    def test_gerrit_hook_global_flags_redaction_and_mutating_clis(self) -> None:
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto_policy = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        rw_out = dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": "conv-gerrit-global",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            "gerrit --host=https://android-review.googlesource.com "
+                            "comments publish --change=123 --message \"--notify=OWNER\""
+                        )
+                    },
+                },
+            },
+            store=self.ledger_store,
+            actor_policy=auto_policy,
+        )
+        self.assertEqual(rw_out["decision"], HookDecision.ALLOW.value)
+        self.assertIn(
+            "comments publish --notify=OWNER --change=123",
+            rw_out["overwrite"]["CommandLine"],
+        )
+
+        # Secret redaction in PreToolUse denial + ledger event.
+        secret_out = dispatch_hook_event(
+            HookEvent.PRE_TOOL.value,
+            {
+                "conversationId": "conv-redact",
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            "gob-curl -X POST -d @/tmp/secret_body_tok "
+                            "https://user:supersecret@android-review.googlesource.com/a/changes/1?tok=supersecret"
+                        )
+                    },
+                },
+            },
+            store=self.ledger_store,
+            actor_policy=human_policy,
+        )
+        self.assertEqual(secret_out["decision"], HookDecision.DENY.value)
+        self.assertNotIn("secret_body_tok", secret_out["reason"])
+        self.assertNotIn("supersecret", secret_out["reason"])
+
+        # Mutating gerrit/critique subcommands blocked under HUMAN.
+        for cmd in (
+            "gerrit commit-message set --change=123 --message=hi",
+            "critique mail --cl=123",
+        ):
+            out = dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": "conv-mut-cli",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": cmd}},
+                },
+                store=self.ledger_store,
+                actor_policy=human_policy,
+            )
+            self.assertEqual(out["decision"], HookDecision.DENY.value, msg=cmd)
+
+        # Quoted/dynamic bypass vectors denied end-to-end via PreToolUse hook.
+        for pol, bypass_cmd in (
+            (human_policy, 'curl -X POST "https://$HOST/a/changes/1/submit"'),
+            (human_policy, 'curl -b "@$COOKIE" https://android-review.googlesource.com/a/changes/1'),
+            (human_policy, "curl --$FLAG /tmp/curl_cfg.txt http://127.0.0.1:8080"),
+            (human_policy, 'curl -X POST -H "Host: $TARGET" http://127.0.0.1:8080/a/changes/1'),
+            (auto_policy, 'gerrit "$SUB" 123'),
+            (auto_policy, 'gerrit comments "$ACT" --change=123'),
+            (human_policy, 'git "--git-dir=$D" push goog HEAD:refs/for/main'),
+            (human_policy, 'git "-cuser.email=$E" commit -m "wip"'),
+        ):
+            out = dispatch_hook_event(
+                HookEvent.PRE_TOOL.value,
+                {
+                    "conversationId": "conv-dyn-bypass",
+                    "toolCall": {"name": "run_command", "args": {"CommandLine": bypass_cmd}},
+                },
+                store=self.ledger_store,
+                actor_policy=pol,
+            )
+            self.assertEqual(out["decision"], HookDecision.DENY.value, msg=bypass_cmd)
 
 
 if __name__ == "__main__":

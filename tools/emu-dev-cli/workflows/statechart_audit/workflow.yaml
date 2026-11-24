@@ -1,0 +1,78 @@
+# Copyright 2026 The Android Open Source Project
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+name: statechart-audit
+description: Audit a component state machine or concurrency protocol with ephemeral TLA+/TLC models staged in ~/.cache/emu-dev-cli/formal/.
+
+args:
+  - name: target
+    help: "Target component path, file, or symbol under audit (default: .)"
+    required: false
+    default: "."
+  - name: repo
+    help: "Target git repository root (default: .)"
+    required: false
+    default: "."
+  - name: slug
+    help: "Short slug for the ephemeral formal scratch directory"
+    required: false
+    default: "audit"
+  - name: bug-number
+    help: "Optional Buganizer issue ID guiding the audit"
+    required: false
+    default: ""
+
+init:
+  formal-dir:
+    cmd: "python3 {workflow_dir}/../common/formal_workflow_helper.py --mode=formal-dir --workflow=statechart-audit --slug={slug} --state-id={state_id}"
+  report-file: "{cache-dir}/statechart_audit_{state_id}.md"
+  diagram-file: "{cache-dir}/statechart_audit_{state_id}.svg"
+
+steps:
+  - step: 0
+    title: Scope & Model Ephemeral TLA+ Spec
+    prompt: |
+      Audit '{target}' in '{repo}' (bug: '{bug-number}'). Stage all `.tla` and `.cfg` files strictly in '{formal-dir}' (`~/.cache/emu-dev-cli/formal/`); never commit or leave stray `.tla`/`.cfg` files inside '{repo}'.
+      Map every state variable, action, lock/lease, and invariant to production `file:line` anchors. Use one parameterized `.tla` with `INVARIANT TypeOK` first, explicit `UNCHANGED` on every action, terminal stutter actions for deadlock checking, plus `Buggy.cfg`, `Fixed.cfg`, and a reachability witness `Reach.cfg`.
+    # Required by WorkflowStepFactory: verifier_cmd: null maps to terminal PassiveStep (DONE).
+    verifier_cmd: ["python3", "-c", "import sys; sys.exit(0)"]
+
+  - step: 1
+    title: Run TLC Checks & Optional Diagram
+    prompt: |
+      Run TLC inside '{formal-dir}' with `-XX:+UseParallelGC -XX:TieredStopAtLevel=1` (`tla2tools.jar`).
+      Verify `Buggy.cfg` triggers the expected violation, `Fixed.cfg` exits 0 with `distinct_states > 1`, `depth > 1`, and no deadlock, and `Reach.cfg` proves the target state is reachable. Optionally dump a `.dot` action graph and render a zero-JS `.svg` statechart to '{diagram-file}'.
+    # Required by WorkflowStepFactory: verifier_cmd: null maps to terminal PassiveStep (DONE).
+    verifier_cmd: ["python3", "-c", "import sys; sys.exit(0)"]
+
+  - step: 2
+    title: Write Audit Report & Confirm Clean Tree
+    prompt: |
+      Write the concise audit report to '{report-file}' containing: (1) scope, bounds, and assumptions, (2) bidirectional correspondence table (`Formal Symbol | Production file:line | Conformance Test`), (3) counterexample trace in plain terms, (4) derived native regression tests (`--nocache_test_results`), and (5) confirmation that zero stray `.tla`/`.cfg` files remain inside '{repo}'.
+    verifier_cmd:
+      - "python3"
+      - "{workflow_dir}/../common/formal_workflow_helper.py"
+      - "--mode=verify-report"
+      - "--path={report-file}"
+    max_retries: 3
+    error_prompt: |
+      Audit report check failed for '{report-file}' (attempt {retries} of {max_retries}): {verifier_error}
+      Write a non-empty regular Markdown report to '{report-file}'.
+    stuck_reason: "Missing or invalid statechart audit report at {report-file} after {retries} retries."
+
+  - step: 3
+    title: Completion
+    prompt: |
+      Statechart audit complete. Report: '{report-file}'. Optional diagram: '{diagram-file}'. Ephemeral models remain under '{formal-dir}' (do not commit them to '{repo}').
+    verifier_cmd: null

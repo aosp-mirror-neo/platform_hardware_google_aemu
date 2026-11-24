@@ -405,6 +405,27 @@ emu-dev-cli screencast /tmp/e2e_recording.mp4 \
 emu-dev-cli screencast /tmp/e2e_recording.mp4 --dry-run
 ```
 
+### 13. Upload Screenshots to SnipIt (`snipit`)
+
+Uploads local `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` screenshots to
+`screenshot.googleplex.com` across gLinux, gMac, and gWindows (using `gosso`
+corporate SSO priming) and outputs both the `snipit/<id>` Gerrit commit trailer
+shortlink and full URL:
+
+```bash
+# Upload a local screenshot and print its SnipIt shortlink and URL
+emu-dev-cli snipit /tmp/adh_ui.png
+
+# Specify custom title, 2x HiDPI scale factor, and JSON output
+emu-dev-cli snipit /tmp/adh_ui.png \
+  --title "ADH: Virtual Sensors Panel" \
+  --device-scale-factor 2 \
+  --json
+
+# Validate image file and inspect local corporate auth transports without uploading
+emu-dev-cli snipit /tmp/adh_ui.png --dry-run
+```
+
 ---
 
 ## 🤖 Agent Autonomous Remediation & Policy Protocol
