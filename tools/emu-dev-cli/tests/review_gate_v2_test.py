@@ -728,6 +728,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
 
             indented = "\n".join(f"    {line}" for line in script_src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _name: None,
@@ -814,6 +815,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
             script_src = Path(bundle["workflow_script_path"]).read_text(encoding="utf-8")
             indented = "\n".join(f"    {line}" for line in script_src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _name: None,
@@ -1101,6 +1103,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
             src = Path(bundle["workflow_script_path"]).read_text(encoding="utf-8")
             indented = "\n".join(f"    {ln}" for ln in src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _n: None,
