@@ -1919,6 +1919,44 @@ class ReviewSwarmTest(unittest.TestCase):
             7,
         )
 
+    def test_control_flow_auditor_uses_inherit_and_injects_qemu_parity_checks(
+        self,
+    ) -> None:
+        qemu_diff = (
+            "diff --git a/emulator/plugin/virtio-input-android/kbd.c "
+            "b/emulator/plugin/virtio-input-android/kbd.c\n"
+            "--- a/emulator/plugin/virtio-input-android/kbd.c\n"
+            "+++ b/emulator/plugin/virtio-input-android/kbd.c\n"
+            "@@ -1,0 +1,4 @@\n"
+            "+.parent = TYPE_VIRTIO_INPUT,\n"
+            "+virtio_input_add_config(vinput, &led_cfg);\n"
+            "+virtio_input_send(vinput, &ev);\n"
+            "+virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev), TYPE_KBD);\n"
+        )
+        prompts = build_specialist_prompts({
+            "target_type": "gerrit_cl",
+            "target_id": "44266730",
+            "project": "platform/hardware/generic/goldfish",
+            "branch": "studio-main",
+            "commit_message": "feat(input): Add virtio-input-android keyboard\n\nBug: 579938502\n",
+            "bug_ids": ["579938502"],
+            "risk_tier": "full",
+            "review_scope": "full",
+            "diff_text": qemu_diff,
+            "changed_lines_by_file": {
+                "emulator/plugin/virtio-input-android/kbd.c": [1, 2, 3, 4]
+            },
+        })
+        by_name = {p["name"]: p for p in prompts}
+        self.assertEqual(by_name["control-flow-auditor"]["model"], "inherit")
+        cf_prompt = by_name["control-flow-auditor"]["prompt"]
+        self.assertIn("qemu-virtio-capability-parity", cf_prompt)
+        self.assertIn("qemu-host-inject-lifecycle", cf_prompt)
+        self.assertIn("qemu-vmstate-snapshot-compat", cf_prompt)
+        dup_prompt = by_name["duplication-and-reuse-auditor"]["prompt"]
+        self.assertIn("qemu-virtio-qom-base-reuse", dup_prompt)
+        self.assertIn("TYPE_VIRTIO_INPUT_HID", dup_prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

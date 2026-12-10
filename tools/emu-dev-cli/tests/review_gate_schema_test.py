@@ -152,6 +152,7 @@ class VerifierSchemaDraft202012Test(unittest.TestCase):
             stc_cand.STAGE2_COUNT_KEY_BY_ACTION,
         )
         self.assertIn("downgrade_pre_existing", rgs.REFUTATION_VERIFIER_HEADER)
+        self.assertIn("QEMU parity", rgs.REFUTATION_VERIFIER_HEADER)
 
 
 class NormalizeRepoRelPathTest(unittest.TestCase):

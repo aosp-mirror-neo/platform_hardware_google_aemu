@@ -26,7 +26,7 @@ steps:
          - `commit-and-bug-auditor` (`model="flash"`)
          - `duplication-and-reuse-auditor` (`model="inherit"`, maps to `review-duplication`)
          - `modularity-auditor` (`model="inherit"`, maps to `review-modularity`)
-         - `control-flow-auditor` (`model="flash"`, maps to `review-control-flow`)
+         - `control-flow-auditor` (`model="inherit"`, maps to `review-control-flow`)
          - `constants-auditor` (`model="flash"`, maps to `review-constants`)
          - `unicode-and-platform-auditor` (`model="inherit"`, maps to `review-unicode`)
          - `error-messages-and-statusor-auditor` (`model="inherit"`)

@@ -119,11 +119,14 @@ REVIEW_SWARM_SPECIALISTS: List[Dict[str, str]] = [
         "model": "inherit",
         "workflow_mapping": "review-duplication",
         "focus": (
-            "Enumerate every new class, helper, parser, server, client, or `Fake*` test double in "
-            "the diff (production and test code included) and check `//emulator/libs/*` "
+            "Enumerate every new class, helper, parser, server, client, QOM type, or `Fake*` "
+            "test double in the diff (production and test code included) and check "
+            "`//emulator/libs/*` "
             f"({_REUSABLE_LIBS_PROMPT_LIST}), "
-            "`aemu`, and Abseil for existing implementations. Set `checked_count` to the number of "
-            "new abstractions audited and `duplicate_count` to the number of duplicates found."
+            "`aemu`, Abseil, `third_party/qemu` base classes (e.g., `TYPE_VIRTIO_INPUT_HID`), "
+            "and sibling plugin devices for existing implementations. Set `checked_count` to "
+            "the number of new abstractions audited and `duplicate_count` to the number of "
+            "duplicates found."
         ),
     },
     {
@@ -139,16 +142,20 @@ REVIEW_SWARM_SPECIALISTS: List[Dict[str, str]] = [
     },
     {
         "name": "control-flow-auditor",
-        "role": "Control-Flow & Logic Auditor",
-        "model": "flash",
+        "role": "Control-Flow, Contracts & QEMU Parity Auditor",
+        "model": "inherit",
         "workflow_mapping": "review-control-flow",
         "focus": (
             "Audit added/modified code for (1) functional logic, off-by-one, wrong state-machine "
-            "transitions, wrong API/caller contracts, and broken `BUILD.bazel` target dependencies "
-            "(use category `logic`, `contracts`, or `build` and `severity: \"blocking\"` for verified "
-            "defects), and (2) control-flow complexity (`review-control-flow`: 3+ levels of nested "
-            "conditionals/loops, missing early-return guard clauses, complex compound boolean "
-            "expressions; use category `complexity` and `severity: \"warning\"` or `\"nit\"`)."
+            "transitions, wrong API/caller contracts, broken `BUILD.bazel` target dependencies, "
+            "and QEMU/VirtIO device parity (missing `QemuInputHandler` HMP/QMP/VNC wiring across "
+            "x86_64/ARM64, advertised `EV_*` capability without a handler, missing `runstate_get()` "
+            "pause guard or `active_generation` reset resync, and silent cross-device snapshot load "
+            "mismatches; use category `logic`, `contracts`, or `build` and `severity: \"blocking\"` "
+            "for verified defects), and (2) control-flow complexity (`review-control-flow`: 3+ "
+            "levels of nested conditionals/loops, missing early-return guard clauses, complex "
+            "compound boolean expressions; use category `complexity` and `severity: \"warning\"` "
+            "or `\"nit\"`)."
         ),
     },
     {
