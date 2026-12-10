@@ -332,6 +332,7 @@ TEST_EXTRA_DATA = {
         "@rules_nodejs//nodejs:current_node_toolchain",
     ],
     "tests/installer_test.py": ["install.py"],
+    "tests/no_bazel_install_test.py": ["install.py"],
 }
 
 TEST_EXTRA_ENV = {
