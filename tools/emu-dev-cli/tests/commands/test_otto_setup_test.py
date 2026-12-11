@@ -47,6 +47,7 @@ from commands.otto.setup_cmd import OttoSetupCommand
 from commands.otto.setup_deploy import (
     OTTO_BUILD_RELPATH,
     STOCK_DEPLOY_BLUEPRINT_TARGET,
+    _build_patch_command,
     step_deploy_otto_settings,
 )
 from commands.otto.setup_gcs import step_setup_gcs_folder
@@ -345,6 +346,63 @@ class OttoSetupModelsAndRosterTest(unittest.TestCase):
             bad_lfa["fleet"]["setup"]["min_lfa_cells"] = -1
             with self.assertRaises(UsageError):
                 load_roster(_write_roster(tmpdir, bad_lfa))
+
+    def test_roster_parses_optional_fleet_and_agent_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster()
+            data["fleet"]["setup"]["skills"] = [
+                " google3/synth/team/skills/shared_writing/ ",
+                "google3/synth/team/skills/common_ops",
+            ]
+            data["agents"][2]["skills"] = [
+                "google3/synth/team/skills/common_ops/",
+                "/google/src/files/head/depot/google3/synth/team/skills/worker_extra/",
+            ]
+            roster = load_roster(_write_roster(tmpdir, data))
+            self.assertEqual(
+                roster.fleet.setup.skills,
+                (
+                    "google3/synth/team/skills/shared_writing/",
+                    "google3/synth/team/skills/common_ops",
+                ),
+            )
+            worker = roster.select_agents(["worker-a"])[0]
+            hub = roster.select_agents(["hub-one"])[0]
+            self.assertEqual(
+                worker.skills,
+                (
+                    "google3/synth/team/skills/common_ops/",
+                    "/google/src/files/head/depot/google3/synth/team/skills/worker_extra/",
+                ),
+            )
+            self.assertEqual(hub.skills, ())
+            self.assertEqual(
+                roster.merged_skills(worker),
+                (
+                    "google3/synth/team/skills/shared_writing",
+                    "google3/synth/team/skills/common_ops",
+                    "/google/src/files/head/depot/google3/synth/team/skills/worker_extra",
+                ),
+            )
+            self.assertEqual(
+                roster.merged_skills(hub),
+                (
+                    "google3/synth/team/skills/shared_writing",
+                    "google3/synth/team/skills/common_ops",
+                ),
+            )
+
+    def test_roster_rejects_non_list_or_non_string_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_fleet_skills = _make_setup_roster()
+            bad_fleet_skills["fleet"]["setup"]["skills"] = "google3/synth/skills/foo"
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_fleet_skills))
+
+            bad_agent_skills = _make_setup_roster()
+            bad_agent_skills["agents"][0]["skills"] = [123]
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_agent_skills))
 
     def test_accessnow_url_passes_npuser_include_and_no_expiration(self) -> None:
         url = build_accessnow_url(
@@ -912,6 +970,66 @@ class OttoSetupDeployEdgeCasesTest(unittest.TestCase):
             self.assertTrue(any("gchat_config" in t for t in titles))
             self.assertTrue(any("Gerrit watcher" in t for t in titles))
             self.assertTrue(any("parent hub" in t for t in titles))
+            self.assertFalse(any("Otto skills" in t for t in titles))
+
+    def test_build_patch_command_emits_deduped_add_skill_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster()
+            data["fleet"]["setup"]["skills"] = [
+                "google3/synth/team/skills/shared_writing/",
+                "google3/synth/team/skills/common_ops",
+            ]
+            data["agents"][2]["skills"] = [
+                "google3/synth/team/skills/common_ops/",
+                "/google/src/files/head/depot/google3/synth/team/skills/worker_only",
+            ]
+            roster = load_roster(_write_roster(tmpdir, data))
+            worker = roster.select_agents(["worker-a"])[0]
+            cmd, manuals = _build_patch_command(
+                _FAKE_TOOLS,
+                roster,
+                worker,
+                dep=None,
+                attach_gerrit_sidecar=False,
+                attach_setup_script=False,
+                dry_run=True,
+            )
+            self.assertEqual(manuals, [])
+            skill_flags = [arg for arg in cmd if arg.startswith("--add_skill=")]
+            self.assertEqual(
+                skill_flags,
+                [
+                    "--add_skill=google3/synth/team/skills/shared_writing",
+                    "--add_skill=google3/synth/team/skills/common_ops",
+                    "--add_skill=/google/src/files/head/depot/google3/synth/team/skills/worker_only",
+                ],
+            )
+
+    def test_stock_blueprint_fallback_emits_manual_action_for_configured_skills(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster(blueprint_patch_target="")
+            data["fleet"]["setup"]["skills"] = ["google3/synth/team/skills/shared_writing"]
+            data["agents"][2]["skills"] = ["google3/synth/team/skills/worker_only"]
+            roster = load_roster(_write_roster(tmpdir, data))
+            worker = roster.select_agents(["worker-a"])[0]
+            cmd, manuals = _build_patch_command(
+                _FAKE_TOOLS,
+                roster,
+                worker,
+                dep=None,
+                attach_gerrit_sidecar=False,
+                attach_setup_script=False,
+                dry_run=True,
+            )
+            self.assertIn(STOCK_DEPLOY_BLUEPRINT_TARGET, cmd)
+            self.assertFalse(any(arg.startswith("--add_skill=") for arg in cmd))
+            skill_actions = [m for m in manuals if m.title == "Attach Otto skills"]
+            self.assertEqual(len(skill_actions), 1)
+            self.assertIn("google3/synth/team/skills/shared_writing", skill_actions[0].summary)
+            self.assertIn("google3/synth/team/skills/worker_only", skill_actions[0].summary)
+            self.assertIn("update_mask=['skills']", skill_actions[0].summary)
 
     def test_gcs_403_returns_manual_action_with_copy_paste_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
