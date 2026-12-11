@@ -3001,6 +3001,133 @@ class OttoSetupReviewRegressionsTest(unittest.TestCase):
             self.assertEqual(step.status, "would_run")
             self.assertEqual(blaze_calls, 0)
 
+    def test_capsule_bootstrap_script_roster_parsing_and_deploy_wiring(self) -> None:
+        bootstrap_path = "/google/src/files/head/depot/google3/synth/capsule_bootstrap.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Roster parses optional capsule_bootstrap_script and rejects non-strings.
+            data_without = _make_setup_roster()
+            roster_without = load_roster(_write_roster(tmpdir, data_without))
+            self.assertEqual(roster_without.fleet.setup.capsule_bootstrap_script, "")
+
+            data_with = _make_setup_roster()
+            data_with["fleet"]["setup"]["capsule_bootstrap_script"] = f"  {bootstrap_path}  "
+            roster_with = load_roster(_write_roster(tmpdir, data_with))
+            self.assertEqual(roster_with.fleet.setup.capsule_bootstrap_script, bootstrap_path)
+
+            bad_bs = _make_setup_roster()
+            bad_bs["fleet"]["setup"]["capsule_bootstrap_script"] = ["not-a-string"]
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_bs))
+
+            # 2. Dry-run and apply pass --capsule_bootstrap_script when configured.
+            agent = roster_with.select_agents(["worker-a"])[0]
+            cloud_root, _ = _make_fake_google3(tmpdir)
+            state_path = Path(tmpdir) / "state.json"
+
+            def _run_deploy(
+                roster_obj: Any,
+                *,
+                dry_run: bool = True,
+                skip_setup_script: bool = False,
+                gerrit_exists: bool = False,
+            ) -> tuple[Any, list[Any]]:
+                _, factory = _build_ctx()
+                runner = factory.process_runner
+                runner.register_prefix(
+                    ["/fake/marina", "list", "--json"],
+                    ProcessResult(args=("/fake/marina",), stdout="[]\n"),
+                )
+                runner.register_prefix(
+                    ["/fake/stubby", "call", "blade:prodtools-acl-checker-prod"],
+                    ProcessResult(
+                        args=("/fake/stubby",), stdout="has_propagated_addition: true\n"
+                    ),
+                )
+                runner.register_prefix(
+                    ["/fake/blaze"],
+                    ProcessResult(args=("/fake/blaze",), stdout="Updated\n"),
+                )
+                return step_deploy_otto_settings(
+                    runner,
+                    _FAKE_TOOLS,
+                    roster_obj,
+                    agent,
+                    caller=SetupCaller("human-dev", is_agent=False, is_controller=True),
+                    gerrit_status=GerritAccountStatus(exists=gerrit_exists, source="gerrit"),
+                    identity_exists=True,
+                    options=SetupOptions(
+                        agent_selector="worker-a",
+                        dry_run=dry_run,
+                        skip_setup_script=skip_setup_script,
+                    ),
+                    state_path=state_path,
+                    cloud_root=cloud_root,
+                )
+
+            step_dry, manual_dry = _run_deploy(roster_with, dry_run=True)
+            self.assertEqual(step_dry.status, "would_run")
+            self.assertEqual(manual_dry, [])
+            self.assertTrue(step_dry.data["attach_setup_script"])
+            self.assertIn(f"--capsule_bootstrap_script={bootstrap_path}", step_dry.commands[0])
+            self.assertIn("Includes capsule bootstrap setup_script.", step_dry.summary)
+
+            step_both, _ = _run_deploy(roster_with, dry_run=True, gerrit_exists=True)
+            self.assertTrue(step_both.data["attach_gerrit_sidecar"])
+            self.assertTrue(step_both.data["attach_setup_script"])
+            self.assertIn(
+                "Includes Gerrit watcher sidecar and capsule bootstrap setup_script.",
+                step_both.summary,
+            )
+
+            step_apply, _ = _run_deploy(roster_with, dry_run=False)
+            self.assertEqual(step_apply.status, "applied")
+            self.assertTrue(step_apply.data["attach_setup_script"])
+            self.assertIn(f"--capsule_bootstrap_script={bootstrap_path}", step_apply.commands[0])
+            self.assertIn("Attached capsule bootstrap setup_script.", step_apply.summary)
+
+            # 3. Backward-compatible when absent from roster.
+            step_absent, _ = _run_deploy(roster_without, dry_run=True)
+            self.assertFalse(step_absent.data["attach_setup_script"])
+            self.assertNotIn("--capsule_bootstrap_script", step_absent.commands[0])
+            self.assertNotIn("capsule bootstrap", step_absent.summary)
+
+            # 4. --skip-setup-script suppresses flag even when configured in roster.
+            step_skipped, _ = _run_deploy(
+                roster_with, dry_run=True, skip_setup_script=True
+            )
+            self.assertFalse(step_skipped.data["attach_setup_script"])
+            self.assertNotIn("--capsule_bootstrap_script", step_skipped.commands[0])
+
+            # 5. CLI parser wires --skip-setup-script into OttoSetupCommand.
+            cmd = OttoSetupCommand(
+                tool_paths=_FAKE_TOOLS,
+                environ={"HOME": tmpdir},
+                uid_provider=_human_uid,
+            )
+            parsed_default = _parse_setup_args(cmd, ["worker-a"])
+            self.assertFalse(parsed_default.skip_setup_script)
+            parsed_skip = _parse_setup_args(cmd, ["worker-a", "--skip-setup-script"])
+            self.assertTrue(parsed_skip.skip_setup_script)
+
+            # 6. Stock deploy_otto_blueprint fallback emits ManualAction unless skipped.
+            data_stock = _make_setup_roster(blueprint_patch_target="")
+            data_stock["fleet"]["setup"]["capsule_bootstrap_script"] = bootstrap_path
+            roster_stock = load_roster(_write_roster(tmpdir, data_stock))
+            step_stock, manual_stock = _run_deploy(roster_stock, dry_run=True)
+            self.assertIn(STOCK_DEPLOY_BLUEPRINT_TARGET, step_stock.commands[0])
+            self.assertFalse(step_stock.data["attach_setup_script"])
+            self.assertNotIn("capsule bootstrap", step_stock.summary)
+            self.assertTrue(
+                any(m.title == "Attach capsule bootstrap setup_script" for m in manual_stock),
+                manual_stock,
+            )
+            _, manual_stock_skip = _run_deploy(
+                roster_stock, dry_run=True, skip_setup_script=True
+            )
+            self.assertFalse(
+                any(m.title == "Attach capsule bootstrap setup_script" for m in manual_stock_skip)
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

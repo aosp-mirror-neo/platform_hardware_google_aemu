@@ -231,9 +231,17 @@ def _parse_setup(raw: Any) -> SetupConfig:
         if "mention_only_forced_arms" in raw
         else DEFAULT_MENTION_ONLY_FORCED_ARMS
     )
+    raw_bootstrap = raw.get("capsule_bootstrap_script")
+    if raw_bootstrap is not None and not isinstance(raw_bootstrap, str):
+        raise UsageError(
+            "Roster 'fleet.setup.capsule_bootstrap_script' must be a string "
+            f"when present (got {type(raw_bootstrap).__name__}: {raw_bootstrap!r}).",
+            remediation="Set capsule_bootstrap_script to a script path string or omit it.",
+        )
     return SetupConfig(
         gerrit_sidecar_path=str(raw.get("gerrit_sidecar_path") or "").strip(),
         blueprint_patch_target=str(raw.get("blueprint_patch_target") or "").strip(),
+        capsule_bootstrap_script=str(raw_bootstrap or "").strip(),
         mention_only_forced_arms=forced_arms,
         marina_allowlist_group=str(raw.get("marina_allowlist_group") or "").strip(),
         marina_allowlist_url=str(raw.get("marina_allowlist_url") or "").strip(),

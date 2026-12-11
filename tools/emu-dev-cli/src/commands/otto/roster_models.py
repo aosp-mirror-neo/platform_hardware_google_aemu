@@ -77,6 +77,7 @@ class SetupConfig:
 
     gerrit_sidecar_path: str = ""
     blueprint_patch_target: str = ""
+    capsule_bootstrap_script: str = ""
     mention_only_forced_arms: tuple[str, ...] = DEFAULT_MENTION_ONLY_FORCED_ARMS
     marina_allowlist_group: str = ""
     marina_allowlist_url: str = ""

@@ -53,8 +53,9 @@ if _EMU_DEV_CLI_SRC.exists():
 
 _IMPORT_ERROR = None
 try:
-    from core.errors import EmuCliError
+    from core.errors import EmuCliError, UsageError
     from install import installer
+    from install import no_bazel
     from install.user_home_fs import (
         create_installer_user_home_fs,
         resolve_target_user_identity,
@@ -63,7 +64,9 @@ try:
     from lib.source_config import ensure_codesearch_urls_config
 except ImportError as exc:
     EmuCliError = None
+    UsageError = None
     installer = None
+    no_bazel = None
     create_installer_user_home_fs = None
     resolve_target_user_identity = None
     find_bazel_cmd = None
@@ -100,6 +103,44 @@ def run_install(argv=None):
         help="Skip interactive confirmation prompts.",
     )
     parser.add_argument(
+        "--no-bazel",
+        action="store_true",
+        dest="no_bazel",
+        help=(
+            "Install without Bazel using system python3, protoc, and "
+            "grpc_python_plugin (POSIX only)."
+        ),
+    )
+    parser.add_argument(
+        "--commit",
+        type=str,
+        default=None,
+        help="Override git commit SHA recorded in version.json (requires --no-bazel).",
+    )
+    parser.add_argument(
+        "--extra-bin-dir",
+        action="append",
+        default=[],
+        dest="extra_bin_dirs",
+        help=(
+            "Additional directory in which to link emu-dev-cli "
+            "(repeatable; missing directories are created)."
+        ),
+    )
+    parser.add_argument(
+        "--protoc",
+        type=str,
+        default=None,
+        help="Explicit path to protoc binary (requires --no-bazel).",
+    )
+    parser.add_argument(
+        "--grpc-python-plugin",
+        type=str,
+        default=None,
+        dest="grpc_python_plugin",
+        help="Explicit path to grpc_python_plugin binary (requires --no-bazel).",
+    )
+    parser.add_argument(
         "--level",
         type=str,
         default=None,
@@ -130,38 +171,94 @@ def run_install(argv=None):
 
     source_root = _SOURCE_ROOT
 
-    print("-" * 50)
-    print(f"Setting up emu-dev-cli at: {source_root}")
-    print("-" * 50)
-
-    if not installer:
+    if not installer or not no_bazel:
         sys.stderr.write(f"ERROR: Could not import emu-dev-cli installer modules from: {_EMU_DEV_CLI_SRC}\n")
         if _IMPORT_ERROR:
             sys.stderr.write(f"Cause: {_IMPORT_ERROR}\n")
         return 1
 
     try:
+        if not args.no_bazel and (
+            args.commit is not None
+            or args.protoc is not None
+            or args.grpc_python_plugin is not None
+        ):
+            raise UsageError(
+                "--commit, --protoc, and --grpc-python-plugin require --no-bazel.",
+                remediation="Pass --no-bazel alongside those flags, or omit them for Bazel builds.",
+            )
+
+        display_root = (
+            no_bazel.resolve_aemu_root(_SCRIPT_DIR)
+            if args.no_bazel
+            else source_root
+        )
+        print("-" * 50)
+        print(f"Setting up emu-dev-cli at: {display_root}")
+        print("-" * 50)
+
         target_identity = resolve_target_user_identity()
         user_fs = create_installer_user_home_fs(target_identity)
 
         bazel_kwargs = target_identity.build_subprocess_kwargs()
-        default_install_path = installer.detect_default_install_path(
-            target_identity=target_identity, user_fs=user_fs)
 
         if args.install_path is not None and args.install_path != "":
-            install_path_str = args.install_path
-        elif args.install_path == "":
-            install_path_str = default_install_path
-        elif args.force_yes or not sys.stdin.isatty():
-            install_path_str = default_install_path
+            install_path_str = str(
+                no_bazel.expand_user_path(
+                    args.install_path, target_identity.home_dir, flag_name="--install-path"
+                )
+            )
         else:
-            print("\nInstall emu-dev-cli developer helper globally?")
-            try:
-                prompt = f"Specify installation binary path [{default_install_path}] (or press Enter to accept): "
-                user_input = input(prompt).strip()
-                install_path_str = user_input if user_input else default_install_path
-            except EOFError:
+            default_install_path = installer.detect_default_install_path(
+                target_identity=target_identity, user_fs=user_fs)
+            if args.install_path == "":
                 install_path_str = default_install_path
+            elif args.force_yes or args.no_bazel or not sys.stdin.isatty():
+                install_path_str = default_install_path
+            else:
+                print("\nInstall emu-dev-cli developer helper globally?")
+                try:
+                    prompt = f"Specify installation binary path [{default_install_path}] (or press Enter to accept): "
+                    user_input = input(prompt).strip()
+                    install_path_str = (
+                        str(
+                            no_bazel.expand_user_path(
+                                user_input, target_identity.home_dir, flag_name="--install-path"
+                            )
+                        )
+                        if user_input
+                        else default_install_path
+                    )
+                except EOFError:
+                    install_path_str = default_install_path
+
+        if args.no_bazel:
+            print("\nInstalling emu-dev-cli without Bazel...")
+            result = no_bazel.install_without_bazel(
+                display_root,
+                Path(install_path_str),
+                extra_bin_dirs=args.extra_bin_dirs,
+                commit=args.commit,
+                skip_skill=args.skip_skill,
+                protoc_path=args.protoc,
+                grpc_plugin_path=args.grpc_python_plugin,
+                target_identity=target_identity,
+                user_fs=user_fs,
+            )
+            print(
+                f"  + Compiled {result.proto_count} service proto(s) into "
+                f"{result.release_dir / 'lib'}"
+            )
+            print(f"  + Installed emu-dev-cli release package to {result.release_dir}")
+            for linked_path in result.installed_paths:
+                print(f"  + Linked emu-dev-cli to {linked_path}")
+            for sf in result.skill_files:
+                print(f"  + Installed skill: {sf}")
+            installer.print_path_instructions(str(result.installed_paths[0]))
+            print("-" * 50)
+            print(f"Done. emu-dev-cli installed to {result.installed_paths[0]}")
+            print("-" * 50)
+            return 0
 
         print("\nBuilding emu-dev-cli with Bazel...")
         bazel_cmd = find_bazel_cmd(
@@ -258,6 +355,23 @@ def run_install(argv=None):
                 print(
                     f"  ! Sudo escalation failed; installed to fallback location: {fallback_path}"
                 )
+
+        if args.extra_bin_dirs and final_installed:
+            rel_dir = Path(
+                installer.get_release_package_directory(
+                    str(final_installed), target_identity=target_identity
+                )
+            )
+            exe_name = "emu-dev-cli.exe" if sys.platform.startswith("win") else "emu-dev-cli"
+            extra_links = no_bazel.link_launcher_targets(
+                rel_dir / exe_name,
+                None,
+                args.extra_bin_dirs,
+                user_fs=user_fs,
+                home_dir=target_identity.home_dir,
+            )
+            for linked_path in extra_links:
+                print(f"  + Linked emu-dev-cli to {linked_path}")
 
         if persist_pstack_skills_if_explicit is not None:
             persist_pstack_skills_if_explicit(
