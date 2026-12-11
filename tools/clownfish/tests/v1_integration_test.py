@@ -20,6 +20,8 @@ from pathlib import Path
 
 import clownfish  # noqa: F401 - extends google namespace path
 import grpc
+import location_service_pb2 as loc_pb
+import location_service_pb2_grpc as loc_grpc
 from aemu.proto import emulator_controller_pb2 as ec_pb
 from aemu.proto import emulator_controller_pb2_grpc as ec_grpc
 from aemu.proto import screen_recording_service_pb2 as rec_pb
@@ -83,6 +85,29 @@ class V1ServicesIntegrationTest(unittest.TestCase):
         )
         self.assertTrue(img.image.startswith(b"\x89PNG\r\n\x1a\n"))
         self.assertGreater(img.format.foldedDisplay.width, 0)
+
+    def test_gps_speed_is_knots_on_v1_and_meters_per_second_on_v2(self) -> None:
+        loc_v2 = loc_grpc.LocationServiceStub(self.channel)
+        mps_per_knot = 1852.0 / 3600.0
+
+        # v1 GpsState.speed is in knots; shared state and v2 stay in m/s.
+        self.ec.setGps(ec_pb.GpsState(latitude=52.3676, longitude=4.9041, speed=10.0))
+        self.assertAlmostEqual(
+            self.server.state.gps_speed_mps, 10.0 * mps_per_knot, places=9
+        )
+        self.assertAlmostEqual(self.ec.getGps(empty_pb2.Empty()).speed, 10.0, places=9)
+        v2_state = loc_v2.GetLocationState(loc_pb.GetLocationStateRequest())
+        self.assertAlmostEqual(
+            v2_state.speed_meters_per_second, 10.0 * mps_per_knot, places=4
+        )
+
+        # A v2 update in m/s reads back in knots on v1.
+        loc_v2.UpdateLocationState(
+            loc_pb.UpdateLocationStateRequest(speed_meters_per_second=25.0)
+        )
+        self.assertAlmostEqual(
+            self.ec.getGps(empty_pb2.Empty()).speed, 25.0 / mps_per_knot, places=4
+        )
 
     def test_screenshot_file_mmap_and_streaming_animation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
