@@ -35,7 +35,6 @@ from commands.otto.setup_models import (
     SetupCaller,
     SetupOptions,
     SetupStepResult,
-    build_hub_trust_command,
     build_otto_patch_command,
 )
 from commands.otto.setup_state import (
@@ -156,6 +155,35 @@ def _build_patch_command(
         dry_run=dry_run,
         stock_target=STOCK_DEPLOY_BLUEPRINT_TARGET,
     )
+
+
+def build_hub_trust_command(
+    blaze_cmd: str,
+    roster: OttoRoster,
+    agent: AgentEntry,
+    *,
+    dry_run: bool,
+) -> list[str] | None:
+    """Builds the additive parent-hub team patch command when `--update-hub` is set."""
+    if not agent.reports_to:
+        return None
+    parent = next((e for e in roster.agents if e.id == agent.reports_to), None)
+    if parent is None:
+        return None
+    target = roster.fleet.setup.blueprint_patch_target
+    if not target:
+        return None
+    cmd = [
+        blaze_cmd,
+        "run",
+        target,
+        "--",
+        f"--identity={parent.ldap}",
+        f"--add_team_user={agent.ldap}",
+    ]
+    if dry_run:
+        cmd.append("--dry_run")
+    return cmd
 
 
 def _format_deploy_attachments(

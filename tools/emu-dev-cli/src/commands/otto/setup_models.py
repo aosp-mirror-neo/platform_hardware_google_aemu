@@ -232,6 +232,18 @@ def build_legacy_authorized_group_csv(
     return ",".join(entries)
 
 
+def _stock_manual_action(
+    title: str, action: str, mask_field: str
+) -> ManualAction:
+    return ManualAction(
+        title=title,
+        summary=(
+            f"Roster has no fleet.setup.blueprint_patch_target; {action} "
+            f"via otto_blueprint.deploy(..., update_mask=[{mask_field!r}])."
+        ),
+    )
+
+
 def build_otto_patch_command(
     blaze_cmd: str,
     roster: OttoRoster,
@@ -246,6 +258,7 @@ def build_otto_patch_command(
     """Builds the narrow-mask Otto blueprint patch command (never force-renews)."""
     setup_cfg = roster.fleet.setup
     mdb_groups, mdb_users = build_team_principals(agent, roster)
+    skills = roster.merged_skills(agent)
     manual_actions: list[ManualAction] = []
 
     if setup_cfg.blueprint_patch_target:
@@ -276,6 +289,8 @@ def build_otto_patch_command(
             cmd.append(
                 f"--capsule_bootstrap_script={setup_cfg.capsule_bootstrap_script}"
             )
+        for skill in skills:
+            cmd.append(f"--add_skill={skill}")
         if dry_run:
             cmd.append("--dry_run")
         return cmd, manual_actions
@@ -295,71 +310,42 @@ def build_otto_patch_command(
         if setup_cfg.mention_only_forced_arms:
             cmd.append(f"--forced_arms={','.join(setup_cfg.mention_only_forced_arms)}")
         manual_actions.append(
-            ManualAction(
-                title="Set gchat_config.filter_by_gchat_notification_settings",
-                summary=(
-                    "Roster has no fleet.setup.blueprint_patch_target; set "
-                    "gchat_config.filter_by_gchat_notification_settings=true via "
-                    "otto_blueprint.deploy(..., update_mask=['gchat_config'])."
-                ),
+            _stock_manual_action(
+                "Set gchat_config.filter_by_gchat_notification_settings",
+                "set gchat_config.filter_by_gchat_notification_settings=true",
+                "gchat_config",
             )
         )
     elif agent.mention_only is False:
         cmd.append("--only_reply_when_mentioned=false")
     if attach_gerrit_sidecar and setup_cfg.gerrit_sidecar_path:
         manual_actions.append(
-            ManualAction(
-                title="Attach Gerrit watcher sidecar",
-                summary=(
-                    "Roster has no fleet.setup.blueprint_patch_target; merge "
-                    f"Sidecar(path={setup_cfg.gerrit_sidecar_path!r}) into stored "
-                    "custom_sidecars via otto_blueprint.deploy(..., update_mask=['custom_sidecars'])."
-                ),
+            _stock_manual_action(
+                "Attach Gerrit watcher sidecar",
+                f"merge Sidecar(path={setup_cfg.gerrit_sidecar_path!r}) into stored custom_sidecars",
+                "custom_sidecars",
             )
         )
     if attach_setup_script and setup_cfg.capsule_bootstrap_script:
         manual_actions.append(
-            ManualAction(
-                title="Attach capsule bootstrap setup_script",
-                summary=(
-                    "Roster has no fleet.setup.blueprint_patch_target; merge "
-                    f"capsule bootstrap script {setup_cfg.capsule_bootstrap_script!r} "
-                    "into stored setup_script via otto_blueprint.deploy(..., update_mask=['setup_script'])."
-                ),
+            _stock_manual_action(
+                "Attach capsule bootstrap setup_script",
+                f"merge capsule bootstrap script {setup_cfg.capsule_bootstrap_script!r} into stored setup_script",
+                "setup_script",
+            )
+        )
+    if skills:
+        skill_list = ", ".join(repr(skill) for skill in skills)
+        manual_actions.append(
+            _stock_manual_action(
+                "Attach Otto skills",
+                f"merge skills [{skill_list}] into stored skills",
+                "skills",
             )
         )
     if dry_run:
         cmd.append("--dry_run")
     return cmd, manual_actions
-
-
-def build_hub_trust_command(
-    blaze_cmd: str,
-    roster: OttoRoster,
-    agent: AgentEntry,
-    *,
-    dry_run: bool,
-) -> list[str] | None:
-    """Builds the additive parent-hub team patch command when `--update-hub` is set."""
-    if not agent.reports_to:
-        return None
-    parent = next((e for e in roster.agents if e.id == agent.reports_to), None)
-    if parent is None:
-        return None
-    target = roster.fleet.setup.blueprint_patch_target
-    if not target:
-        return None
-    cmd = [
-        blaze_cmd,
-        "run",
-        target,
-        "--",
-        f"--identity={parent.ldap}",
-        f"--add_team_user={agent.ldap}",
-    ]
-    if dry_run:
-        cmd.append("--dry_run")
-    return cmd
 
 
 def build_source_precheck_comment(
