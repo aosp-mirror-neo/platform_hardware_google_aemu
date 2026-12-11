@@ -21,7 +21,7 @@ callable HTTP stubs. Filesystem patches are strictly scoped by target path/fd.
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import contextlib
 import errno
 import fcntl
@@ -40,6 +40,7 @@ import tempfile
 import threading
 import time
 import types
+from typing import NamedTuple
 import unittest
 from unittest.mock import patch
 import urllib.error
@@ -66,6 +67,60 @@ from lib.formal import toolchains as tc
 
 _ZERO_HEX = "0" * 64
 _UPPER_HEX = "A1B2C3D4" * 8
+
+
+class _LeanArchive(NamedTuple):
+    """Measured footprint of one official leanprover/lean4 release zip."""
+
+    sha256: str
+    zip_bytes: int
+    extracted_bytes: int
+    largest_entry_bytes: int
+    entry_count: int
+
+
+_LEAN_4_35_0_ARCHIVES: Mapping[str, _LeanArchive] = types.MappingProxyType({
+    "linux":
+        _LeanArchive(
+            sha256=("c8531faaa4a93d5a4dae0c742cbc1bd4"
+                    "2a2993594d02f93a9d629ebf299fb2c8"),
+            zip_bytes=925_899_528,
+            extracted_bytes=3_365_301_905,
+            largest_entry_bytes=312_347_648,
+            entry_count=18_571),
+    "linux_aarch64":
+        _LeanArchive(
+            sha256=("ffdfdbe00c975e3f31880fcb636135f6"
+                    "bec806d569583dcb280f5a68b6873e05"),
+            zip_bytes=928_084_075,
+            extracted_bytes=3_412_860_140,
+            largest_entry_bytes=335_844_744,
+            entry_count=18_571),
+    "darwin":
+        _LeanArchive(
+            sha256=("67002270b63c6cb12d6024fd00a38aa1"
+                    "e5fc9dc9b6c91cd3bd6f5aa34ed333ef"),
+            zip_bytes=897_507_697,
+            extracted_bytes=3_169_207_117,
+            largest_entry_bytes=211_258_656,
+            entry_count=18_534),
+    "darwin_aarch64":
+        _LeanArchive(
+            sha256=("55132a570e3dfc6203626944b262793c"
+                    "0f0f6a8230c0d09344a06ac992fac4a9"),
+            zip_bytes=884_857_559,
+            extracted_bytes=3_130_983_707,
+            largest_entry_bytes=208_788_264,
+            entry_count=18_534),
+    "windows":
+        _LeanArchive(
+            sha256=("5fc033e93e1a7bc59c5ebf311103d2c9"
+                    "cd18d4b3eddda4ffa3414e8adb0ef79e"),
+            zip_bytes=902_262_322,
+            extracted_bytes=3_420_225_093,
+            largest_entry_bytes=337_593_052,
+            entry_count=18_566),
+})
 
 
 def _raise(exc: BaseException) -> Callable[..., object]:
@@ -105,7 +160,7 @@ def _make_jar_bytes(
 
 def _make_lean_zip_bytes(
     *,
-    root_prefix: str = "lean-4.33.0-linux",
+    root_prefix: str = "lean-4.35.0-linux",
     exe_suffix: str = "",
     include_cadical: bool = True,
     include_lib: bool = True,
@@ -404,7 +459,7 @@ class ToolchainTypesAndModelsTest(unittest.TestCase):
             tc.ToolchainManifest(tla2tools=spec,
                                  lean_archives={"linux": "bad"
                                                })  # type: ignore[dict-item]
-        manifest = tc.default_toolchain_manifest()
+        manifest = tc.default_toolchain_manifest(lean_sha256_by_platform=None)
         self.assertTrue(manifest.tla2tools.is_pinned)
         self.assertFalse(manifest.lean_archives["linux"].is_pinned)
         with self.assertRaises(TypeError):
@@ -413,6 +468,7 @@ class ToolchainTypesAndModelsTest(unittest.TestCase):
             lean_sha256_by_platform={"linux": _UPPER_HEX})
         self.assertEqual(pinned.lean_archives["linux"].sha256,
                          _UPPER_HEX.lower())
+        self.assertFalse(pinned.lean_archives["darwin"].is_pinned)
         with self.assertRaises(tc.ToolchainError):
             tc.default_toolchain_manifest(
                 lean_sha256_by_platform={"solaris": _ZERO_HEX})
@@ -441,6 +497,57 @@ class ToolchainTypesAndModelsTest(unittest.TestCase):
             tc.Z3Resolution(False, None, None, None,
                             tc.ResolutionSource.UNAVAILABLE, "use bv_decide"))
         self.assertIsNone(none_rep.to_dict()["java"])
+
+    def test_default_manifest_pins_official_lean_release_zips(self) -> None:
+        self.assertEqual(tuple(tc.DEFAULT_LEAN_SHA256_BY_PLATFORM),
+                         tc.LEAN_PLATFORMS)
+        with self.assertRaises(TypeError):
+            tc.DEFAULT_LEAN_SHA256_BY_PLATFORM[  # type: ignore[index]
+                "linux"] = _ZERO_HEX
+        manifest = tc.default_toolchain_manifest()
+        self.assertEqual(tuple(manifest.lean_archives), tc.LEAN_PLATFORMS)
+        self.assertEqual(tuple(_LEAN_4_35_0_ARCHIVES), tc.LEAN_PLATFORMS)
+        for tag, facts in _LEAN_4_35_0_ARCHIVES.items():
+            with self.subTest(platform=tag):
+                spec = manifest.lean_archives[tag]
+                self.assertEqual(spec.sha256, facts.sha256)
+                self.assertEqual(
+                    spec.gcs_uri, "gs://emu-next-bazel/toolchains/lean4/"
+                    f"lean-4.35.0-{tag}.zip")
+                self.assertTrue(spec.is_archive)
+
+    def test_default_manifest_non_default_lean_version_stays_unpinned(
+            self) -> None:
+        # Overriding lean_version without explicit pins must not attach
+        # 4.35.0 digests to another version's archive paths.
+        other = tc.default_toolchain_manifest(lean_version="4.34.0")
+        for tag in tc.LEAN_PLATFORMS:
+            with self.subTest(platform=tag):
+                spec = other.lean_archives[tag]
+                self.assertEqual(spec.version, "4.34.0")
+                self.assertFalse(spec.is_pinned)
+                self.assertIsNone(spec.sha256)
+        explicit = tc.default_toolchain_manifest(
+            lean_version="4.34.0",
+            lean_sha256_by_platform={"linux": _UPPER_HEX})
+        self.assertEqual(explicit.lean_archives["linux"].sha256,
+                         _UPPER_HEX.lower())
+        self.assertFalse(explicit.lean_archives["darwin"].is_pinned)
+
+    def test_default_limits_admit_official_lean_release_zips(self) -> None:
+        manifest = tc.default_toolchain_manifest()
+        policy = tc.GcsDownloadPolicy()
+        limits = tc.ZipSafetyLimits()
+        for tag, facts in _LEAN_4_35_0_ARCHIVES.items():
+            with self.subTest(platform=tag):
+                download_cap = min(manifest.lean_archives[tag].max_bytes,
+                                   policy.max_download_bytes)
+                self.assertLessEqual(facts.zip_bytes, download_cap)
+                self.assertLessEqual(facts.extracted_bytes,
+                                     limits.max_total_bytes)
+                self.assertLessEqual(facts.largest_entry_bytes,
+                                     limits.max_entry_bytes)
+                self.assertLessEqual(facts.entry_count, limits.max_entries)
 
 
 class ToolchainParsingTest(unittest.TestCase):
@@ -1942,8 +2049,8 @@ class ToolchainResolverTest(unittest.TestCase):
         """Sibling tag fetches keep each other's staging dirs intact."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            lin_zip = _make_lean_zip_bytes(root_prefix="lean-4.33.0-linux")
-            win_zip = _make_lean_zip_bytes(root_prefix="lean-4.33.0-windows",
+            lin_zip = _make_lean_zip_bytes(root_prefix="lean-4.35.0-linux")
+            win_zip = _make_lean_zip_bytes(root_prefix="lean-4.35.0-windows",
                                            exe_suffix=".exe")
             manifest = tc.default_toolchain_manifest(lean_sha256_by_platform={
                 "linux": _sha256(lin_zip),
@@ -2122,6 +2229,8 @@ class ToolchainResolverTest(unittest.TestCase):
             moved_bin.rename(real_bin)
 
             unpin = tc.ToolchainResolver(cache_dir=root / "cu",
+                                         manifest=tc.default_toolchain_manifest(
+                                             lean_sha256_by_platform=None),
                                          platform_info=plat,
                                          env={tc.GCS_OAUTH_ENV_VAR: "t"},
                                          urlopen=_open)
@@ -2238,6 +2347,57 @@ class ToolchainResolverTest(unittest.TestCase):
                     tc.ResolutionSource.GCS_DOWNLOAD: 1,
                     tc.ResolutionSource.CACHE_HIT: 1
                 })
+
+    def test_default_manifest_lean_download_enforces_pinned_digest(
+            self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            requested: list[str] = []
+
+            def _open(req: urllib.request.Request, *, timeout: float):
+                del timeout
+                requested.append(req.full_url)
+                return _FakeHttpResponse(_make_lean_zip_bytes())
+
+            resolver = tc.ToolchainResolver(
+                cache_dir=root / "cache",
+                platform_info=tc.normalize_host_platform("Linux", "x86_64"),
+                env={tc.GCS_OAUTH_ENV_VAR: "tok"},
+                probe_roots=_isolated_roots(root),
+                urlopen=_open)
+            with self.assertRaises(tc.ToolchainIntegrityError) as ctx:
+                resolver.resolve_lean()
+            self.assertIn(
+                f"expected {tc.DEFAULT_LEAN_SHA256_BY_PLATFORM['linux']}",
+                ctx.exception.message)
+            self.assertEqual(len(requested), 1)
+            self.assertIn("toolchains%2Flean4%2Flean-4.35.0-linux.zip",
+                          requested[0])
+            self.assertEqual(list((root / "cache/lean4").glob(".staging-*")),
+                             [])
+
+    def test_non_default_lean_version_fails_closed_before_network(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            requested: list[str] = []
+
+            def _open(req: urllib.request.Request, *, timeout: float):
+                del timeout
+                requested.append(req.full_url)
+                return _FakeHttpResponse(_make_lean_zip_bytes())
+
+            resolver = tc.ToolchainResolver(
+                cache_dir=root / "cache",
+                manifest=tc.default_toolchain_manifest(lean_version="4.34.0"),
+                platform_info=tc.normalize_host_platform("Linux", "x86_64"),
+                env={tc.GCS_OAUTH_ENV_VAR: "tok"},
+                probe_roots=_isolated_roots(root),
+                urlopen=_open)
+            with self.assertRaises(tc.ToolchainIntegrityError) as ctx:
+                resolver.resolve_lean()
+            self.assertIn("unpinned", ctx.exception.message)
+            self.assertIn("lean-4.34.0-linux.zip", ctx.exception.message)
+            self.assertEqual(requested, [])
 
     def test_z3_arch_dirs_probe_and_non_throwing_doctor(self) -> None:
         lin_x64 = tc.normalize_host_platform("Linux", "x86_64")
@@ -2533,7 +2693,8 @@ class ReviewRegressionsTest(unittest.TestCase):
             with self.assertRaises(tc.ToolchainError):
                 tcache.fetch_and_cache_lean(
                     cache_dir / "lean4",
-                    tc.default_toolchain_manifest().lean_archives["linux"],
+                    tc.default_toolchain_manifest(
+                        lean_sha256_by_platform=None).lean_archives["linux"],
                     tparse.normalize_host_platform("linux", "x86_64"),
                     "linux",
                     unpinned_cfg,
