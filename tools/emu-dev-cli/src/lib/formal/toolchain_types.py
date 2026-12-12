@@ -15,10 +15,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from enum import Enum
 import math
 import re
+from types import MappingProxyType
 from typing import Any, Final
 
 from core.errors import ExitCode, FormalGateError
@@ -38,9 +39,22 @@ DEFAULT_TLA2TOOLS_SHA256: Final[str] = (
     "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88")
 DEFAULT_TLA2TOOLS_MAX_CLASSFILE: Final[int] = 52
 
-DEFAULT_LEAN_VERSION: Final[str] = "4.33.0"
+DEFAULT_LEAN_VERSION: Final[str] = "4.35.0"
 LEAN_PLATFORMS: Final[tuple[str, ...]] = ("linux", "linux_aarch64", "darwin",
                                           "darwin_aarch64", "windows")
+# Official leanprover/lean4 v4.35.0 release zip digests.
+DEFAULT_LEAN_SHA256_BY_PLATFORM: Final[Mapping[str, str]] = MappingProxyType({
+    "linux":
+        "c8531faaa4a93d5a4dae0c742cbc1bd42a2993594d02f93a9d629ebf299fb2c8",
+    "linux_aarch64":
+        "ffdfdbe00c975e3f31880fcb636135f6bec806d569583dcb280f5a68b6873e05",
+    "darwin":
+        "67002270b63c6cb12d6024fd00a38aa1e5fc9dc9b6c91cd3bd6f5aa34ed333ef",
+    "darwin_aarch64":
+        "55132a570e3dfc6203626944b262793c0f0f6a8230c0d09344a06ac992fac4a9",
+    "windows":
+        "5fc033e93e1a7bc59c5ebf311103d2c9cd18d4b3eddda4ffa3414e8adb0ef79e",
+})
 
 PREBUILT_JDK_SERIES: Final[tuple[str, ...]] = ("jbr25", "jbr-next", "jdk17")
 GLINUX_JAVA_BIN: Final[str] = "/usr/local/buildtools/java/jdk/bin/java"
@@ -72,9 +86,10 @@ DEFAULT_DOWNLOAD_CHUNK_BYTES: Final[int] = 65536
 DEFAULT_MAX_ERROR_BODY_BYTES: Final[int] = 65536
 DEFAULT_MAX_TOKEN_ATTEMPTS: Final[int] = 16
 DEFAULT_MAX_TLA2TOOLS_BYTES: Final[int] = 64 * 1024 * 1024
-DEFAULT_MAX_ARCHIVE_BYTES: Final[int] = 512 * 1024 * 1024
+# Sized for Lean 4.35.0 zips (up to ~885 MiB zipped, ~3.19 GiB extracted).
+DEFAULT_MAX_ARCHIVE_BYTES: Final[int] = 1024 * 1024 * 1024
 DEFAULT_MAX_ENTRY_BYTES: Final[int] = 512 * 1024 * 1024
-DEFAULT_MAX_EXTRACT_BYTES: Final[int] = 2 * 1024 * 1024 * 1024
+DEFAULT_MAX_EXTRACT_BYTES: Final[int] = 4 * 1024 * 1024 * 1024
 DEFAULT_MAX_ARCHIVE_ENTRIES: Final[int] = 50_000
 
 HEADER_AUTHORIZATION: Final[str] = "Authorization"
