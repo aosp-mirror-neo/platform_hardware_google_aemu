@@ -85,6 +85,7 @@ class LocationServiceServicer(pb_grpc.LocationServiceServicer):
             speed_mps=spd,
             bearing_deg=brg,
             accuracy_m=acc,
+            clear_fix_timestamp=True,
             satellites=sats,
         )
 

@@ -14,6 +14,7 @@
 
 """Implementation of `android.emulation.control.EmulatorController` (v1)."""
 
+import math
 import queue
 import time
 from collections.abc import Iterator
@@ -600,11 +601,9 @@ class EmulatorControllerServicer(pb_grpc.EmulatorControllerServicer):
     # GPS & Battery
     # -------------------------------------------------------------------------
 
-    def getGps(
-        self, request: empty_pb2.Empty, context: grpc.ServicerContext
-    ) -> pb.GpsState:
+    def _build_gps_state(self) -> pb.GpsState:
         with self.state._lock:
-            return pb.GpsState(
+            state = pb.GpsState(
                 passiveUpdate=self.state.gps_passive_update,
                 latitude=self.state.gps_latitude,
                 longitude=self.state.gps_longitude,
@@ -612,22 +611,105 @@ class EmulatorControllerServicer(pb_grpc.EmulatorControllerServicer):
                 bearing=self.state.gps_bearing_deg,
                 altitude=self.state.gps_altitude,
                 satellites=self.state.gps_satellites,
+                signal_enabled=self.state.gps_signal_enabled,
+                accuracy_meters=self.state.gps_accuracy_m,
             )
+            if self.state.gps_vertical_accuracy_m is not None:
+                state.vertical_accuracy_meters = self.state.gps_vertical_accuracy_m
+            if self.state.gps_speed_accuracy_mps is not None:
+                state.speed_accuracy_mps = self.state.gps_speed_accuracy_mps
+            if self.state.gps_bearing_accuracy_deg is not None:
+                state.bearing_accuracy_degrees = self.state.gps_bearing_accuracy_deg
+            if self.state.gps_fix_timestamp_ms is not None:
+                state.timestamp_ms = self.state.gps_fix_timestamp_ms
+            return state
+
+    def getGps(
+        self, request: empty_pb2.Empty, context: grpc.ServicerContext
+    ) -> pb.GpsState:
+        return self._build_gps_state()
 
     def setGps(
         self, request: pb.GpsState, context: grpc.ServicerContext
     ) -> empty_pb2.Empty:
-        with self.state._lock:
-            self.state.gps_passive_update = request.passiveUpdate
+        accuracy = (
+            request.accuracy_meters if request.HasField("accuracy_meters") else None
+        )
+        vertical_accuracy = (
+            request.vertical_accuracy_meters
+            if request.HasField("vertical_accuracy_meters")
+            else None
+        )
+        speed_accuracy = (
+            request.speed_accuracy_mps
+            if request.HasField("speed_accuracy_mps")
+            else None
+        )
+        bearing_accuracy = (
+            request.bearing_accuracy_degrees
+            if request.HasField("bearing_accuracy_degrees")
+            else None
+        )
+        timestamp_ms = (
+            request.timestamp_ms if request.HasField("timestamp_ms") else None
+        )
+
+        for name, val in (
+            ("accuracy_meters", accuracy),
+            ("vertical_accuracy_meters", vertical_accuracy),
+            ("speed_accuracy_mps", speed_accuracy),
+            ("bearing_accuracy_degrees", bearing_accuracy),
+        ):
+            if val is not None and (not math.isfinite(val) or val < 0.0):
+                context.abort(
+                    grpc.StatusCode.INVALID_ARGUMENT,
+                    f"Failed to set GPS state: GpsState.{name} ({val}) is "
+                    "invalid; expected a finite value >= 0.0.",
+                )
+        if timestamp_ms is not None and timestamp_ms < 0:
+            context.abort(
+                grpc.StatusCode.INVALID_ARGUMENT,
+                f"Failed to set GPS state: GpsState.timestamp_ms "
+                f"({timestamp_ms}) is negative; expected Unix epoch ms >= 0.",
+            )
+
         self.state.update_location(
             latitude=request.latitude,
             longitude=request.longitude,
             altitude=request.altitude,
             speed_mps=request.speed * _METERS_PER_SECOND_PER_KNOT,
             bearing_deg=request.bearing,
+            accuracy_m=accuracy,
+            vertical_accuracy_m=vertical_accuracy,
+            speed_accuracy_mps=speed_accuracy,
+            bearing_accuracy_deg=bearing_accuracy,
+            fix_timestamp_ms=timestamp_ms,
+            clear_fix_timestamp=(timestamp_ms is None),
             satellites=request.satellites,
+            passive_update=request.passiveUpdate,
+            signal_enabled=(
+                request.signal_enabled if request.HasField("signal_enabled") else None
+            ),
         )
         return empty_pb2.Empty()
+
+    def streamGps(
+        self, request: empty_pb2.Empty, context: grpc.ServicerContext
+    ) -> Iterator[pb.GpsState]:
+        with self.state.subscribe("location") as q:
+            last = self._build_gps_state()
+            yield last
+            while context.is_active():
+                try:
+                    q.get(timeout=0.1)
+                except queue.Empty:
+                    continue
+                if not context.is_active():
+                    break
+                current = self._build_gps_state()
+                if current != last:
+                    last = current
+                    yield current
 
     def getBattery(
         self, request: empty_pb2.Empty, context: grpc.ServicerContext

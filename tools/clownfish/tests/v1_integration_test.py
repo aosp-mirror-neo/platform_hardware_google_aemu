@@ -66,12 +66,54 @@ class V1ServicesIntegrationTest(unittest.TestCase):
         self.assertEqual(bat.charger, ec_pb.BatteryState.USB)
 
         # GPS round-trip
+        initial_gps = self.ec.getGps(empty_pb2.Empty())
+        self.assertTrue(initial_gps.HasField("signal_enabled"))
+        self.assertTrue(initial_gps.signal_enabled)
+
+        # Updating coordinates without signal_enabled preserves the on state.
         self.ec.setGps(
-            ec_pb.GpsState(latitude=48.8566, longitude=2.3522, altitude=35.0)
+            ec_pb.GpsState(latitude=48.8565, longitude=2.3521, altitude=35.0)
+        )
+        gps = self.ec.getGps(empty_pb2.Empty())
+        self.assertTrue(gps.HasField("signal_enabled"))
+        self.assertTrue(gps.signal_enabled)
+
+        self.ec.setGps(
+            ec_pb.GpsState(
+                latitude=48.8566,
+                longitude=2.3522,
+                altitude=35.0,
+                signal_enabled=False,
+            )
         )
         gps = self.ec.getGps(empty_pb2.Empty())
         self.assertAlmostEqual(gps.latitude, 48.8566, places=4)
         self.assertAlmostEqual(gps.longitude, 2.3522, places=4)
+        self.assertTrue(gps.HasField("signal_enabled"))
+        self.assertFalse(gps.signal_enabled)
+
+        # Updating coordinates without signal_enabled preserves the off state.
+        self.ec.setGps(
+            ec_pb.GpsState(latitude=48.8567, longitude=2.3523, altitude=35.0)
+        )
+        gps = self.ec.getGps(empty_pb2.Empty())
+        self.assertFalse(gps.signal_enabled)
+
+        # Re-enabling signal_enabled and sending a coordinate-only update keeps it on.
+        self.ec.setGps(
+            ec_pb.GpsState(
+                latitude=48.8567,
+                longitude=2.3523,
+                altitude=35.0,
+                signal_enabled=True,
+            )
+        )
+        self.ec.setGps(
+            ec_pb.GpsState(latitude=48.8568, longitude=2.3524, altitude=35.0)
+        )
+        gps = self.ec.getGps(empty_pb2.Empty())
+        self.assertTrue(gps.HasField("signal_enabled"))
+        self.assertTrue(gps.signal_enabled)
 
         # Clipboard round-trip
         self.ec.setClipboard(ec_pb.ClipData(text="hello-clownfish-v1"))
@@ -108,6 +150,124 @@ class V1ServicesIntegrationTest(unittest.TestCase):
         self.assertAlmostEqual(
             self.ec.getGps(empty_pb2.Empty()).speed, 25.0 / mps_per_knot, places=4
         )
+
+    def test_gps_metadata_validation_and_stream(self) -> None:
+        loc_v2 = loc_grpc.LocationServiceStub(self.channel)
+        stream = self.ec.streamGps(empty_pb2.Empty())
+        try:
+            initial = next(stream)
+            self.assertAlmostEqual(
+                initial.latitude, self.server.state.gps_latitude, places=4
+            )
+            self.assertTrue(initial.HasField("signal_enabled"))
+            self.assertTrue(initial.signal_enabled)
+            self.assertFalse(initial.HasField("vertical_accuracy_meters"))
+            self.assertFalse(initial.HasField("speed_accuracy_mps"))
+            self.assertFalse(initial.HasField("bearing_accuracy_degrees"))
+            self.assertFalse(initial.HasField("timestamp_ms"))
+
+            # Set GPS with speed in knots, signal toggle, and full optional metadata.
+            fix1 = ec_pb.GpsState(
+                latitude=52.3676,
+                longitude=4.9041,
+                altitude=12.5,
+                speed=10.0,
+                bearing=90.0,
+                satellites=9,
+                signal_enabled=False,
+                accuracy_meters=4.5,
+                vertical_accuracy_meters=6.0,
+                speed_accuracy_mps=0.5,
+                bearing_accuracy_degrees=2.5,
+                timestamp_ms=1700000000123,
+            )
+            self.ec.setGps(fix1)
+            # Internal state stays in m/s while v1 reports knots.
+            self.assertAlmostEqual(
+                self.server.state.gps_speed_mps, 10.0 * (1852.0 / 3600.0), places=5
+            )
+            update = next(stream)
+            self.assertAlmostEqual(update.latitude, 52.3676, places=4)
+            self.assertAlmostEqual(update.speed, 10.0, places=4)
+            self.assertFalse(update.signal_enabled)
+            self.assertAlmostEqual(update.accuracy_meters, 4.5, places=4)
+            self.assertAlmostEqual(update.vertical_accuracy_meters, 6.0, places=4)
+            self.assertAlmostEqual(update.speed_accuracy_mps, 0.5, places=4)
+            self.assertAlmostEqual(update.bearing_accuracy_degrees, 2.5, places=4)
+            self.assertEqual(update.timestamp_ms, 1700000000123)
+
+            # Identical setGps must be deduplicated on streamGps; the next
+            # streamed item must be the subsequent changed fix.
+            self.ec.setGps(fix1)
+            self.ec.setGps(
+                ec_pb.GpsState(
+                    latitude=52.3680,
+                    longitude=4.9045,
+                    altitude=12.5,
+                    speed=10.0,
+                    bearing=90.0,
+                    satellites=9,
+                )
+            )
+            update2 = next(stream)
+            self.assertAlmostEqual(update2.latitude, 52.3680, places=4)
+            # Omitting signal_enabled & optional accuracies preserves them;
+            # omitting timestamp_ms clears it.
+            self.assertFalse(update2.signal_enabled)
+            self.assertAlmostEqual(update2.accuracy_meters, 4.5, places=4)
+            self.assertAlmostEqual(update2.vertical_accuracy_meters, 6.0, places=4)
+            self.assertAlmostEqual(update2.speed_accuracy_mps, 0.5, places=4)
+            self.assertAlmostEqual(update2.bearing_accuracy_degrees, 2.5, places=4)
+            self.assertFalse(update2.HasField("timestamp_ms"))
+
+            # Zero values for all optional metadata fields are accepted & preserved.
+            self.ec.setGps(
+                ec_pb.GpsState(
+                    latitude=52.3690,
+                    longitude=4.9050,
+                    satellites=7,
+                    signal_enabled=True,
+                    accuracy_meters=0.0,
+                    vertical_accuracy_meters=0.0,
+                    speed_accuracy_mps=0.0,
+                    bearing_accuracy_degrees=0.0,
+                    timestamp_ms=0,
+                )
+            )
+            update3 = next(stream)
+            self.assertTrue(update3.signal_enabled)
+            self.assertTrue(update3.HasField("accuracy_meters"))
+            self.assertEqual(update3.accuracy_meters, 0.0)
+            self.assertTrue(update3.HasField("vertical_accuracy_meters"))
+            self.assertEqual(update3.vertical_accuracy_meters, 0.0)
+            self.assertTrue(update3.HasField("speed_accuracy_mps"))
+            self.assertEqual(update3.speed_accuracy_mps, 0.0)
+            self.assertTrue(update3.HasField("bearing_accuracy_degrees"))
+            self.assertEqual(update3.bearing_accuracy_degrees, 0.0)
+            self.assertTrue(update3.HasField("timestamp_ms"))
+            self.assertEqual(update3.timestamp_ms, 0)
+
+            # A v2 UpdateLocationState clears any stale v1 timestamp_ms.
+            loc_v2.UpdateLocationState(
+                loc_pb.UpdateLocationStateRequest(latitude=37.42, longitude=-122.08)
+            )
+            update4 = next(stream)
+            self.assertAlmostEqual(update4.latitude, 37.42, places=4)
+            self.assertFalse(update4.HasField("timestamp_ms"))
+        finally:
+            stream.cancel()
+
+        # Negative / non-finite accuracy or negative timestamp is rejected.
+        for bad_req in (
+            ec_pb.GpsState(accuracy_meters=-1.0),
+            ec_pb.GpsState(vertical_accuracy_meters=-0.1),
+            ec_pb.GpsState(speed_accuracy_mps=float("nan")),
+            ec_pb.GpsState(bearing_accuracy_degrees=float("inf")),
+            ec_pb.GpsState(timestamp_ms=-1),
+        ):
+            with self.assertRaises(grpc.RpcError) as ctx:
+                self.ec.setGps(bad_req)
+            self.assertEqual(ctx.exception.code(), grpc.StatusCode.INVALID_ARGUMENT)
 
     def test_screenshot_file_mmap_and_streaming_animation(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
