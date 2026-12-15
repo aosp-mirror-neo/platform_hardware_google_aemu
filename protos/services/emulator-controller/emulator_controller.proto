@@ -1561,7 +1561,7 @@ message GpsState {
     // The longitude, in degrees.
     double longitude = 3;
 
-    // The speed if it is available, in meters/second over ground
+    // The speed if it is available, in knots over ground (1 knot = 1852/3600 m/s).
     double speed = 4;
 
     // gets the horizontal direction of travel of this device, and is not

@@ -33,6 +33,9 @@ from clownfish.renderer import (
 )
 from clownfish.state import EmulatorState
 
+_METERS_PER_SECOND_PER_KNOT = 1852.0 / 3600.0
+_KNOTS_PER_METER_PER_SECOND = 3600.0 / 1852.0
+
 
 class EmulatorControllerServicer(pb_grpc.EmulatorControllerServicer):
     """Stateful implementation of `android.emulation.control.EmulatorController`."""
@@ -605,7 +608,7 @@ class EmulatorControllerServicer(pb_grpc.EmulatorControllerServicer):
                 passiveUpdate=self.state.gps_passive_update,
                 latitude=self.state.gps_latitude,
                 longitude=self.state.gps_longitude,
-                speed=self.state.gps_speed_mps,
+                speed=self.state.gps_speed_mps * _KNOTS_PER_METER_PER_SECOND,
                 bearing=self.state.gps_bearing_deg,
                 altitude=self.state.gps_altitude,
                 satellites=self.state.gps_satellites,
@@ -620,7 +623,7 @@ class EmulatorControllerServicer(pb_grpc.EmulatorControllerServicer):
             latitude=request.latitude,
             longitude=request.longitude,
             altitude=request.altitude,
-            speed_mps=request.speed,
+            speed_mps=request.speed * _METERS_PER_SECOND_PER_KNOT,
             bearing_deg=request.bearing,
             satellites=request.satellites,
         )
