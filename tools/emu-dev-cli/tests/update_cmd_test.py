@@ -255,6 +255,115 @@ class UpdateCmdVersioningTest(unittest.TestCase):
                 self.assertEqual(persisted["commit"], src_ver["commit"])
                 self.assertEqual(persisted["dirty"], src_ver["dirty"])
 
+    def test_update_command_pstack_skills_flag_and_persistence(self):
+        """Verifies `update --pstack-skills` parser, wrapper forwarding, and persistence."""
+        import os
+        from install.pstack_skills_preference import (
+            ENV_HARNESS_INSTALL_STATE_FILE,
+            read_pstack_skills_preference,
+        )
+
+        parser = argparse.ArgumentParser()
+        subparsers = parser.add_subparsers(dest="subcommand")
+        register_parser(subparsers)
+        self.assertIsNone(parser.parse_args(["update"]).pstack_skills)
+        for mode in ("auto", "bundle", "omit"):
+            self.assertEqual(
+                parser.parse_args(["update", f"--pstack-skills={mode}"]).pstack_skills,
+                mode,
+            )
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir).resolve()
+            source_dir = root / "src_repo"
+            source_dir.mkdir()
+            release_dir = root / "release"
+            fake_bin = _create_fake_executable(root)
+            plugin_dir = root / "plugins" / "aemu-harness"
+            state_file = root / "harness_install_state.json"
+            src_ver = _make_source_version(str(source_dir))
+
+            def _run_with_mode(mode, refresh_report):
+                def _wrapper(built_bin, dest_path, source_dir=None, pstack_skills=None):
+                    _wrapper.last = (built_bin, dest_path, source_dir, pstack_skills)
+                    return refresh_report
+
+                _wrapper.last = None
+                with patch.dict(os.environ, {ENV_HARNESS_INSTALL_STATE_FILE: str(state_file)}), \
+                     patch("commands.update_cmd.get_source_directory", return_value=str(source_dir)), \
+                     patch("commands.update_cmd.get_release_package_directory", return_value=str(release_dir)), \
+                     patch("commands.update_cmd.inspect_source_version", return_value=src_ver), \
+                     patch("commands.update_cmd.find_bazel_cmd", return_value="bazel"), \
+                     patch("commands.update_cmd.subprocess.run", return_value=MagicMock(returncode=0)), \
+                     patch("commands.update_cmd.resolve_built_artifact", return_value=str(fake_bin)), \
+                     patch("commands.update_cmd._resolve_installer_hooks", return_value=(_wrapper, lambda **_kw: [])), \
+                     patch("commands.update_cmd.ensure_codesearch_urls_config"), \
+                     patch("sys.stdout", io.StringIO()):
+                    res = run_update_cmd(argparse.Namespace(
+                        path=str(root / "bin" / "emu-dev-cli"),
+                        force=True, json=True, verbose=False,
+                        pstack_skills=mode,
+                    ))
+                return res.exit_code, _wrapper.last
+
+            code_ok, call_ok = _run_with_mode(
+                "bundle", {"installed": True, "plugin_dir": str(plugin_dir)}
+            )
+            self.assertEqual(code_ok, 0)
+            self.assertEqual(call_ok[3], "bundle")
+            self.assertEqual(
+                read_pstack_skills_preference(plugin_dir, state_file=state_file).mode,
+                "bundle",
+            )
+
+            # Failed plugin refresh must not overwrite stored bundle preference.
+            code_fail, call_fail = _run_with_mode(
+                "omit", {"installed": False, "plugin_dir": str(plugin_dir), "error": "fail"}
+            )
+            self.assertEqual(code_fail, 0)
+            self.assertEqual(call_fail[3], "omit")
+            self.assertEqual(
+                read_pstack_skills_preference(plugin_dir, state_file=state_file).mode,
+                "bundle",
+            )
+
+            # Legacy wrapper_fn lacking `pstack_skills` or `**kwargs`:
+            # must succeed without TypeError, warn clearly, and NOT overwrite stored preference.
+            def _legacy_wrapper(built_bin, dest_path, source_dir=None):
+                _legacy_wrapper.called = (built_bin, dest_path, source_dir)
+                return {"installed": True, "plugin_dir": str(plugin_dir)}
+
+            _legacy_wrapper.called = None
+            with patch.dict(os.environ, {ENV_HARNESS_INSTALL_STATE_FILE: str(state_file)}), \
+                 patch("commands.update_cmd.get_source_directory", return_value=str(source_dir)), \
+                 patch("commands.update_cmd.get_release_package_directory", return_value=str(release_dir)), \
+                 patch("commands.update_cmd.inspect_source_version", return_value=src_ver), \
+                 patch("commands.update_cmd.find_bazel_cmd", return_value="bazel"), \
+                 patch("commands.update_cmd.subprocess.run", return_value=MagicMock(returncode=0)), \
+                 patch("commands.update_cmd.resolve_built_artifact", return_value=str(fake_bin)), \
+                 patch("commands.update_cmd._resolve_installer_hooks", return_value=(_legacy_wrapper, lambda **_kw: [])), \
+                 patch("commands.update_cmd.ensure_codesearch_urls_config"), \
+                 patch("sys.stdout", io.StringIO()), \
+                 self.assertLogs("commands.update_cmd", level="WARNING") as logs:
+                res_legacy = run_update_cmd(argparse.Namespace(
+                    path=str(root / "bin" / "emu-dev-cli"),
+                    force=True, json=True, verbose=False,
+                    pstack_skills="omit",
+                ))
+            self.assertEqual(res_legacy.exit_code, 0)
+            self.assertIsNotNone(_legacy_wrapper.called)
+            self.assertTrue(
+                any(
+                    "--pstack-skills" in msg
+                    and "harness install --pstack-skills=omit" in msg
+                    for msg in logs.output
+                )
+            )
+            self.assertEqual(
+                read_pstack_skills_preference(plugin_dir, state_file=state_file).mode,
+                "bundle",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

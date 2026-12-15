@@ -35,16 +35,6 @@ import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
 
-/**
- * Deterministic guest performance probe Activity for emu-dev-cli perf.
- *
- * <p>Handles:
- * <ul>
- *   <li>Sub-millisecond KeyEvent and TouchEvent arrival instrumentation + Choreographer frame commit
- *   <li>Color-encoded full-screen frame updates ("Software WALT") for gRPC streamScreenshot
- *   <li>Intent-dispatched Disk, Memory/EPT, and CPU/IPI microbenchmark scenarios
- * </ul>
- */
 public final class PerfProbeActivity extends Activity {
     public static final String TAG = "PerfProbeJson";
 

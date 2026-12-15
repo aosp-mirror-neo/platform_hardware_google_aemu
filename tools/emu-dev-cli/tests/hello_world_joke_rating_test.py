@@ -47,36 +47,30 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
         with tempfile.TemporaryDirectory() as tmpdir:
             rf = Path(tmpdir) / "rating.md"
 
-            # 1. Non-existent file
             res = subprocess.run([sys.executable, self.verifier_py, str(rf)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
             self.assertIn("does not exist", res.stderr)
 
-            # 2. Empty file
             rf.write_text("", encoding="utf-8")
             res = subprocess.run([sys.executable, self.verifier_py, str(rf)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
             self.assertIn("is empty", res.stderr)
 
-            # 3. Missing rating line
             rf.write_text("This joke is quite funny with good timing and punchline delivery.", encoding="utf-8")
             res = subprocess.run([sys.executable, self.verifier_py, str(rf)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
             self.assertIn("missing a valid rating line", res.stderr)
 
-            # 4. Out of range rating
             rf.write_text("Good joke with great delivery and witty punchline.\nRating: 15.0 / 10", encoding="utf-8")
             res = subprocess.run([sys.executable, self.verifier_py, str(rf)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
             self.assertIn("out of range", res.stderr)
 
-            # 5. Too brief summary (< 15 words)
             rf.write_text("Short review.\nRating: 8.5 / 10", encoding="utf-8")
             res = subprocess.run([sys.executable, self.verifier_py, str(rf)], capture_output=True, text=True)
             self.assertEqual(res.returncode, 1)
             self.assertIn("too brief", res.stderr)
 
-            # 6. Valid review and rating
             valid_review = (
                 "The setup of the joke is very strong and original. On the positive side, the timing "
                 "creates great suspense. However, on the negative side, the punchline is slightly predictable. "
@@ -99,7 +93,6 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
             env["EMU_DEV_CLI_WORKFLOW_STATE_DIR"] = str(state_dir)
             env["EMU_DEV_CLI_WORKFLOW_CACHE_DIR"] = str(cache_dir)
 
-            # 1. Init
             init_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, "init", str(joke_file)],
                 capture_output=True,
@@ -119,7 +112,6 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
             self.assertIn("rating-file", s0["metadata"])
             rating_file = Path(s0["metadata"]["rating-file"])
 
-            # 2. Step 0 Prompt
             step0_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={state_id}"],
                 capture_output=True,
@@ -130,7 +122,6 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
             self.assertIn("Please read the joke in", step0_res.stdout)
             self.assertIn(str(joke_file), step0_res.stdout)
 
-            # 3. Step 0 Verify with missing file -> should fail retry
             fail_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={state_id}"],
                 capture_output=True,
@@ -140,7 +131,6 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
             self.assertEqual(fail_res.returncode, 1)
             self.assertIn("Rating validation failed", fail_res.stderr)
 
-            # 4. Write valid review and rating
             valid_review = (
                 "The programmer joke presents a clever and humorous play on words. "
                 "Pros: Highly relatable for software engineers and well structured. "
@@ -151,7 +141,6 @@ class TestHelloWorldJokeRatingWorkflow(WorkflowTestCase):
             rating_file.parent.mkdir(parents=True, exist_ok=True)
             rating_file.write_text(valid_review, encoding="utf-8")
 
-            # 5. Step 0 Verify -> advances to Step 1 (Completion)
             pass_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={state_id}"],
                 capture_output=True,

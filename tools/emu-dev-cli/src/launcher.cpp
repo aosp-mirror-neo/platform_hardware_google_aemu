@@ -236,7 +236,6 @@ static bool is_python_at_least_3_10(const std::string &python_path) {
 
 static std::string resolve_python_bin(const std::string &lib_dir, const std::string &exe_path) {
 #if defined(_WIN32)
-    // 1. Embedded python runtime in release lib/ directory or Bazel runfiles
     std::vector<std::string> embedded_candidates = {
         lib_dir + "\\python_runtime\\python.exe",
         lib_dir + "\\python3.exe",
@@ -257,7 +256,6 @@ static std::string resolve_python_bin(const std::string &lib_dir, const std::str
         }
     }
 
-    // 2. Python from user's active PATH
     const char *path_names[] = {"python3.exe", "python.exe", nullptr};
     for (int i = 0; path_names[i] != nullptr; ++i) {
         std::string path_python = find_executable_in_path(path_names[i]);
@@ -266,7 +264,6 @@ static std::string resolve_python_bin(const std::string &lib_dir, const std::str
         }
     }
 
-    // 3. Common Windows Python installation directories
     const char *win_candidates[] = {
         "C:\\Program Files\\Python315\\python.exe",
         "C:\\Program Files\\Python314\\python.exe",
@@ -295,19 +292,16 @@ static std::string resolve_python_bin(const std::string &lib_dir, const std::str
     return "";
 #else
     (void)exe_path;
-    // 1. Embedded python in release lib/ directory
     std::string embedded_python = lib_dir + "/python3";
     if (is_python_at_least_3_10(embedded_python)) {
         return embedded_python;
     }
 
-    // 2. Python3 from user's active PATH
     std::string path_python = find_executable_in_path("python3");
     if (is_python_at_least_3_10(path_python)) {
         return path_python;
     }
 
-    // 3. Versioned python binaries in PATH (e.g. python3.13, python3.12, python3.11, python3.10)
     const char *versioned_names[] = {
         "python3.15", "python3.14", "python3.13", "python3.12", "python3.11", "python3.10", nullptr
     };
@@ -318,7 +312,6 @@ static std::string resolve_python_bin(const std::string &lib_dir, const std::str
         }
     }
 
-    // 4. Common platform search locations
     const char *candidates[] = {
         "/opt/homebrew/bin/python3",
         "/opt/homebrew/bin/python3.13",
@@ -349,14 +342,12 @@ int main(int argc, char *argv[]) {
     std::string exe_dir = exe_path.empty() ? "." : get_directory(exe_path);
     std::string sep_str(1, kPathListSep);
 
-    // Release layout: emu-dev-cli/ (binary) with lib/ containing compiled .pyc modules
     std::string lib_dir = exe_dir + "/lib";
     std::string main_pyc = lib_dir + "/__main__.pyc";
     std::string main_py = lib_dir + "/__main__.py";
     std::string direct_pyc = exe_dir + "/__main__.pyc";
     std::string direct_py = exe_dir + "/__main__.py";
 
-    // Lookups: check Bazel runfiles and relative source paths
     std::string aemu_runfiles_root = exe_path + ".runfiles/aemu/tools/emu-dev-cli";
     std::string aemu_runfiles_main = aemu_runfiles_root + "/src/__main__.py";
     std::string aemu_runfiles_src = aemu_runfiles_root + "/src" + sep_str + aemu_runfiles_root;
@@ -392,7 +383,6 @@ int main(int argc, char *argv[]) {
         target_script = aemu_plus_runfiles_main;
         pythonpath_dir = aemu_plus_runfiles_src;
     } else {
-        // Walk up from exe_dir searching for hardware/google/aemu/tools/emu-dev-cli/src/__main__.py
         std::string curr = exe_dir;
         bool found = false;
         for (int i = 0; i < 7; ++i) {
@@ -424,7 +414,6 @@ int main(int argc, char *argv[]) {
         return 1;
     }
 
-    // Prepend python binary directory to PATH so child processes invoking python3/python find 3.10+
     std::string python_dir = get_directory(python_bin);
     if (!python_dir.empty()) {
         const char *current_path = getenv("PATH");
@@ -435,7 +424,6 @@ int main(int argc, char *argv[]) {
         set_env_var("PATH", new_path);
     }
 
-    // Set PYTHONPATH to pythonpath_dir (e.g. emu-dev-cli/lib/)
     std::string existing_pythonpath = getenv("PYTHONPATH") ? getenv("PYTHONPATH") : "";
     std::string new_pythonpath = pythonpath_dir;
     if (!existing_pythonpath.empty()) {

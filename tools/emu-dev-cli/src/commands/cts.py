@@ -97,7 +97,6 @@ RBE_TEST_FLAGS = (
     "--flaky_test_attempts=8",
 )
 
-# Device settings and app-ops that let the CtsVerifier automation drive the UI.
 DEVICE_SETUP_COMMANDS = (
     ("settings", "put", "global", "hidden_api_policy", "1"),
     ("appops", "set", CTS_VERIFIER_PACKAGE, "android:read_device_identifiers", "allow"),
@@ -129,7 +128,6 @@ def find_verifier_scripts_dir():
     if found:
         return found, f"source-directory registry ({found})"
 
-    # Fallback: walk relative directories from script location
     curr = os.path.abspath(__file__)
     for _ in range(7):
         curr = os.path.dirname(curr)
@@ -153,21 +151,17 @@ def discover_available_modules(scripts_dir):
         if not script_name.startswith("pass_") or not script_name.endswith(
                 ".py"):
             continue
-        # Base alias from filename: strip 'pass_' and '_test.py'
         base_name = script_name[len("pass_"):-len(".py")]
         if base_name.endswith("_test"):
             base_name = base_name[:-len("_test")]
 
         modules[base_name] = script_name
 
-        # Create short convenient aliases (e.g. 'pass_other_tts_test.py' -> 'tts', 'pass_vibrations_has_vibrator_test.py' -> 'vibrations')
         short_parts = base_name.split("_")
         if len(short_parts) > 1:
-            # Add last word (e.g., 'tts', 'vibrator', 'service') if not ambiguous
             short_alias = short_parts[-1]
             if short_alias not in modules:
                 modules[short_alias] = script_name
-            # If path was like 'other_battery_saver', register 'battery_saver'
             if len(short_parts) >= 3 and short_parts[0] in (
                     "other", "tiles", "projection", "sharesheet", "vibrations"):
                 sub_alias = "_".join(short_parts[1:])

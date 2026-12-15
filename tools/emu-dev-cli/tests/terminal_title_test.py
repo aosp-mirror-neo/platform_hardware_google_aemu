@@ -209,14 +209,12 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             emitted.append(stream.getvalue()[before:])
             return res
 
-        # 1. SessionStart pushes title stack once and shows session started.
         dispatch(HookEvent.SESSION_START.value, {})
         self.assertEqual(
             emitted[-1],
             f"{XTWINOPS_PUSH_TITLE}{OSC_TITLE_PREFIX}🧠 Session started{OSC_TITLE_SUFFIX}",
         )
 
-        # 2. PreInvocation does not double-push and starts thinking timer at 0s -> 4s.
         self.clock.advance(30.0)
         dispatch(HookEvent.PRE_INVOCATION.value, {})
         self.assertEqual(
@@ -230,7 +228,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             f"{OSC_TITLE_PREFIX}🧠 Thinking... (4s){OSC_TITLE_SUFFIX}",
         )
 
-        # 3. PreToolUse (run_command) shows ⚡ short command (preserving original before rewrite).
         pre_cmd_out = dispatch(
             HookEvent.PRE_TOOL.value,
             {
@@ -247,7 +244,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             f"{OSC_TITLE_PREFIX}⚡ bazel test //... (0s){OSC_TITLE_SUFFIX}",
         )
 
-        # 4. PostToolUse records 18s command duration and transitions back to thinking.
         self.clock.advance(18.0)
         dispatch(
             HookEvent.POST_TOOL.value,
@@ -268,7 +264,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
         )
         self.assertEqual(saved_state["last_tool_elapsed_sec"], 18)
 
-        # 5. PreToolUse (edit_file / write_file) shows 💾 filename (including Unicode).
         dispatch(
             HookEvent.PRE_TOOL.value,
             {
@@ -287,7 +282,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             f"{OSC_TITLE_PREFIX}💾 虚拟显示_🚀_é.cc{OSC_TITLE_SUFFIX}",
         )
 
-        # 6. PreToolUse (other tool) shows 🔧 tool_name.
         dispatch(
             HookEvent.PRE_TOOL.value,
             {"toolCall": {"name": "code_search", "args": {"Query": "WebServer"}}},
@@ -297,7 +291,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             f"{OSC_TITLE_PREFIX}🔧 code_search{OSC_TITLE_SUFFIX}",
         )
 
-        # 7. Stop emits ✅ Done and pops original window title from stack (\033[23;0t).
         stop_out = dispatch(HookEvent.STOP.value, {})
         self.assertEqual(stop_out["decision"], HookDecision.STOP.value)
         self.assertEqual(
@@ -306,7 +299,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
         )
         self.assertGreaterEqual(stream.flush_count, len(emitted))
 
-        # 8. Turn 2 re-pushes title stack cleanly on next PreInvocation.
         dispatch(HookEvent.PRE_INVOCATION.value, {})
         self.assertEqual(
             emitted[-1],
@@ -413,14 +405,12 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
             os.environ.pop("EMU_HARNESS_NO_TITLE", None)
             run_harness_hook(argparse.Namespace(event=HookEvent.PRE_TOOL.value))
 
-        # stdout must be pure JSON with zero ANSI/OSC escape sequences.
         stdout_raw = fake_stdout.getvalue()
         self.assertNotIn("\033", stdout_raw)
         self.assertNotIn("\007", stdout_raw)
         parsed_stdout = json.loads(stdout_raw)
         self.assertEqual(parsed_stdout["decision"], HookDecision.ALLOW.value)
 
-        # /dev/tty received the escape sequence; stderr received nothing.
         tty_written = fake_tty_file.read_text(encoding="utf-8")
         self.assertEqual(
             tty_written,
@@ -582,7 +572,6 @@ class TerminalTitleHookLifecycleTest(unittest.TestCase):
 
         self.assertEqual(updater.clear_state(CONVERSATION_ID), 1)
         self.assertFalse(updater.state_path(CONVERSATION_ID).exists())
-        # Lock files are kept so concurrent waiters never lock a different inode.
         self.assertTrue(updater.lock_path(CONVERSATION_ID).exists())
 
     def test_ticker_stops_when_jetski_loses_terminal_foreground(self) -> None:

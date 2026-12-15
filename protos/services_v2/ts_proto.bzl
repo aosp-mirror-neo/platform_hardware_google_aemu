@@ -88,7 +88,7 @@ def _ts_proto_library_impl(ctx):
         "esModuleInterop=true",
         "useOptionals=messages",
         "exportCommonAnnotations=true",
-    ]
+    ] + list(ctx.attr.ts_proto_opts)
 
     # Build protoc arguments
     args = ctx.actions.args()
@@ -135,6 +135,10 @@ ts_proto_library = rule(
         "has_grpc": attr.bool(
             default = True,
             doc = "Whether to generate gRPC-Web service definitions.",
+        ),
+        "ts_proto_opts": attr.string_list(
+            default = [],
+            doc = "Additional protoc-gen-ts_proto options (e.g., noDefaultsForOptionals=true, forceLong=bigint).",
         ),
         "protoc": attr.label(
             default = "@protobuf//:protoc",

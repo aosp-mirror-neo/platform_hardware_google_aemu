@@ -16,6 +16,7 @@
 
 import argparse
 import importlib.util
+import inspect
 import logging
 import os
 from pathlib import Path
@@ -209,12 +210,25 @@ class UpdateCommand(Command[argparse.Namespace, dict[str, Any]]):
             action="store_true",
             help="Rebuild and re-install even when emu-dev-cli is already up to date",
         )
+        from install.pstack_skills_preference import add_pstack_skills_argument
+        add_pstack_skills_argument(parser)
 
     def execute(
         self, args: argparse.Namespace, ctx: ExecutionContext
     ) -> CommandResult[dict[str, Any]]:
         del ctx
         return run_update_cmd(args)
+
+
+def _installer_accepts_pstack_skills(wrapper_fn: Any) -> bool:
+    """Returns True if `wrapper_fn` accepts a `pstack_skills` keyword argument."""
+    try:
+        sig = inspect.signature(wrapper_fn)
+    except (TypeError, ValueError):
+        return False
+    return "pstack_skills" in sig.parameters or any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+    )
 
 
 def register_parser(subparsers):
@@ -302,8 +316,27 @@ def run_update_cmd(args) -> CommandResult[dict[str, Any]]:
         f"📦 Re-installing compiled emu-dev-cli release package from {built_bin}...",
         json_mode=json_mode,
     )
+    from install.pstack_skills_preference import persist_pstack_skills_if_explicit
+
+    pstack_skills = getattr(args, "pstack_skills", None)
     wrapper_fn, skill_fn = _resolve_installer_hooks(source_dir)
-    wrapper_fn(built_bin, dest_path, source_dir=source_dir)
+    wrapper_kwargs: dict[str, Any] = {"source_dir": source_dir}
+    if pstack_skills is not None:
+        if _installer_accepts_pstack_skills(wrapper_fn):
+            wrapper_kwargs["pstack_skills"] = pstack_skills
+        else:
+            warn_msg = (
+                f"Ignoring --pstack-skills={pstack_skills!r}: installer in "
+                f"'{source_dir}' does not support the 'pstack_skills' "
+                f"parameter. Update the checkout in '{source_dir}' or run "
+                f"'emu-dev-cli harness install --pstack-skills={pstack_skills}' "
+                "after updating."
+            )
+            logger.warning("%s", warn_msg)
+            print_status(f"⚠️ {warn_msg}", json_mode=json_mode)
+    refresh_report = wrapper_fn(built_bin, dest_path, **wrapper_kwargs)
+    if isinstance(refresh_report, dict) and "pstack_skills" in wrapper_kwargs:
+        persist_pstack_skills_if_explicit(refresh_report, pstack_skills)
     skill_files = skill_fn(source_dir=source_dir)
     ensure_codesearch_urls_config()
     updated_version = write_installed_version(

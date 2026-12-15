@@ -140,7 +140,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
 
     sec_num = 1
 
-    # 1. 4-Layer Timing Table
     lines.append(f"### {sec_num}. End-to-End CI vs. Bazel Timing Breakdown")
     sec_num += 1
     timing_headers = [
@@ -170,7 +169,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
         lines.append("*Note: No `logs/bazel/*.profile.gz` artifacts were found for this build target.*")
         return "\n".join(lines)
 
-    # Per-Stage Bazel Breakdown Table
     if m.stages:
         lines.append(
             f"### {sec_num}. Per-Stage Bazel Profile Breakdown (`logs/bazel/*.profile.gz`)"
@@ -221,7 +219,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
         lines.append(format_markdown_table(stage_headers, stage_rows))
         lines.append("")
 
-    # Aggregate Bazel Phase Breakdown + RBE Telemetry
     lines.append(f"### {sec_num}. Aggregate Bazel Phases & Execution Telemetry")
     sec_num += 1
     phase_headers = [
@@ -249,7 +246,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
     lines.append(format_markdown_table(phase_headers, phase_rows))
     lines.append("")
 
-    # Per-Stage Critical Path & Mnemonic Details (when multiple stages exist)
     if len(m.stages) > 1:
         lines.append(f"### {sec_num}. Per-Stage Critical Path & Top Mnemonics")
         sec_num += 1
@@ -282,7 +278,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
                 lines.append(f"- **Top Stage Mnemonics**: {smn_summary}")
             lines.append("")
 
-    # Aggregate Critical Path
     if m.critical_path_items:
         lines.append(
             f"### {sec_num}. Top Critical Path Components Across Stages ({format_duration(m.critical_path_sec)})"
@@ -302,7 +297,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
         lines.append(format_markdown_table(cp_headers, cp_rows))
         lines.append("")
 
-    # Top Mnemonics
     if m.mnemonics:
         lines.append(f"### {sec_num}. Top Action Mnemonics by Cumulative Time (All Stages)")
         sec_num += 1
@@ -320,7 +314,6 @@ def _render_single_build_markdown(m: BuildProfileMetrics, top_n: int = 10) -> st
         lines.append(format_markdown_table(mn_headers, mn_rows))
         lines.append("")
 
-    # Slowest Individual Actions
     if m.slowest_actions:
         lines.append(
             f"### {sec_num}. Top {min(top_n, len(m.slowest_actions))} Slowest Individual Actions"
@@ -1033,7 +1026,6 @@ class BuildTimesDiagnoseCommand(_BuildTimesBaseCommand):
         elif regressed_list:
             reg_m = max(regressed_list, key=_slowness)
         else:
-            # No build crossed the regression threshold: compare the slowest one against the baseline.
             reg_m = max(
                 (m for m in history if m.build_id != base_m.build_id), key=_slowness
             )

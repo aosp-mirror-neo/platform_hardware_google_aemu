@@ -1,0 +1,2057 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Android Emulator Distribution Size — go/aemu-distribution</title>
+  <meta name="description" content="Distribution zip sizes, historical trends, and expandable archive file trees across Linux, macOS, and Windows for emu-main-next and emu-main-dev." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <style>
+    :root {
+      --bg: #f8fafc;
+      --surface: #ffffff;
+      --surface-subtle: #f1f5f9;
+      --surface-hover: #f8fafc;
+      --code-bg: #0f172a;
+      --code-text: #e2e8f0;
+      --border: #e2e8f0;
+      --border-strong: #cbd5e1;
+      --text: #0f172a;
+      --text-secondary: #475569;
+      --text-muted: #64748b;
+      --primary: #1a73e8;
+      --primary-soft: #e8f0fe;
+      --accent-purple: #7c3aed;
+      --accent-purple-soft: #ede9fe;
+      --success: #15803d;
+      --success-bg: #dcfce7;
+      --warning: #b45309;
+      --warning-bg: #fef3c7;
+      --danger: #b91c1c;
+      --danger-bg: #fee2e2;
+      --shadow-sm: 0 1px 2px 0 rgba(15, 23, 42, 0.05);
+      --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    [data-theme="dark"] {
+      --bg: #0b0f19;
+      --surface: #111827;
+      --surface-subtle: #1e293b;
+      --surface-hover: #172033;
+      --code-bg: #030712;
+      --code-text: #e2e8f0;
+      --border: #1f2937;
+      --border-strong: #374151;
+      --text: #f8fafc;
+      --text-secondary: #cbd5e1;
+      --text-muted: #94a3b8;
+      --primary: #60a5fa;
+      --primary-soft: rgba(96, 165, 250, 0.16);
+      --accent-purple: #a78bfa;
+      --accent-purple-soft: rgba(167, 139, 250, 0.16);
+      --success: #4ade80;
+      --success-bg: rgba(74, 222, 128, 0.15);
+      --warning: #fbbf24;
+      --warning-bg: rgba(251, 191, 36, 0.15);
+      --danger: #f87171;
+      --danger-bg: rgba(248, 113, 113, 0.15);
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      font-family: var(--font-sans);
+      background-color: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      -webkit-font-smoothing: antialiased;
+    }
+
+__SIDEBAR_CSS__
+
+    .topbar {
+      position: sticky;
+      top: 0;
+      z-index: 40;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .brand-group {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .brand-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      background: var(--primary);
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-weight: 700;
+      font-size: 13px;
+      letter-spacing: -0.02em;
+    }
+
+    .brand h1 {
+      font-size: 16px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .repo-switcher {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 3px;
+      gap: 2px;
+    }
+
+    .repo-btn {
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      font-weight: 600;
+      padding: 6px 12px;
+      border: none;
+      border-radius: 6px;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .repo-btn:hover { color: var(--text); }
+
+    .repo-btn.active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .repo-sub {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      color: var(--text-muted);
+    }
+
+    .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .meta-pill {
+      font-size: 12px;
+      font-family: var(--font-mono);
+      padding: 5px 10px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+      text-decoration: none;
+      transition: border-color 0.15s ease;
+    }
+
+    a.meta-pill:hover {
+      border-color: var(--primary);
+      color: var(--primary);
+    }
+
+    .btn {
+      font-family: var(--font-sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 6px 11px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .btn:hover { background: var(--surface-subtle); }
+
+    .platform-bar {
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      padding: 0 24px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      flex-wrap: wrap;
+    }
+
+    .platform-tabs {
+      display: flex;
+      gap: 4px;
+      overflow-x: auto;
+    }
+
+    .platform-tab {
+      font-family: var(--font-sans);
+      font-size: 13.5px;
+      font-weight: 600;
+      padding: 12px 16px;
+      border: none;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      border-bottom: 2px solid transparent;
+      transition: all 0.15s ease;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      white-space: nowrap;
+    }
+
+    .platform-tab:hover { color: var(--text); }
+
+    .platform-tab.active {
+      color: var(--primary);
+      border-bottom-color: var(--primary);
+    }
+
+    .tab-pill {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 7px;
+      border-radius: 99px;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+    }
+
+    .platform-tab.active .tab-pill {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .suite-switcher {
+      display: none;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 0;
+    }
+
+    .suite-switcher.visible { display: inline-flex; }
+
+    .suite-label {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--text-muted);
+    }
+
+    .suite-pills {
+      display: inline-flex;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .suite-btn {
+      font-family: var(--font-sans);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 5px 10px;
+      border: none;
+      border-radius: 5px;
+      background: transparent;
+      color: var(--text-secondary);
+      cursor: pointer;
+      transition: all 0.15s ease;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .suite-btn:hover { color: var(--text); }
+
+    .suite-btn.active {
+      background: var(--surface);
+      color: var(--primary);
+      box-shadow: var(--shadow-sm);
+    }
+
+    .suite-pill-count {
+      font-family: var(--font-mono);
+      font-size: 10.5px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--border);
+      color: var(--text-secondary);
+    }
+
+    .suite-btn.active .suite-pill-count {
+      background: var(--primary-soft);
+      color: var(--primary);
+    }
+
+    .container {
+      max-width: 1400px;
+      margin: 0 auto;
+      padding: 20px 24px 48px;
+    }
+
+    .section-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      margin-bottom: 14px;
+    }
+
+    .section-title-group {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .section-title {
+      font-size: 18px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      color: var(--text);
+    }
+
+    .scope-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: var(--primary-soft);
+      color: var(--primary);
+      text-decoration: none;
+    }
+
+    .scope-sub-badge {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 500;
+      padding: 3px 9px;
+      border-radius: 6px;
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      border: 1px solid var(--border);
+    }
+
+    .summary-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-bottom: 16px;
+    }
+
+    @media (max-width: 860px) {
+      .summary-strip { grid-template-columns: 1fr; }
+    }
+
+    .metric-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 14px 18px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .metric-header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      margin-bottom: 6px;
+      gap: 8px;
+    }
+
+    .metric-title {
+      font-size: 12px;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+    }
+
+    .metric-counts {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--text-secondary);
+    }
+
+    .metric-value {
+      font-family: var(--font-mono);
+      font-size: 24px;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+      margin-bottom: 6px;
+      display: flex;
+      align-items: baseline;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .metric-sub {
+      font-size: 12px;
+      color: var(--text-secondary);
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      min-width: 54px;
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
+
+    .badge-green { background: var(--success-bg); color: var(--success); }
+    .badge-amber { background: var(--warning-bg); color: var(--warning); }
+    .badge-red { background: var(--danger-bg); color: var(--danger); }
+    .badge-neutral { background: var(--surface-subtle); color: var(--text-muted); }
+    .badge-blue { background: var(--primary-soft); color: var(--primary); }
+
+    .chart-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px 18px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .chart-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 12px;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+
+    .chart-title {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .chart-legend {
+      display: flex;
+      align-items: center;
+      gap: 14px;
+      font-size: 12px;
+      color: var(--text-secondary);
+      flex-wrap: wrap;
+    }
+
+    .legend-item {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .legend-dot {
+      width: 10px;
+      height: 10px;
+      border-radius: 99px;
+      display: inline-block;
+    }
+
+    .svg-wrap {
+      width: 100%;
+      overflow-x: auto;
+    }
+
+    .trust-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      margin-bottom: 18px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+    }
+
+    .trust-summary {
+      list-style: none;
+      cursor: pointer;
+      padding: 12px 18px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      background: var(--surface-subtle);
+      border-bottom: 1px solid transparent;
+      user-select: none;
+    }
+
+    .trust-card[open] .trust-summary {
+      border-bottom-color: var(--border);
+    }
+
+    .trust-summary::-webkit-details-marker { display: none; }
+
+    .trust-summary-left {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+    }
+
+    .trust-summary-right {
+      font-size: 12px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .trust-chevron {
+      transition: transform 0.15s ease;
+      color: var(--text-muted);
+    }
+
+    .trust-card[open] .trust-chevron {
+      transform: rotate(90deg);
+    }
+
+    .trust-body {
+      padding: 16px 18px;
+      display: grid;
+      grid-template-columns: 1.15fr 1fr;
+      gap: 20px;
+    }
+
+    @media (max-width: 980px) {
+      .trust-body { grid-template-columns: 1fr; }
+    }
+
+    .trust-col-title {
+      font-size: 12px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+    }
+
+    .cmd-box {
+      background: var(--code-bg);
+      color: var(--code-text);
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      padding: 12px 14px;
+      border-radius: 8px;
+      overflow-x: auto;
+      white-space: pre;
+      margin-bottom: 10px;
+      border: 1px solid var(--border-strong);
+    }
+
+    .copy-btn {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 5px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text-secondary);
+      cursor: pointer;
+    }
+
+    .copy-btn:hover {
+      color: var(--primary);
+      border-color: var(--primary);
+    }
+
+    .cmd-notes {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .cmd-notes li {
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      line-height: 1.45;
+    }
+
+    .cmd-notes strong { color: var(--text); font-weight: 600; }
+
+    .cmd-notes a {
+      color: var(--primary);
+      text-decoration: none;
+      font-weight: 500;
+    }
+
+    .cmd-notes a:hover { text-decoration: underline; }
+
+    .sibling-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .sibling-item {
+      padding: 8px 12px;
+      border-radius: 7px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      font-family: var(--font-mono);
+      font-size: 12px;
+    }
+
+    .sibling-item.highlight {
+      border-color: var(--primary);
+      background: var(--primary-soft);
+    }
+
+    .compare-card, .tree-card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      box-shadow: var(--shadow-sm);
+      overflow: hidden;
+      margin-bottom: 18px;
+    }
+
+    .tree-toolbar {
+      padding: 12px 16px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+      background: var(--surface);
+    }
+
+    .search-box {
+      position: relative;
+      flex: 1;
+      min-width: 240px;
+      max-width: 460px;
+    }
+
+    .search-input {
+      width: 100%;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+      padding: 7px 12px 7px 32px;
+      border-radius: 7px;
+      border: 1px solid var(--border-strong);
+      background: var(--surface);
+      color: var(--text);
+      outline: none;
+      transition: border-color 0.15s ease;
+    }
+
+    .search-input:focus { border-color: var(--primary); }
+
+    .search-icon {
+      position: absolute;
+      left: 10px;
+      top: 50%;
+      transform: translateY(-50%);
+      color: var(--text-muted);
+      pointer-events: none;
+    }
+
+    .toolbar-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .toggle-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 12.5px;
+      color: var(--text-secondary);
+      cursor: pointer;
+      user-select: none;
+      padding: 4px 8px;
+      border-radius: 6px;
+    }
+
+    .toggle-label:hover { background: var(--surface-subtle); }
+
+    .table-wrap { overflow-x: auto; }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 13px;
+      text-align: left;
+    }
+
+    th {
+      background: var(--surface-subtle);
+      color: var(--text-secondary);
+      font-weight: 600;
+      font-size: 11.5px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      padding: 10px 16px;
+      border-bottom: 1px solid var(--border);
+      cursor: pointer;
+      user-select: none;
+      white-space: nowrap;
+    }
+
+    th:hover { color: var(--text); }
+
+    th.num-col { width: 220px; }
+    th.ratio-col { width: 120px; }
+
+    td {
+      padding: 8px 16px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: middle;
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+
+    tr.tree-row:hover td, tr.compare-row:hover td {
+      background: var(--surface-hover);
+    }
+
+    tr.dir-row, tr.compare-row { cursor: pointer; }
+
+    .name-cell {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-family: var(--font-mono);
+      font-size: 12.5px;
+    }
+
+    .chevron {
+      display: inline-flex;
+      width: 16px;
+      height: 16px;
+      align-items: center;
+      justify-content: center;
+      color: var(--text-muted);
+      transition: transform 0.12s ease;
+      flex-shrink: 0;
+    }
+
+    .chevron.open { transform: rotate(90deg); }
+    .chevron.empty { visibility: hidden; }
+
+    .node-icon { width: 15px; height: 15px; flex-shrink: 0; }
+    .folder-icon { color: var(--primary); }
+    .file-icon { color: var(--text-muted); }
+
+    .dir-name { font-weight: 600; color: var(--text); }
+    .file-name { color: var(--text-secondary); }
+
+    .count-pill {
+      font-family: var(--font-sans);
+      font-size: 11px;
+      font-weight: 500;
+      padding: 1px 6px;
+      border-radius: 99px;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      margin-left: 4px;
+    }
+
+    .size-cell {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .mini-track {
+      width: 64px;
+      height: 6px;
+      background: var(--surface-subtle);
+      border-radius: 99px;
+      overflow: hidden;
+      flex-shrink: 0;
+    }
+
+    .mini-fill {
+      height: 100%;
+      border-radius: 99px;
+    }
+
+    .size-numbers {
+      font-family: var(--font-mono);
+      font-size: 12px;
+      color: var(--text);
+      font-weight: 500;
+    }
+
+    .size-sub {
+      font-family: var(--font-mono);
+      font-size: 11px;
+      color: var(--text-muted);
+    }
+
+    .empty-state {
+      padding: 56px 24px;
+      text-align: center;
+      max-width: 580px;
+      margin: 0 auto;
+    }
+
+    .empty-icon {
+      width: 44px;
+      height: 44px;
+      border-radius: 10px;
+      background: var(--surface-subtle);
+      color: var(--text-muted);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 14px;
+    }
+
+    .empty-title {
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+      margin-bottom: 6px;
+    }
+
+    .empty-desc {
+      font-size: 13.5px;
+      color: var(--text-secondary);
+      line-height: 1.6;
+    }
+
+    .sort-arrow {
+      font-size: 10px;
+      margin-left: 3px;
+      color: var(--primary);
+    }
+
+    .bid-link {
+      font-family: var(--font-mono);
+      font-size: 11.5px;
+      color: var(--primary);
+      text-decoration: none;
+    }
+    .bid-link:hover { text-decoration: underline; }
+
+    .trend-tick-link {
+      cursor: pointer;
+      text-decoration: none;
+    }
+    .trend-tick-link text {
+      fill: var(--primary);
+      transition: fill 0.12s ease;
+    }
+    .trend-tick-link:hover text {
+      text-decoration: underline;
+      font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <div class="app-shell">
+__SIDEBAR_ASIDE_HTML__
+
+    <div class="main-area">
+      <header class="topbar">
+        <div class="brand-group">
+__SIDEBAR_TOGGLE_BTN_HTML__
+          <div class="brand">
+            <h1>Distribution</h1>
+          </div>
+      <div class="repo-switcher" role="tablist" aria-label="Branch switcher">
+        <button id="branch-btn-compare" class="repo-btn active" onclick="selectBranch('compare')">
+          Compare All <span class="repo-sub">All Repos</span>
+        </button>
+        <button id="branch-btn-next" class="repo-btn" onclick="selectBranch('emu-main-next')">
+          emu-main-next <span class="repo-sub">QEMU-next</span>
+        </button>
+        <button id="branch-btn-dev" class="repo-btn" onclick="selectBranch('emu-main-dev')">
+          emu-main-dev <span class="repo-sub">QEMU-now</span>
+        </button>
+        <button id="branch-btn-studio" class="repo-btn" onclick="selectBranch('studio-main')">
+          studio-main <span class="repo-sub">Device Hub</span>
+        </button>
+      </div>
+    </div>
+    <div class="topbar-right">
+      <a id="build-badge" class="meta-pill" href="#" target="_blank" rel="noopener">Build</a>
+      <span id="updated-badge" class="meta-pill">Updated</span>
+      <button class="btn" onclick="refreshDashboardPage()" title="Reload latest dashboard from GCS (renews signed URL)">↻ Refresh</button>
+      <button class="btn" onclick="toggleTheme()" title="Toggle light/dark theme">Theme</button>
+    </div>
+  </header>
+
+  <nav id="platform-bar" class="platform-bar" aria-label="Platform and variant selector" style="display: none;">
+    <div id="platform-tabs" class="platform-tabs" role="tablist"></div>
+    <div id="variant-switcher" class="suite-switcher">
+      <span class="suite-label">Package Variant:</span>
+      <div id="variant-pills-container" class="suite-pills"></div>
+    </div>
+  </nav>
+
+  <main class="container">
+    <div id="compare-view">
+      <div class="section-header">
+        <div class="section-title-group">
+          <h2 class="section-title">Emulator Distribution Zip Sizes Across All Platforms</h2>
+          <span class="scope-badge">emu-main-next vs emu-main-dev</span>
+          <span class="scope-sub-badge">Click any platform row to inspect its zip file tree</span>
+        </div>
+      </div>
+
+      <section id="compare-cards" class="summary-strip"></section>
+
+      <section class="compare-card">
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Platform &amp; Variant</th>
+                <th>emu-main-dev (CMake)</th>
+                <th>emu-main-next (Bazel)</th>
+                <th>Delta (next vs dev)</th>
+                <th>Extracted Size (next / dev)</th>
+                <th>Files (next / dev)</th>
+              </tr>
+            </thead>
+            <tbody id="compare-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="chart-card">
+        <div class="chart-header">
+          <div class="chart-title">Historical Emulator SDK Zip Download Size Trend (Last 20 Green Builds)</div>
+          <div id="compare-chart-legend" class="chart-legend"></div>
+        </div>
+        <div id="compare-chart-wrap" class="svg-wrap"></div>
+      </section>
+
+      <div id="studio-compare-section" style="display: none; margin-top: 28px;">
+        <div class="section-header">
+          <div class="section-title-group">
+            <h2 class="section-title">Android Device Hub Pack Zip Sizes Across All Platforms</h2>
+            <span class="scope-badge">studio-main • device-hub_pack.zip</span>
+            <span class="scope-sub-badge">Click any platform row to inspect its zip file tree</span>
+          </div>
+        </div>
+
+        <section id="studio-compare-cards" class="summary-strip"></section>
+
+        <section class="compare-card">
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Platform</th>
+                  <th>studio-main (device-hub_pack.zip)</th>
+                  <th>Delta vs Prev Build</th>
+                  <th>Extracted Size</th>
+                  <th>Files</th>
+                </tr>
+              </thead>
+              <tbody id="studio-compare-tbody"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="chart-card">
+          <div class="chart-header">
+            <div class="chart-title">Historical Device Hub Pack Zip Download Size Trend (Last 20 Green Builds)</div>
+            <div id="studio-chart-legend" class="chart-legend"></div>
+          </div>
+          <div id="studio-chart-wrap" class="svg-wrap"></div>
+        </section>
+      </div>
+    </div>
+
+    <div id="branch-view" style="display: none;">
+      <div id="section-header" class="section-header">
+        <div class="section-title-group">
+          <h2 id="section-title" class="section-title">Distribution Zip</h2>
+          <a id="section-stage-badge" class="scope-badge" href="#" target="_blank" rel="noopener"></a>
+          <span id="section-summary-badge" class="scope-sub-badge"></span>
+        </div>
+      </div>
+
+      <section id="summary-section" class="summary-strip" aria-label="Distribution size totals">
+        <div class="metric-card">
+          <div class="metric-header">
+            <span class="metric-title">Zip Download Size</span>
+            <span id="tot-zip-bytes" class="metric-counts">0 B</span>
+          </div>
+          <div id="tot-zip-val" class="metric-value">0 MB</div>
+          <div id="tot-zip-sub" class="metric-sub"></div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-header">
+            <span class="metric-title">Extracted Disk Size</span>
+            <span id="tot-uncomp-bytes" class="metric-counts">0 B</span>
+          </div>
+          <div id="tot-uncomp-val" class="metric-value">0 MB</div>
+          <div id="tot-uncomp-sub" class="metric-sub"></div>
+        </div>
+
+        <div class="metric-card">
+          <div class="metric-header">
+            <span class="metric-title">Packaged Files &amp; Top Folder</span>
+            <span id="tot-files-count" class="metric-counts">0 files</span>
+          </div>
+          <div id="tot-top-dir" class="metric-value">—</div>
+          <div id="tot-top-dir-sub" class="metric-sub"></div>
+        </div>
+      </section>
+
+      <section id="trend-card" class="chart-card">
+        <div class="chart-header">
+          <div id="trend-title" class="chart-title">Historical Zip Size Trend</div>
+          <div id="trend-legend" class="chart-legend"></div>
+        </div>
+        <div id="trend-svg-wrap" class="svg-wrap"></div>
+      </section>
+
+      <details id="trust-card" class="trust-card">
+        <summary class="trust-summary">
+          <div class="trust-summary-left">
+            <svg class="trust-chevron" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5">
+              <polyline points="9 18 15 12 9 6"></polyline>
+            </svg>
+            <span>How this distribution zip was built &amp; all zip artifacts in this build</span>
+          </div>
+          <span class="trust-summary-right">Click to expand / collapse</span>
+        </summary>
+        <div class="trust-body">
+          <div>
+            <div class="trust-col-title">
+              <span>Build / Packaging Command</span>
+              <button id="copy-cmd-btn" class="copy-btn" onclick="copyCommand(event)">Copy command</button>
+            </div>
+            <pre id="trust-command" class="cmd-box"></pre>
+            <ul id="trust-notes" class="cmd-notes"></ul>
+          </div>
+          <div>
+            <div class="trust-col-title">
+              <span>All Zip Artifacts Published in This Build</span>
+            </div>
+            <ul id="trust-siblings" class="sibling-list"></ul>
+          </div>
+        </div>
+      </details>
+
+      <section class="tree-card">
+        <div id="tree-toolbar" class="tree-toolbar">
+          <div class="search-box">
+            <svg class="search-icon" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <circle cx="11" cy="11" r="8"></circle>
+              <line x1="21" y1="21" x2="16.65" y2="16.65"></line>
+            </svg>
+            <input id="path-filter" class="search-input" type="text" placeholder="Filter directories or files inside zip..." oninput="onFilterInput()" />
+          </div>
+          <div class="toolbar-actions">
+            <label class="toggle-label" title="Merge single-child folders into one path (e.g. a/b/c)">
+              <input id="compact-toggle" type="checkbox" checked onchange="onToggleCompact()" />
+              Compact folders
+            </label>
+            <button class="btn" onclick="expandAll()">Expand All</button>
+            <button class="btn" onclick="collapseAll()">Collapse All</button>
+          </div>
+        </div>
+
+        <div id="tree-content" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th onclick="setSort('name')">Directory / File <span id="sort-name" class="sort-arrow"></span></th>
+                <th class="num-col" onclick="setSort('comp')">Compressed Size <span id="sort-comp" class="sort-arrow"></span></th>
+                <th class="num-col" onclick="setSort('uncomp')">Uncompressed Size <span id="sort-uncomp" class="sort-arrow"></span></th>
+                <th class="ratio-col" onclick="setSort('ratio')">Ratio <span id="sort-ratio" class="sort-arrow"></span></th>
+              </tr>
+            </thead>
+            <tbody id="tree-tbody"></tbody>
+          </table>
+        </div>
+
+        <div id="empty-state" class="empty-state" style="display: none;">
+          <div class="empty-icon">
+            <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+              <rect x="2" y="3" width="20" height="14" rx="2" ry="2"></rect>
+              <line x1="8" y1="21" x2="16" y2="21"></line>
+              <line x1="12" y1="17" x2="12" y2="21"></line>
+            </svg>
+          </div>
+          <div id="empty-title" class="empty-title">Platform Not Built</div>
+          <p id="empty-desc" class="empty-desc"></p>
+        </div>
+      </section>
+    </div>
+  </main>
+    </div>
+  </div>
+
+  <script>
+    const DIST_DATA = __DIST_DATA_JSON__;
+
+    const state = {
+      branch: 'compare',
+      platform: 'linux_x64',
+      variantByPlat: { linux_x64: 'sdk' },
+      filter: '',
+      compact: true,
+      sortKey: 'comp',
+      sortDir: 'desc',
+      expanded: new Set(),
+      treeCache: new Map(),
+    };
+
+    function escHtml(s) {
+      return String(s ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+    }
+
+    function fmtNum(n) {
+      return Number(n || 0).toLocaleString('en-US');
+    }
+
+    function fmtBytes(b) {
+      if (b === null || b === undefined || isNaN(b)) return '—';
+      const abs = Math.abs(b);
+      if (abs >= 1e9) return (b / 1e9).toFixed(2) + ' GB';
+      if (abs >= 1e6) return (b / 1e6).toFixed(1) + ' MB';
+      if (abs >= 1e3) return (b / 1e3).toFixed(1) + ' KB';
+      return b + ' B';
+    }
+
+    function fmtMiB(b) {
+      if (!b) return '0 MiB';
+      return (b / (1024 * 1024)).toFixed(1) + ' MiB';
+    }
+
+    function fmtSignedDelta(diffBytes, baseBytes) {
+      if (diffBytes === null || diffBytes === undefined || !baseBytes) return '';
+      const sign = diffBytes > 0 ? '+' : '';
+      const pct = ((diffBytes / baseBytes) * 100).toFixed(1);
+      return `${sign}${fmtBytes(diffBytes)} (${sign}${pct}%)`;
+    }
+
+    function badgeClsForDelta(diffBytes) {
+      if (diffBytes === 0 || diffBytes === null || diffBytes === undefined) return 'badge-neutral';
+      return diffBytes < 0 ? 'badge-green' : 'badge-amber';
+    }
+
+    function getActiveVariant(platId) {
+      return state.variantByPlat[platId] || 'sdk';
+    }
+
+    function getVariantObj(branchKey, platId, variantKey) {
+      const bObj = DIST_DATA.branches[branchKey];
+      const pObj = bObj?.platforms?.[platId];
+      if (!pObj || pObj.status !== 'ready') return null;
+      const vObj = pObj.variants?.[variantKey]
+        || (variantKey === 'sdk' ? pObj.variants?.sdk : null);
+      return vObj && vObj.status === 'ready' ? vObj : null;
+    }
+
+    function getEffectiveVariant(platObj) {
+      const selectedVar = getActiveVariant(state.platform);
+      const hasSelectedVar = Boolean(
+        platObj?.variants && Object.prototype.hasOwnProperty.call(platObj.variants, selectedVar)
+      );
+      return hasSelectedVar ? selectedVar : 'sdk';
+    }
+
+    function buildTree(files, compact) {
+      const root = {
+        name: '',
+        path: '',
+        isDir: true,
+        children: new Map(),
+        fileCount: 0,
+        c: 0,
+        u: 0,
+      };
+
+      for (const f of files) {
+        const parts = f.p.split('/');
+        let cur = root;
+        cur.fileCount += 1;
+        cur.c += f.c;
+        cur.u += f.u;
+
+        let curPath = '';
+        for (let i = 0; i < parts.length; i++) {
+          const part = parts[i];
+          curPath = curPath ? (curPath + '/' + part) : part;
+          const isLast = (i === parts.length - 1);
+
+          if (isLast) {
+            cur.children.set(part, {
+              name: part,
+              path: curPath,
+              isDir: false,
+              children: null,
+              fileCount: 1,
+              c: f.c,
+              u: f.u,
+            });
+          } else {
+            let next = cur.children.get(part);
+            if (!next) {
+              next = {
+                name: part,
+                path: curPath,
+                isDir: true,
+                children: new Map(),
+                fileCount: 0,
+                c: 0,
+                u: 0,
+              };
+              cur.children.set(part, next);
+            }
+            next.fileCount += 1;
+            next.c += f.c;
+            next.u += f.u;
+            cur = next;
+          }
+        }
+      }
+
+      function compactNode(node, isTopLevelChild) {
+        if (!node.isDir) return node;
+        const compacted = new Map();
+        for (const [, child] of node.children.entries()) {
+          const cNode = compactNode(child, false);
+          compacted.set(cNode.name, cNode);
+        }
+        node.children = compacted;
+
+        if (compact && !isTopLevelChild && node.path !== '' && node.children.size === 1) {
+          const onlyChild = Array.from(node.children.values())[0];
+          if (onlyChild.isDir) {
+            onlyChild.name = node.name + '/' + onlyChild.name;
+            return onlyChild;
+          }
+        }
+        return node;
+      }
+
+      for (const [k, child] of Array.from(root.children.entries())) {
+        root.children.delete(k);
+        const cNode = compactNode(child, true);
+        root.children.set(cNode.name, cNode);
+      }
+      return root;
+    }
+
+    function resetDefaultExpansion(root) {
+      state.expanded.clear();
+      for (const topNode of root.children.values()) {
+        if (topNode.isDir) {
+          state.expanded.add(topNode.path);
+        }
+      }
+    }
+
+    function getTreeRoot(branchKey, platId, variantKey, files) {
+      const cacheKey = `${branchKey}:${platId}:${variantKey}:${state.compact}`;
+      if (!state.treeCache.has(cacheKey)) {
+        const root = buildTree(files, state.compact);
+        state.treeCache.set(cacheKey, root);
+        resetDefaultExpansion(root);
+      }
+      return state.treeCache.get(cacheKey);
+    }
+
+    function sortNodes(nodes) {
+      const dirMult = state.sortDir === 'asc' ? 1 : -1;
+      return nodes.sort((a, b) => {
+        if (a.isDir !== b.isDir) return a.isDir ? -1 : 1;
+        if (state.sortKey === 'name') {
+          return dirMult * a.name.localeCompare(b.name);
+        }
+        let va = 0, vb = 0;
+        if (state.sortKey === 'comp') {
+          va = a.c; vb = b.c;
+        } else if (state.sortKey === 'uncomp') {
+          va = a.u; vb = b.u;
+        } else if (state.sortKey === 'ratio') {
+          va = a.u > 0 ? a.c / a.u : 0;
+          vb = b.u > 0 ? b.c / b.u : 0;
+        }
+        if (va !== vb) return dirMult * (va - vb);
+        return a.name.localeCompare(b.name);
+      });
+    }
+
+    function nodeMatchesFilter(node, q) {
+      if (!q) return true;
+      if (node.path.toLowerCase().includes(q)) return true;
+      if (!node.isDir) return false;
+      for (const child of node.children.values()) {
+        if (nodeMatchesFilter(child, q)) return true;
+      }
+      return false;
+    }
+
+    function renderLineChartSvg(seriesList, height = 220) {
+      const validSeries = seriesList.filter(s => s.points && s.points.length > 0);
+      if (validSeries.length === 0) {
+        return `<div style="padding:24px;text-align:center;color:var(--text-muted);font-size:13px;">No historical points available.</div>`;
+      }
+
+      const width = 960;
+      const padL = 68, padR = 24, padT = 16, padB = 32;
+      const plotW = width - padL - padR;
+      const plotH = height - padT - padB;
+
+      let minVal = Infinity, maxVal = -Infinity, maxLen = 0;
+      for (const s of validSeries) {
+        if (s.points.length > maxLen) maxLen = s.points.length;
+        for (const p of s.points) {
+          if (p.size < minVal) minVal = p.size;
+          if (p.size > maxVal) maxVal = p.size;
+        }
+      }
+      if (minVal === maxVal) {
+        minVal = Math.max(0, minVal * 0.95);
+        maxVal = maxVal * 1.05 + 1;
+      } else {
+        const span = maxVal - minVal;
+        minVal = Math.max(0, minVal - span * 0.12);
+        maxVal = maxVal + span * 0.12;
+      }
+
+      const yTicks = 4;
+      let gridHtml = '';
+      for (let i = 0; i <= yTicks; i++) {
+        const frac = i / yTicks;
+        const val = maxVal - frac * (maxVal - minVal);
+        const y = padT + frac * plotH;
+        gridHtml += `
+          <line x1="${padL}" y1="${y.toFixed(1)}" x2="${width - padR}" y2="${y.toFixed(1)}" stroke="var(--border)" stroke-dasharray="3,3" />
+          <text x="${padL - 8}" y="${(y + 4).toFixed(1)}" text-anchor="end" font-family="var(--font-mono)" font-size="10.5" fill="var(--text-muted)">${(val / 1e6).toFixed(0)} MB</text>
+        `;
+      }
+
+      let pathsHtml = '';
+      let dotsHtml = '';
+
+      for (const s of validSeries) {
+        const pts = s.points;
+        const coords = pts.map((p, idx) => {
+          const x = pts.length === 1 ? padL + plotW / 2 : padL + (idx / (pts.length - 1)) * plotW;
+          const y = padT + ((maxVal - p.size) / (maxVal - minVal)) * plotH;
+          return { x, y, p };
+        });
+        const d = coords.map((c, idx) => `${idx === 0 ? 'M' : 'L'}${c.x.toFixed(1)},${c.y.toFixed(1)}`).join(' ');
+        pathsHtml += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round" />`;
+        for (const c of coords) {
+          const tip = `${s.label} • go/ab/${c.p.bid} • ${fmtBytes(c.p.size)} • ${(c.p.completed_at || '').slice(0, 10)}`;
+          dotsHtml += `<a href="http://go/ab/${escHtml(c.p.bid)}" target="_blank" rel="noopener"><circle cx="${c.x.toFixed(1)}" cy="${c.y.toFixed(1)}" r="3.5" fill="${s.color}" stroke="var(--surface)" stroke-width="1.5" style="cursor:pointer;"><title>${escHtml(tip)}</title></circle></a>`;
+        }
+      }
+
+      const longest = validSeries.reduce((a, b) => (a.points.length >= b.points.length ? a : b));
+      let xLabels = '';
+      if (longest.points.length > 0) {
+        const first = longest.points[0];
+        const mid = longest.points[Math.floor(longest.points.length / 2)];
+        const last = longest.points[longest.points.length - 1];
+        xLabels += `<a href="http://go/ab/${escHtml(first.bid)}" target="_blank" rel="noopener" class="trend-tick-link"><title>Open go/ab/${escHtml(first.bid)}</title><text x="${padL}" y="${height - 8}" text-anchor="start" font-family="var(--font-mono)" font-size="10.5">#${escHtml(first.bid)} (${escHtml((first.completed_at || '').slice(5, 10))})</text></a>`;
+        if (longest.points.length > 2) {
+          xLabels += `<a href="http://go/ab/${escHtml(mid.bid)}" target="_blank" rel="noopener" class="trend-tick-link"><title>Open go/ab/${escHtml(mid.bid)}</title><text x="${padL + plotW / 2}" y="${height - 8}" text-anchor="middle" font-family="var(--font-mono)" font-size="10.5">#${escHtml(mid.bid)}</text></a>`;
+        }
+        xLabels += `<a href="http://go/ab/${escHtml(last.bid)}" target="_blank" rel="noopener" class="trend-tick-link"><title>Open go/ab/${escHtml(last.bid)}</title><text x="${width - padR}" y="${height - 8}" text-anchor="end" font-family="var(--font-mono)" font-size="10.5">#${escHtml(last.bid)} (${escHtml((last.completed_at || '').slice(5, 10))})</text></a>`;
+      }
+
+      return `
+        <svg viewBox="0 0 ${width} ${height}" width="100%" height="${height}" role="img" aria-label="Historical zip size trend">
+          ${gridHtml}
+          ${pathsHtml}
+          ${dotsHtml}
+          ${xLabels}
+        </svg>
+      `;
+    }
+
+    function renderCompareView() {
+      document.getElementById('compare-view').style.display = 'block';
+      document.getElementById('branch-view').style.display = 'none';
+      document.getElementById('platform-bar').style.display = 'none';
+
+      const nextLinux = getVariantObj('emu-main-next', 'linux_x64', 'sdk');
+      const devLinux = getVariantObj('emu-main-dev', 'linux_x64', 'sdk');
+      const studioLinux = getVariantObj('studio-main', 'linux_x64', 'sdk');
+
+      const buildBadge = document.getElementById('build-badge');
+      const studioPart = studioLinux?.build_id ? ` • studio #${studioLinux.build_id}` : '';
+      buildBadge.textContent = `next #${nextLinux?.build_id || '—'} • dev #${devLinux?.build_id || '—'}${studioPart}`;
+      buildBadge.href = `https://android-build.corp.google.com/builds/branches/git_emu-main-next/grid`;
+
+      const rowsSpec = [
+        { platId: 'linux_x64', variant: 'sdk', label: 'Linux x64 (SDK Release)' },
+        { platId: 'linux_x64', variant: 'g3', label: 'Linux x64 (G3 Internal)' },
+        { platId: 'linux_aarch64', variant: 'sdk', label: 'Linux ARM64' },
+        { platId: 'mac_aarch64', variant: 'sdk', label: 'macOS ARM64 (Apple Silicon)' },
+        { platId: 'mac_x64', variant: 'sdk', label: 'macOS x64 (Intel)' },
+        { platId: 'windows_x64', variant: 'sdk', label: 'Windows x64' },
+      ];
+
+      const sharedPlats = [
+        { id: 'linux_x64', title: 'Linux x64 SDK Zip' },
+        { id: 'mac_aarch64', title: 'macOS ARM64 SDK Zip' },
+        { id: 'windows_x64', title: 'Windows x64 SDK Zip' },
+      ];
+
+      document.getElementById('compare-cards').innerHTML = sharedPlats.map(sp => {
+        const nObj = getVariantObj('emu-main-next', sp.id, 'sdk');
+        const dObj = getVariantObj('emu-main-dev', sp.id, 'sdk');
+        const nBytes = nObj?.zip_bytes || 0;
+        const dBytes = dObj?.zip_bytes || 0;
+        const diff = nBytes && dBytes ? (nBytes - dBytes) : null;
+        const deltaBadge = diff !== null
+          ? `<span class="badge ${badgeClsForDelta(diff)}">${escHtml(fmtSignedDelta(diff, dBytes))}</span>`
+          : '';
+        return `
+          <div class="metric-card" style="cursor:pointer;" data-jump-branch="emu-main-next" data-jump-platform="${escHtml(sp.id)}" data-jump-variant="sdk">
+            <div class="metric-header">
+              <span class="metric-title">${escHtml(sp.title)}</span>
+              <span class="metric-counts">next vs dev</span>
+            </div>
+            <div class="metric-value">
+              <span>${fmtBytes(nBytes)}</span>
+              <span style="font-size:14px;color:var(--text-muted);font-weight:500;">vs ${fmtBytes(dBytes)}</span>
+            </div>
+            <div class="metric-sub">
+              ${deltaBadge}
+              <span>Extracted: ${fmtBytes(nObj?.uncompressed_sum)} vs ${fmtBytes(dObj?.uncompressed_sum)}</span>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+      document.getElementById('compare-tbody').innerHTML = rowsSpec.map(r => {
+        const dObj = getVariantObj('emu-main-dev', r.platId, r.variant);
+        const nObj = getVariantObj('emu-main-next', r.platId, r.variant);
+        const targetBranch = nObj ? 'emu-main-next' : 'emu-main-dev';
+
+        const dHtml = dObj
+          ? `<div><strong style="font-family:var(--font-mono);">${fmtBytes(dObj.zip_bytes)}</strong> <span class="size-sub">(${fmtMiB(dObj.zip_bytes)})</span></div>
+             <div><a class="bid-link" href="http://go/ab/${escHtml(dObj.build_id)}" target="_blank" rel="noopener">#${escHtml(dObj.build_id)}</a></div>`
+          : `<span class="badge badge-neutral">Not Built</span>`;
+
+        const nHtml = nObj
+          ? `<div><strong style="font-family:var(--font-mono);">${fmtBytes(nObj.zip_bytes)}</strong> <span class="size-sub">(${fmtMiB(nObj.zip_bytes)})</span></div>
+             <div><a class="bid-link" href="http://go/ab/${escHtml(nObj.build_id)}" target="_blank" rel="noopener">#${escHtml(nObj.build_id)}</a></div>`
+          : `<span class="badge badge-neutral">Not Built</span>`;
+
+        let deltaHtml = '<span class="size-sub">—</span>';
+        if (nObj && dObj) {
+          const diff = nObj.zip_bytes - dObj.zip_bytes;
+          deltaHtml = `<span class="badge ${badgeClsForDelta(diff)}">${escHtml(fmtSignedDelta(diff, dObj.zip_bytes))}</span>`;
+        }
+
+        const uncompHtml = `${nObj ? fmtBytes(nObj.uncompressed_sum) : '—'} / ${dObj ? fmtBytes(dObj.uncompressed_sum) : '—'}`;
+        const filesHtml = `${nObj ? fmtNum(nObj.file_count) : '—'} / ${dObj ? fmtNum(dObj.file_count) : '—'}`;
+
+        return `
+          <tr class="compare-row" data-jump-branch="${escHtml(targetBranch)}" data-jump-platform="${escHtml(r.platId)}" data-jump-variant="${escHtml(r.variant)}">
+            <td><span class="dir-name" style="font-family:var(--font-mono);font-size:12.5px;">${escHtml(r.label)}</span></td>
+            <td>${dHtml}</td>
+            <td>${nHtml}</td>
+            <td>${deltaHtml}</td>
+            <td style="font-family:var(--font-mono);font-size:12px;">${escHtml(uncompHtml)}</td>
+            <td style="font-family:var(--font-mono);font-size:12px;">${escHtml(filesHtml)}</td>
+          </tr>
+        `;
+      }).join('');
+
+      const chartSeries = [
+        { label: 'next Linux x64', color: '#1a73e8', points: getVariantObj('emu-main-next', 'linux_x64', 'sdk')?.history || [] },
+        { label: 'dev Linux x64', color: '#93c5fd', points: getVariantObj('emu-main-dev', 'linux_x64', 'sdk')?.history || [] },
+        { label: 'next macOS ARM64', color: '#15803d', points: getVariantObj('emu-main-next', 'mac_aarch64', 'sdk')?.history || [] },
+        { label: 'dev macOS ARM64', color: '#86efac', points: getVariantObj('emu-main-dev', 'mac_aarch64', 'sdk')?.history || [] },
+        { label: 'next Windows x64', color: '#7c3aed', points: getVariantObj('emu-main-next', 'windows_x64', 'sdk')?.history || [] },
+        { label: 'dev Windows x64', color: '#c4b5fd', points: getVariantObj('emu-main-dev', 'windows_x64', 'sdk')?.history || [] },
+      ];
+
+      document.getElementById('compare-chart-legend').innerHTML = chartSeries
+        .filter(s => s.points.length > 0)
+        .map(s => `<span class="legend-item"><span class="legend-dot" style="background:${s.color};"></span>${escHtml(s.label)}</span>`)
+        .join('');
+      document.getElementById('compare-chart-wrap').innerHTML = renderLineChartSvg(chartSeries, 240);
+
+      const studioBranch = DIST_DATA.branches?.['studio-main'];
+      const studioSection = document.getElementById('studio-compare-section');
+      if (studioBranch && studioSection) {
+        studioSection.style.display = 'block';
+
+        const studioCardsPlats = [
+          { id: 'linux_x64', title: 'Linux x64 Device Hub Pack' },
+          { id: 'mac_aarch64', title: 'macOS ARM64 Device Hub Pack' },
+          { id: 'windows_x64', title: 'Windows x64 Device Hub Pack' },
+        ];
+        document.getElementById('studio-compare-cards').innerHTML = studioCardsPlats.map(sp => {
+          const sObj = getVariantObj('studio-main', sp.id, 'sdk');
+          const sBytes = sObj?.zip_bytes || 0;
+          const prevBytes = sObj?.prev_zip_bytes || 0;
+          const diff = sBytes && prevBytes ? (sBytes - prevBytes) : null;
+          const deltaBadge = diff !== null
+            ? `<span class="badge ${badgeClsForDelta(diff)}">${escHtml(fmtSignedDelta(diff, prevBytes))} vs prev</span>`
+            : `<span class="badge badge-neutral">0.0% vs prev</span>`;
+          return `
+            <div class="metric-card" style="cursor:pointer;" data-jump-branch="studio-main" data-jump-platform="${escHtml(sp.id)}" data-jump-variant="sdk">
+              <div class="metric-header">
+                <span class="metric-title">${escHtml(sp.title)}</span>
+                <a class="bid-link" href="http://go/ab/${escHtml(sObj?.build_id || '')}" target="_blank" rel="noopener">go/ab #${escHtml(sObj?.build_id || '—')}</a>
+              </div>
+              <div class="metric-value">
+                <span>${sBytes ? fmtBytes(sBytes) : '—'}</span>
+                <span style="font-size:13px;color:var(--text-muted);font-weight:500;">(${sBytes ? fmtMiB(sBytes) : '—'})</span>
+              </div>
+              <div class="metric-sub">
+                ${deltaBadge}
+                <span>Extracted: ${fmtBytes(sObj?.uncompressed_sum)} • ${fmtNum(sObj?.file_count || 0)} files</span>
+              </div>
+            </div>
+          `;
+        }).join('');
+
+        const studioRows = [
+          { platId: 'linux_x64', label: 'Linux x64' },
+          { platId: 'linux_aarch64', label: 'Linux ARM64' },
+          { platId: 'mac_aarch64', label: 'macOS ARM64 (Apple Silicon)' },
+          { platId: 'mac_x64', label: 'macOS x64 (Intel)' },
+          { platId: 'windows_x64', label: 'Windows x64' },
+        ];
+        document.getElementById('studio-compare-tbody').innerHTML = studioRows.map(r => {
+          const sObj = getVariantObj('studio-main', r.platId, 'sdk');
+          const sHtml = sObj
+            ? `<div><strong style="font-family:var(--font-mono);">${fmtBytes(sObj.zip_bytes)}</strong> <span class="size-sub">(${fmtMiB(sObj.zip_bytes)})</span></div>
+               <div><a class="bid-link" href="http://go/ab/${escHtml(sObj.build_id)}" target="_blank" rel="noopener">#${escHtml(sObj.build_id)} (${escHtml(sObj.target)})</a></div>`
+            : `<span class="badge badge-neutral">Not Built</span>`;
+
+          let deltaHtml = '<span class="size-sub">—</span>';
+          if (sObj && sObj.prev_zip_bytes) {
+            const diff = sObj.zip_bytes - sObj.prev_zip_bytes;
+            deltaHtml = `<span class="badge ${badgeClsForDelta(diff)}">${escHtml(fmtSignedDelta(diff, sObj.prev_zip_bytes))}</span>`;
+          }
+          return `
+            <tr class="compare-row" data-jump-branch="studio-main" data-jump-platform="${escHtml(r.platId)}" data-jump-variant="sdk">
+              <td><span class="dir-name" style="font-family:var(--font-mono);font-size:12.5px;">${escHtml(r.label)}</span></td>
+              <td>${sHtml}</td>
+              <td>${deltaHtml}</td>
+              <td style="font-family:var(--font-mono);font-size:12px;">${sObj ? fmtBytes(sObj.uncompressed_sum) : '—'}</td>
+              <td style="font-family:var(--font-mono);font-size:12px;">${sObj ? fmtNum(sObj.file_count) : '—'}</td>
+            </tr>
+          `;
+        }).join('');
+
+        const studioSeries = [
+          { label: 'Linux x64', color: '#1a73e8', points: getVariantObj('studio-main', 'linux_x64', 'sdk')?.history || [] },
+          { label: 'Linux ARM64', color: '#0ea5e9', points: getVariantObj('studio-main', 'linux_aarch64', 'sdk')?.history || [] },
+          { label: 'macOS ARM64', color: '#15803d', points: getVariantObj('studio-main', 'mac_aarch64', 'sdk')?.history || [] },
+          { label: 'macOS x64', color: '#86efac', points: getVariantObj('studio-main', 'mac_x64', 'sdk')?.history || [] },
+          { label: 'Windows x64', color: '#7c3aed', points: getVariantObj('studio-main', 'windows_x64', 'sdk')?.history || [] },
+        ];
+        document.getElementById('studio-chart-legend').innerHTML = studioSeries
+          .filter(s => s.points.length > 0)
+          .map(s => `<span class="legend-item"><span class="legend-dot" style="background:${s.color};"></span>${escHtml(s.label)}</span>`)
+          .join('');
+        document.getElementById('studio-chart-wrap').innerHTML = renderLineChartSvg(studioSeries, 220);
+      } else if (studioSection) {
+        studioSection.style.display = 'none';
+      }
+    }
+
+    function renderSizeCell(bytes, totalBytes, showBar, barColor) {
+      const pct = totalBytes > 0 ? (bytes / totalBytes) * 100 : 0;
+      const barHtml = showBar
+        ? `<div class="mini-track"><div class="mini-fill" style="width:${Math.min(100, pct).toFixed(1)}%; background:${barColor};"></div></div>`
+        : '';
+      return `
+        <div class="size-cell">
+          <span class="badge badge-blue">${pct.toFixed(1)}%</span>
+          ${barHtml}
+          <span class="size-numbers">${fmtBytes(bytes)}</span>
+        </div>
+      `;
+    }
+
+    function renderBranchView() {
+      document.getElementById('compare-view').style.display = 'none';
+      document.getElementById('branch-view').style.display = 'block';
+      document.getElementById('platform-bar').style.display = 'flex';
+
+      const branchObj = DIST_DATA.branches[state.branch];
+      const otherBranchKey = state.branch === 'emu-main-next'
+        ? 'emu-main-dev'
+        : (state.branch === 'emu-main-dev' ? 'emu-main-next' : null);
+
+      const tabsHtml = DIST_DATA.platforms_order.map(p => {
+        const pObj = branchObj?.platforms?.[p.id];
+        const isActive = state.platform === p.id;
+        let pillText = 'Not Built';
+        if (pObj && pObj.status === 'ready') {
+          const vKey = getActiveVariant(p.id);
+          const vObj = pObj.variants?.[vKey] || pObj.variants?.sdk;
+          if (vObj && vObj.status === 'ready') {
+            pillText = fmtBytes(vObj.zip_bytes);
+          }
+        }
+        return `
+          <button class="platform-tab ${isActive ? 'active' : ''}" data-select-platform="${escHtml(p.id)}">
+            ${escHtml(p.label)} <span class="tab-pill">${escHtml(pillText)}</span>
+          </button>
+        `;
+      }).join('');
+      document.getElementById('platform-tabs').innerHTML = tabsHtml;
+
+      const platObj = branchObj?.platforms?.[state.platform];
+      const varSwitcher = document.getElementById('variant-switcher');
+      const varPills = document.getElementById('variant-pills-container');
+      if (platObj && platObj.status === 'ready' && platObj.variants && Object.keys(platObj.variants).length > 1) {
+        varSwitcher.classList.add('visible');
+        const activeVar = getActiveVariant(state.platform);
+        varPills.innerHTML = Object.entries(platObj.variants).map(([vKey, vObj]) => {
+          const isAct = vKey === activeVar;
+          const pillHtml = vObj.pill ? `<span class="suite-pill-count">${escHtml(vObj.pill)}</span>` : '';
+          return `
+            <button class="suite-btn ${isAct ? 'active' : ''}" data-select-variant="${escHtml(vKey)}">
+              ${escHtml(vObj.label)} ${pillHtml}
+            </button>
+          `;
+        }).join('');
+      } else {
+        varSwitcher.classList.remove('visible');
+        varPills.innerHTML = '';
+      }
+
+      const showEmpty = (title, desc) => {
+        document.getElementById('section-header').style.display = 'none';
+        document.getElementById('summary-section').style.display = 'none';
+        document.getElementById('trend-card').style.display = 'none';
+        document.getElementById('trust-card').style.display = 'none';
+        document.getElementById('tree-toolbar').style.display = 'none';
+        document.getElementById('tree-content').style.display = 'none';
+        const emptyEl = document.getElementById('empty-state');
+        emptyEl.style.display = 'block';
+        document.getElementById('empty-title').textContent = title;
+        document.getElementById('empty-desc').textContent = desc;
+      };
+
+      if (!platObj || platObj.status !== 'ready') {
+        showEmpty(platObj?.title || 'Platform Not Available', platObj?.message || '');
+        return;
+      }
+
+      const activeVar = getEffectiveVariant(platObj);
+      const rawVObj = platObj.variants?.[activeVar] || null;
+      if (!rawVObj || rawVObj.status !== 'ready') {
+        const buildBadge = document.getElementById('build-badge');
+        buildBadge.textContent = 'Pending';
+        buildBadge.href = '#';
+        showEmpty(
+          rawVObj?.title || `${rawVObj?.label || activeVar} Variant Pending`,
+          rawVObj?.message || `No green build available for '${activeVar}' on ${state.branch}.`,
+        );
+        return;
+      }
+      const vObj = rawVObj;
+      const otherVObj = otherBranchKey ? getVariantObj(otherBranchKey, state.platform, activeVar) : null;
+
+      document.getElementById('section-header').style.display = 'flex';
+      document.getElementById('summary-section').style.display = 'grid';
+      document.getElementById('trend-card').style.display = 'block';
+      document.getElementById('trust-card').style.display = 'block';
+      document.getElementById('tree-toolbar').style.display = 'flex';
+      document.getElementById('tree-content').style.display = 'block';
+      document.getElementById('empty-state').style.display = 'none';
+
+      const buildBadge = document.getElementById('build-badge');
+      buildBadge.textContent = `go/ab #${vObj.build_id}`;
+      buildBadge.href = `http://go/ab/${vObj.build_id}`;
+
+      document.getElementById('section-title').textContent = vObj.trust?.heading || vObj.zip_name;
+      const stageBadge = document.getElementById('section-stage-badge');
+      stageBadge.textContent = vObj.trust?.stage_badge || '';
+      stageBadge.href = vObj.trust?.artifact_url || '#';
+      document.getElementById('section-summary-badge').textContent = `${branchObj.ab_branch} • ${vObj.target}`;
+
+      document.getElementById('tot-zip-bytes').textContent = `${fmtNum(vObj.zip_bytes)} bytes (${fmtMiB(vObj.zip_bytes)})`;
+      document.getElementById('tot-zip-val').textContent = fmtBytes(vObj.zip_bytes);
+
+      const zipSubParts = [];
+      if (vObj.prev_zip_bytes) {
+        const diffPrev = vObj.zip_bytes - vObj.prev_zip_bytes;
+        zipSubParts.push(`<span class="badge ${badgeClsForDelta(diffPrev)}">${escHtml(fmtSignedDelta(diffPrev, vObj.prev_zip_bytes))} vs prev build</span>`);
+      }
+      if (otherVObj && otherVObj.zip_bytes) {
+        const diffOther = vObj.zip_bytes - otherVObj.zip_bytes;
+        zipSubParts.push(`<span class="badge ${badgeClsForDelta(diffOther)}">${escHtml(fmtSignedDelta(diffOther, otherVObj.zip_bytes))} vs ${otherBranchKey}</span>`);
+      }
+      document.getElementById('tot-zip-sub').innerHTML = zipSubParts.join(' ');
+
+      const ratioPct = vObj.uncompressed_sum > 0 ? ((vObj.compressed_sum / vObj.uncompressed_sum) * 100).toFixed(1) : '0.0';
+      document.getElementById('tot-uncomp-bytes').textContent = `${fmtNum(vObj.uncompressed_sum)} bytes`;
+      document.getElementById('tot-uncomp-val').textContent = fmtBytes(vObj.uncompressed_sum);
+      document.getElementById('tot-uncomp-sub').innerHTML = `<span class="badge badge-neutral">${ratioPct}% compressed/extracted ratio</span>`;
+
+      const root = getTreeRoot(state.branch, state.platform, activeVar, vObj.files || []);
+      let topFolder = null;
+      const emuDir = root.children.get('emulator') || root;
+      for (const child of emuDir.children.values()) {
+        if (child.isDir && (!topFolder || child.c > topFolder.c)) topFolder = child;
+      }
+      if (!topFolder) {
+        for (const child of emuDir.children.values()) {
+          if (!topFolder || child.c > topFolder.c) topFolder = child;
+        }
+      }
+
+      document.getElementById('tot-files-count').textContent = `${fmtNum(vObj.file_count)} files in archive`;
+      if (topFolder) {
+        const topPct = vObj.compressed_sum > 0 ? ((topFolder.c / vObj.compressed_sum) * 100).toFixed(1) : '0.0';
+        document.getElementById('tot-top-dir').textContent = topFolder.path;
+        document.getElementById('tot-top-dir-sub').innerHTML = `<span class="badge badge-blue">${topPct}% of zip</span> <span>${fmtBytes(topFolder.c)} compressed (${fmtBytes(topFolder.u)} extracted)</span>`;
+      } else {
+        document.getElementById('tot-top-dir').textContent = '—';
+        document.getElementById('tot-top-dir-sub').textContent = '';
+      }
+
+      const platLabel = DIST_DATA.platforms_order.find(p => p.id === state.platform)?.label || state.platform;
+      document.getElementById('trend-title').textContent = `Historical ${platLabel} (${vObj.label}) Zip Size Trend`;
+      const trendColor = state.branch === 'emu-main-next'
+        ? '#1a73e8'
+        : (state.branch === 'studio-main' ? '#15803d' : '#7c3aed');
+      const trendSeries = [
+        {
+          label: `${state.branch} (${vObj.target})`,
+          color: trendColor,
+          points: vObj.history || [],
+        },
+      ];
+      if (otherVObj && otherVObj.history && otherVObj.history.length > 0) {
+        trendSeries.push({
+          label: `${otherBranchKey} (${otherVObj.target})`,
+          color: state.branch === 'emu-main-next' ? '#a78bfa' : '#60a5fa',
+          points: otherVObj.history,
+        });
+      }
+      document.getElementById('trend-legend').innerHTML = trendSeries.map(s => `
+        <span class="legend-item"><span class="legend-dot" style="background:${s.color};"></span>${escHtml(s.label)}</span>
+      `).join('');
+      document.getElementById('trend-svg-wrap').innerHTML = renderLineChartSvg(trendSeries, 210);
+
+      document.getElementById('trust-command').textContent = vObj.trust?.command || '';
+      document.getElementById('trust-notes').innerHTML = (vObj.trust?.notes || []).map(n => {
+        const linkHtml = n.url ? ` <a href="${escHtml(n.url)}" target="_blank" rel="noopener">View source ↗</a>` : '';
+        return `<li><strong>${escHtml(n.label)}:</strong> ${escHtml(n.text)}${linkHtml}</li>`;
+      }).join('');
+      document.getElementById('trust-siblings').innerHTML = (vObj.sibling_zips || []).map(z => {
+        const isCurrent = z.name === vObj.zip_name || (vObj.outer_zip && z.name === vObj.outer_zip);
+        const suffix = z.name === vObj.zip_name
+          ? ' (selected)'
+          : (vObj.outer_zip && z.name === vObj.outer_zip ? ` (contains ${vObj.zip_name})` : '');
+        return `
+          <li class="sibling-item ${isCurrent ? 'highlight' : ''}">
+            <span>${escHtml(z.name)}${escHtml(suffix)}</span>
+            <strong>${fmtBytes(z.size)}</strong>
+          </li>
+        `;
+      }).join('');
+
+      for (const k of ['name', 'comp', 'uncomp', 'ratio']) {
+        const el = document.getElementById(`sort-${k}`);
+        el.textContent = state.sortKey === k ? (state.sortDir === 'asc' ? '▲' : '▼') : '';
+      }
+
+      const q = state.filter.trim().toLowerCase();
+      const rows = [];
+      function walk(node, depth) {
+        const children = sortNodes(Array.from(node.children.values()));
+        for (const child of children) {
+          if (q && !nodeMatchesFilter(child, q)) continue;
+          const isOpen = q ? true : state.expanded.has(child.path);
+          rows.push({ node: child, depth, isOpen });
+          if (child.isDir && isOpen) walk(child, depth + 1);
+        }
+      }
+      walk(root, 0);
+
+      const folderSvg = `<svg class="node-icon folder-icon" viewBox="0 0 24 24" fill="currentColor"><path d="M10 4H4c-1.1 0-2 .9-2 2v12c0 1.1.9 2 2 2h16c1.1 0 2-.9 2-2V8c0-1.1-.9-2-2-2h-8l-2-2z"/></svg>`;
+      const fileSvg = `<svg class="node-icon file-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>`;
+      const chevronSvg = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>`;
+
+      document.getElementById('tree-tbody').innerHTML = rows.map(({ node, depth, isOpen }) => {
+        const indentPx = depth * 20;
+        const rowCls = node.isDir ? 'tree-row dir-row' : 'tree-row';
+        const clickAttr = node.isDir ? `data-toggle-dir="${escHtml(node.path)}"` : '';
+        const chevronCls = node.isDir ? (isOpen ? 'chevron open' : 'chevron') : 'chevron empty';
+        const iconHtml = node.isDir ? folderSvg : fileSvg;
+        const nameCls = node.isDir ? 'dir-name' : 'file-name';
+        const countBadge = node.isDir ? `<span class="count-pill">${fmtNum(node.fileCount)}</span>` : '';
+        const nodeRatio = node.u > 0 ? ((node.c / node.u) * 100).toFixed(1) + '%' : '—';
+
+        return `
+          <tr class="${rowCls}" ${clickAttr}>
+            <td>
+              <div class="name-cell" style="padding-left: ${indentPx}px;" title="${escHtml(node.path)}">
+                <span class="${chevronCls}">${chevronSvg}</span>
+                ${iconHtml}
+                <span class="${nameCls}">${escHtml(node.name)}</span>
+                ${countBadge}
+              </div>
+            </td>
+            <td>${renderSizeCell(node.c, vObj.compressed_sum, true, 'var(--primary)')}</td>
+            <td>${renderSizeCell(node.u, vObj.uncompressed_sum, false, 'var(--accent-purple)')}</td>
+            <td style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary);">${nodeRatio}</td>
+          </tr>
+        `;
+      }).join('') || `
+        <tr>
+          <td colspan="4" style="text-align:center;padding:32px;color:var(--text-muted);">
+            No files match filter "${escHtml(state.filter)}"
+          </td>
+        </tr>
+      `;
+    }
+
+    function render() {
+      document.getElementById('branch-btn-compare').classList.toggle('active', state.branch === 'compare');
+      document.getElementById('branch-btn-next').classList.toggle('active', state.branch === 'emu-main-next');
+      document.getElementById('branch-btn-dev').classList.toggle('active', state.branch === 'emu-main-dev');
+      const studioBtn = document.getElementById('branch-btn-studio');
+      if (studioBtn) studioBtn.classList.toggle('active', state.branch === 'studio-main');
+
+      document.getElementById('updated-badge').textContent =
+        (DIST_DATA.generated_at || '').replace('T', ' ').replace('Z', ' UTC');
+
+      if (state.branch === 'compare') {
+        renderCompareView();
+      } else {
+        renderBranchView();
+      }
+    }
+
+    function jumpToPlatform(branchKey, platId, variantKey) {
+      state.branch = branchKey;
+      state.platform = platId;
+      state.variantByPlat[platId] = variantKey;
+      syncHash();
+      render();
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+
+    function selectBranch(b) {
+      state.branch = b;
+      syncHash();
+      render();
+    }
+
+    function selectPlatform(p) {
+      state.platform = p;
+      syncHash();
+      render();
+    }
+
+    function selectVariant(v) {
+      state.variantByPlat[state.platform] = v;
+      syncHash();
+      render();
+    }
+
+    function toggleDir(path) {
+      if (state.expanded.has(path)) {
+        state.expanded.delete(path);
+      } else {
+        state.expanded.add(path);
+      }
+      render();
+    }
+
+    function expandAll() {
+      const platObj = DIST_DATA.branches[state.branch]?.platforms?.[state.platform];
+      const activeVar = getEffectiveVariant(platObj);
+      const vObj = getVariantObj(state.branch, state.platform, activeVar);
+      if (!vObj) return;
+      const root = getTreeRoot(state.branch, state.platform, activeVar, vObj.files || []);
+      function addAll(n) {
+        if (n.isDir) {
+          if (n.path) state.expanded.add(n.path);
+          for (const c of n.children.values()) addAll(c);
+        }
+      }
+      addAll(root);
+      render();
+    }
+
+    function collapseAll() {
+      state.expanded.clear();
+      render();
+    }
+
+    function onFilterInput() {
+      state.filter = document.getElementById('path-filter').value;
+      render();
+    }
+
+    function onToggleCompact() {
+      state.compact = document.getElementById('compact-toggle').checked;
+      render();
+    }
+
+    function setSort(key) {
+      if (state.sortKey === key) {
+        state.sortDir = state.sortDir === 'asc' ? 'desc' : 'asc';
+      } else {
+        state.sortKey = key;
+        state.sortDir = key === 'name' ? 'asc' : 'desc';
+      }
+      render();
+    }
+
+    function copyCommand(e) {
+      e.preventDefault();
+      e.stopPropagation();
+      const cmdText = document.getElementById('trust-command').textContent;
+      if (!cmdText) return;
+      navigator.clipboard.writeText(cmdText).then(() => {
+        const btn = document.getElementById('copy-cmd-btn');
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => { btn.textContent = old; }, 1400);
+      });
+    }
+
+    function syncHash() {
+      const params = new URLSearchParams();
+      params.set('branch', state.branch);
+      if (state.branch !== 'compare') {
+        params.set('platform', state.platform);
+        params.set('variant', getActiveVariant(state.platform));
+      }
+      history.replaceState(null, '', '#' + params.toString());
+    }
+
+    function readHash() {
+      const raw = window.location.hash.replace(/^#/, '');
+      if (!raw) return;
+      const params = new URLSearchParams(raw);
+      const b = params.get('branch');
+      if (b === 'compare' || b === 'emu-main-next' || b === 'emu-main-dev' || b === 'studio-main') state.branch = b;
+      const p = params.get('platform');
+      if (DIST_DATA.platforms_order.some(x => x.id === p)) state.platform = p;
+      const v = params.get('variant');
+      if (v === 'sdk' || v === 'g3') state.variantByPlat[state.platform] = v;
+    }
+
+__SIDEBAR_JS__
+
+    function toggleTheme() {
+      const cur = document.documentElement.getAttribute('data-theme');
+      const next = cur === 'dark' ? 'light' : 'dark';
+      document.documentElement.setAttribute('data-theme', next);
+      localStorage.setItem('aemu-dist-theme', next);
+    }
+
+    (function init() {
+      const savedTheme = localStorage.getItem('aemu-dist-theme');
+      if (savedTheme === 'dark' || (!savedTheme && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+      initSidebar(DIST_DATA.nav_pages, DIST_DATA.current_page || 'distribution');
+      readHash();
+      document.addEventListener('click', (event) => {
+        if (event.target.closest('a')) return;
+        const dirRow = event.target.closest('[data-toggle-dir]');
+        if (dirRow) {
+          toggleDir(dirRow.dataset.toggleDir);
+          return;
+        }
+        const jumpEl = event.target.closest('[data-jump-branch]');
+        if (jumpEl) {
+          jumpToPlatform(
+            jumpEl.dataset.jumpBranch,
+            jumpEl.dataset.jumpPlatform,
+            jumpEl.dataset.jumpVariant,
+          );
+          return;
+        }
+        const platBtn = event.target.closest('[data-select-platform]');
+        if (platBtn) {
+          selectPlatform(platBtn.dataset.selectPlatform);
+          return;
+        }
+        const varBtn = event.target.closest('[data-select-variant]');
+        if (varBtn) {
+          selectVariant(varBtn.dataset.selectVariant);
+        }
+      });
+      window.addEventListener('hashchange', () => {
+        readHash();
+        render();
+      });
+      render();
+    })();
+  </script>
+</body>
+</html>

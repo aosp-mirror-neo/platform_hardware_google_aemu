@@ -18,11 +18,14 @@ import logging
 from pathlib import Path
 from typing import Optional
 
-from core.errors import ExecutionError
+from core.actor_policy import ActorPolicy
+from core.errors import EmuCliError, ExecutionError
+from core.git import GitService
+from core.process import ProcessRunner
 from lib.agent_dispatcher import AgentDispatcher
 from lib.bazel import BazelRunner
 from lib.compiler_oracle import CompilerOracle
-from lib.git_transaction import GitTransactionContext, resolve_git_repo_for_target
+from lib.git_transaction import GitTransactionContext
 from lib.refactoring.base_engine import BaseRefactoringEngine
 import lib.tidy_engine
 from lib.tidy_engine import RefactoringConfig, finalize_transaction
@@ -82,6 +85,10 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
         upload: bool = False,
         *,
         config: Optional[RefactoringConfig] = None,
+        git_service: Optional[GitService] = None,
+        process_runner: Optional[ProcessRunner] = None,
+        actor_policy: Optional[ActorPolicy] = None,
+        repo_dir: Optional[Path | str] = None,
     ) -> bool:
         """Executes Level 1 remediation loop."""
         cfg = config or (target if isinstance(target, RefactoringConfig) else None)
@@ -157,8 +164,16 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
             str(yaml_file), cwd=self.source_path, max_level=1, checks=checks
         )
         logger.info("Applied %d textual replacements.", applied)
-        repo_dir = self.resolve_repo_dir(target)
-        self.format_code(repo_dir)
+        target_repo_dir = (
+            Path(repo_dir)
+            if repo_dir is not None
+            else self.resolve_repo_dir(
+                target,
+                git_service=git_service,
+                process_runner=process_runner,
+            )
+        )
+        self.format_code(target_repo_dir)
 
         self.commit_verified_step(
             tx,
@@ -181,7 +196,7 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
                 title=f"Fix Level 1 Compilation for {target}",
                 model=model,
             )
-            self.format_code(repo_dir)
+            self.format_code(target_repo_dir)
             self.verify_compilation_or_rollback(
                 tx,
                 [target],
@@ -210,7 +225,7 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
                     title=f"Fix Level 1 Unit Tests for {target}",
                     model=model,
                 )
-                self.format_code(repo_dir)
+                self.format_code(target_repo_dir)
                 self.verify_test_gate_or_rollback(
                     tx,
                     test_target,
@@ -242,7 +257,7 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
                     title=f"Fix L1 Diagnostic: {diag.name}",
                     model=model,
                 )
-                self.format_code(repo_dir)
+                self.format_code(target_repo_dir)
                 self.verify_compilation_or_rollback(
                     tx,
                     [target],
@@ -257,7 +272,21 @@ class Level1RefactoringEngine(BaseRefactoringEngine):
         logger.info("Compilation and test verification succeeded!")
 
         try:
-            finalize_transaction(tx, target, 1, bug_id, test_target, upload, checks)
+            finalize_transaction(
+                tx,
+                target,
+                1,
+                bug_id,
+                test_target,
+                upload,
+                checks,
+                git_service=git_service,
+                process_runner=process_runner,
+                actor_policy=actor_policy,
+                repo_dir=target_repo_dir,
+            )
+        except (EmuCliError, RuntimeError, TypeError, ValueError):
+            raise
         except Exception as e:
             logger.warning("Failed to natively commit Level 1 changes: %s", e)
         return True

@@ -78,11 +78,9 @@ class SnapshotWorkloadStrategy(MeasuredWorkloadTemplate):
         action = "save" if workload_name == "snapshot_save" else "load"
         state = _SnapshotState(action=action, snap_tag=SNAPSHOT_BENCH_TAG)
 
-        # Flush dirty pages so snapshot_save / snapshot_load measure a clean guest state
         ctx.adb.drop_caches(timeout=15.0)
         time.sleep(SNAPSHOT_PRE_SAVE_SETTLE_SEC)
 
-        # Always perform 1 untimed pre-save
         prep = ctx.adb.emu(
             ["avd", "snapshot", "save", state.snap_tag],
             timeout=SNAPSHOT_CMD_TIMEOUT_SEC,
@@ -94,8 +92,6 @@ class SnapshotWorkloadStrategy(MeasuredWorkloadTemplate):
                 + ". Verify ~/.emulator_console_auth_token and snapshot support."
             )
 
-        # For `load`, also perform 1 untimed warmup `load` so QCOW2 L2 cluster tables
-        # and host memory mappings are warm before timed iterations begin.
         if action == "load":
             warm = ctx.adb.emu(
                 ["avd", "snapshot", "load", state.snap_tag],
@@ -115,7 +111,6 @@ class SnapshotWorkloadStrategy(MeasuredWorkloadTemplate):
         self, workload_name: str, ctx: WorkloadContext, state: _SnapshotState
     ) -> int:
         del workload_name, ctx, state
-        # Pre-save (and warmup load) are already handled in setup_workload
         return 0
 
     def target_iterations(

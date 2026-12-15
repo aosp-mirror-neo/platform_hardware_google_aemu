@@ -1,6 +1,3 @@
-# Code Review: Modularity & Decomposition Workflow (YAML)
-# Reviews a commit to identify and refactor monolithic files and functions into modular components.
-
 name: review-modularity
 description: Review a commit to decompose monolithic files and functions into modular components.
 

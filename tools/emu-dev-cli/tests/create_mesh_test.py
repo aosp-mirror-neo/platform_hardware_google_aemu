@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
 )
@@ -19,7 +18,6 @@ class CreateMeshTest(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.sysimg_dir = os.path.join(self.temp_dir.name, "sysimg")
         os.makedirs(self.sysimg_dir, exist_ok=True)
-        # Create dummy kernel and source.properties
         with open(os.path.join(self.sysimg_dir, "kernel-ranchu"), "w") as f:
             f.write("mock-kernel")
         with open(os.path.join(self.sysimg_dir, "source.properties"), "w") as f:
@@ -66,7 +64,6 @@ class CreateMeshTest(unittest.TestCase):
                 force=False,
             )
 
-        # Passing force=True succeeds
         res = create_single_avd(
             avd_name="test-phone",
             raw_sysimg_dir=self.sysimg_dir,
@@ -91,7 +88,6 @@ class CreateMeshTest(unittest.TestCase):
             json = True
 
         with patch("os.path.expanduser", return_value=self.temp_dir.name):
-            # Intercept print_result
             with patch("commands.create.print_result") as mock_print:
                 run_create_avd(Args())
                 self.assertTrue(mock_print.called)

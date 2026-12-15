@@ -262,9 +262,6 @@ def create_single_avd(
     ram_size = ram if ram else profile["ram"]
     disk_size_val = disk_size if disk_size else profile["disk"]
 
-    # Ensure trailing slash on sysdir for emulator parser; on Windows, use SDK-relative
-    # path when sysimg_dir lives under the Android SDK root so QEMU2 does not prepend
-    # a second drive letter (sdkRoot + "\\" + sysdir).
     sysimg_for_ini = sysimg_dir
     if os.name == "nt":
         sdk_root = discover_android_sdk_root()
@@ -281,14 +278,12 @@ def create_single_avd(
         sysimg_for_ini if sysimg_for_ini.endswith("/") else sysimg_for_ini + "/"
     )
 
-    # 1. Write <name>.ini pointer file
     with open(ini_file, "w", encoding="utf-8") as f:
         f.write("avd.ini.encoding=UTF-8\n")
         f.write(f"path={avd_dir}\n")
         f.write(f"path.rel=avd/{avd_name}.avd\n")
         f.write("target=android-emu-dev\n")
 
-    # 2. Write <name>.avd/config.ini
     config_ini = os.path.join(avd_dir, "config.ini")
     with open(config_ini, "w", encoding="utf-8") as f:
         f.write(f"AvdId={avd_name}\n")
@@ -315,7 +310,6 @@ def create_single_avd(
         f.write("skin.dynamic=yes\n")
         f.write("fastboot.forceFastBoot=yes\n")
 
-    # 3. Copy initial userdata.img if available
     source_userdata = os.path.join(sysimg_dir, "userdata.img")
     dest_userdata = os.path.join(avd_dir, "userdata.img")
     if os.path.exists(source_userdata):

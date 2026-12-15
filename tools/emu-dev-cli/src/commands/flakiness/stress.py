@@ -79,7 +79,6 @@ def run_stress_test(runner: ProcessRunner, plan: StressPlan) -> StressOutcome:
     result = runner.run(
         list(plan.command), check=False, timeout_sec=float(plan.timeout_sec)
     )
-    # Stderr first, so Bazel's stdout test summary ends up in the kept tail.
     output = "\n".join(
         part for part in (result.stderr.rstrip(), result.stdout.rstrip()) if part
     )

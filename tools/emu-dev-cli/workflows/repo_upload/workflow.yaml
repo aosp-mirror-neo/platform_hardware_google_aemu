@@ -1,6 +1,3 @@
-# Repo Upload Workflow (YAML)
-# Guides the agent to upload the current branch commit(s) to Gerrit via repo upload.
-
 name: repo-upload
 description: Upload committed changes in the current branch to Gerrit via repo upload.
 

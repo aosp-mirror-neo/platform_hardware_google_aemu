@@ -18,6 +18,7 @@ import argparse
 import io
 import json
 import os
+import shutil
 import sys
 import unittest
 
@@ -36,15 +37,20 @@ from commands.gerrit import (
     register_parser,
 )
 import core
+from core.actor_policy import ActorKind, ActorPolicy, ERROR_CODE_POLICY_DENIED
 from core.context import ExecutionContext
 from core.dispatcher import CliDispatcher, OutputRenderer
 from core.errors import (
+    AuthError,
     ExecutionError,
     ExitCode,
     RetryableError,
     UsageError,
 )
 from core.process import FakeProcessCall, ProcessResult
+
+GOB_CURL_BIN = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+AUTONOMOUS_POLICY = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
 
 
 def _build_gerrit_detail_xssi(
@@ -86,11 +92,11 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
     """Tests GerritPingForReviewCommand polling, Chat notification, error paths, and emu_core exports."""
 
     def test_ping_immediately_when_presubmit_verified_plus_two(self) -> None:
-        ctx = ExecutionContext.for_testing("/tmp/emu-ping-test")
+        ctx = ExecutionContext.for_testing("/tmp/emu-ping-test", actor_policy=AUTONOMOUS_POLICY)
         ctx.fake_process_runner.register_prefix(
-            ["/usr/bin/gob-curl", "-s", "-f", "-S", "--compressed", "-X", "GET"],
+            [GOB_CURL_BIN, "-s", "-f", "-S", "--compressed", "-X", "GET"],
             ProcessResult(
-                args=("/usr/bin/gob-curl",),
+                args=(GOB_CURL_BIN,),
                 returncode=0,
                 stdout=_build_gerrit_detail_xssi(
                     cl_number=43386500,
@@ -120,7 +126,7 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
         self.assertIn("Presubmit-Verified: +2", sent.message)
 
     def test_polls_until_presubmit_reaches_plus_two_then_pings(self) -> None:
-        ctx = ExecutionContext.for_testing("/tmp/emu-ping-poll-test")
+        ctx = ExecutionContext.for_testing("/tmp/emu-ping-poll-test", actor_policy=AUTONOMOUS_POLICY)
         scores = [0, 1, 2]
 
         def _detail_responder(call: FakeProcessCall) -> ProcessResult:
@@ -136,7 +142,7 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
             )
 
         ctx.fake_process_runner.register_prefix(
-            ["/usr/bin/gob-curl", "-s", "-f", "-S", "--compressed", "-X", "GET"],
+            [GOB_CURL_BIN, "-s", "-f", "-S", "--compressed", "-X", "GET"],
             _detail_responder,
         )
         clock_now = [100.0]
@@ -171,11 +177,11 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
         )
 
     def test_presubmit_failure_raises_execution_error_without_pinging(self) -> None:
-        ctx = ExecutionContext.for_testing("/tmp/emu-ping-fail-test")
+        ctx = ExecutionContext.for_testing("/tmp/emu-ping-fail-test", actor_policy=AUTONOMOUS_POLICY)
         ctx.fake_process_runner.register_prefix(
-            ["/usr/bin/gob-curl", "-s", "-f", "-S", "--compressed", "-X", "GET"],
+            [GOB_CURL_BIN, "-s", "-f", "-S", "--compressed", "-X", "GET"],
             ProcessResult(
-                args=("/usr/bin/gob-curl",),
+                args=(GOB_CURL_BIN,),
                 returncode=0,
                 stdout=_build_gerrit_detail_xssi(
                     cl_number=43386500,
@@ -195,11 +201,11 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
         self.assertEqual(len(ctx.fake_chat_service.sent_dms), 0)
 
     def test_timeout_when_presubmit_not_yet_plus_two_does_not_ping(self) -> None:
-        ctx = ExecutionContext.for_testing("/tmp/emu-ping-timeout-test")
+        ctx = ExecutionContext.for_testing("/tmp/emu-ping-timeout-test", actor_policy=AUTONOMOUS_POLICY)
         ctx.fake_process_runner.register_prefix(
-            ["/usr/bin/gob-curl", "-s", "-f", "-S", "--compressed", "-X", "GET"],
+            [GOB_CURL_BIN, "-s", "-f", "-S", "--compressed", "-X", "GET"],
             ProcessResult(
-                args=("/usr/bin/gob-curl",),
+                args=(GOB_CURL_BIN,),
                 returncode=0,
                 stdout=_build_gerrit_detail_xssi(
                     cl_number=43386500,
@@ -236,7 +242,7 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
 
     def test_head_resolution_and_cli_dispatcher_json_integration(self) -> None:
         ctx = ExecutionContext.for_testing(
-            "/tmp/emu-ping-head-test", json_mode=True
+            "/tmp/emu-ping-head-test", json_mode=True, actor_policy=AUTONOMOUS_POLICY
         )
         change_id = "Iabcdef1234567890abcdef1234567890abcdef12"
         ctx.fake_process_runner.register_prefix(
@@ -251,9 +257,9 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
             ),
         )
         ctx.fake_process_runner.register_prefix(
-            ["/usr/bin/gob-curl", "-s", "-f", "-S", "--compressed", "-X", "GET"],
+            [GOB_CURL_BIN, "-s", "-f", "-S", "--compressed", "-X", "GET"],
             ProcessResult(
-                args=("/usr/bin/gob-curl",),
+                args=(GOB_CURL_BIN,),
                 returncode=0,
                 stdout=_build_gerrit_detail_xssi(
                     cl_number=43386501,
@@ -311,6 +317,19 @@ class GerritPingForReviewCommandTest(unittest.TestCase):
         self.assertEqual(
             err_dispatcher.dispatch(bad_parsed), ExitCode.USAGE_ERROR
         )
+
+    def test_blocks_human_and_ambiguous_actors_fail_closed(self) -> None:
+        cmd = GerritPingForReviewCommand()
+        for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS):
+            ctx = ExecutionContext.for_testing(
+                "/tmp/emu-ping-blocked",
+                actor_policy=ActorPolicy.for_testing(actor_kind=kind),
+            )
+            with self.assertRaises(AuthError) as cm:
+                cmd.execute(PingArgs(cl="43386500", to="joshuaduong", no_wait=True), ctx)
+            self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+            self.assertEqual(ctx.fake_process_runner.calls, [])
+            self.assertEqual(ctx.fake_chat_service.sent_dms, [])
 
     def test_parse_args_validates_timeout_and_poll_interval(self) -> None:
         cmd = GerritPingForReviewCommand()

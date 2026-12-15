@@ -18,5 +18,12 @@ def test_can_import_proto():
     # Make sure the py2/py3 import patch works
     import aemu.proto.emulator_controller_pb2_grpc
     from aemu.proto.emulator_controller_pb2 import MouseEvent
+    from aemu.proto.sensor_session_pb2 import SensorSession
+    from aemu.proto.VehicleHalProto_pb2 import EmulatorMessage, MsgType
 
     m = MouseEvent(x=10, y=10)
+    session = SensorSession()
+    msg = EmulatorMessage(msg_type=MsgType.GET_CONFIG_ALL_CMD)
+    assert m.x == 10
+    assert session.session_metadata.unix_timestamp_ms == 0
+    assert msg.msg_type == MsgType.GET_CONFIG_ALL_CMD

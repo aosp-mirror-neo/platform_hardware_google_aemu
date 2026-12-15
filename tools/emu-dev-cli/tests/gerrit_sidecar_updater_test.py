@@ -67,7 +67,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.bare_remote.mkdir(parents=True)
         _git(self.bare_remote, "init", "--bare", "--initial-branch=studio-main")
 
-        # Create an upstream author worktree to push commits to `studio-main`.
         self.upstream_work = self.root / "upstream_author"
         self.upstream_work.mkdir(parents=True)
         _git(self.upstream_work, "init", "--initial-branch=studio-main")
@@ -80,7 +79,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         _git(self.upstream_work, "commit", "-m", "feat(gerrit): Initial Fast Gerrit UI")
         _git(self.upstream_work, "push", "goog", "studio-main")
 
-        # Create workspace/hardware/google/aemu clone with remote named `goog`.
         self.workspace_root = self.root / "emu-main-next"
         (self.workspace_root / "MODULE.bazel").parent.mkdir(parents=True, exist_ok=True)
         (self.workspace_root / "MODULE.bazel").write_text("module(name = 'emu')\n", encoding="utf-8")
@@ -116,7 +114,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
     def _write_watched_seed_files(self, repo: Path) -> None:
         files = {
             "tools/emu-dev-cli/src/commands/gerrit/ui_server.py": "# ui_server v1\n",
-            "tools/emu-dev-cli/src/templates/gerrit_ui.html": "<html>v1</html>\n",
+            "tools/emu-dev-cli/src/templates/gerrit_ui_polygerrit.html": "<html>v1</html>\n",
             "tools/emu-dev-cli/src/lib/gerrit_api.py": "# gerrit_api v1\n",
             "tools/emu-dev-cli/harness/plugin/sidecars/aemu_gerrit_ui/server.py": "# sidecar v1\n",
             "base/ unrelated.cpp": "// non-gerrit file\n",
@@ -149,11 +147,10 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertFalse(status["has_unstaged_changes"])
         self.assertEqual(status["dirty_files"], [])
 
-        # Confirm Git blob SHA-1 matches exact file bytes.
-        ui_bytes = (self.lib_dir / "templates" / "gerrit_ui.html").read_bytes()
+        ui_bytes = (self.lib_dir / "templates" / "gerrit_ui_polygerrit.html").read_bytes()
         blobs = collect_installed_gerrit_blobs(self.lib_dir)
         self.assertEqual(
-            blobs["tools/emu-dev-cli/src/templates/gerrit_ui.html"],
+            blobs["tools/emu-dev-cli/src/templates/gerrit_ui_polygerrit.html"],
             compute_git_blob_sha1(ui_bytes),
         )
 
@@ -170,7 +167,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertEqual(status["behind_count"], 0)
 
     def test_upstream_gerrit_commit_triggers_update_available_and_clean_install_clears_it(self) -> None:
-        (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui.html").write_text(
+        (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui_polygerrit.html").write_text(
             "<html>v2 测试_🚀_é</html>\n", encoding="utf-8"
         )
         _git(self.upstream_work, "add", ".")
@@ -185,7 +182,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertEqual(len(status["pending_commits"]), 1)
         self.assertIn("测试_🚀_é", status["pending_commits"][0]["subject"])
         self.assertIn(
-            "tools/emu-dev-cli/src/templates/gerrit_ui.html",
+            "tools/emu-dev-cli/src/templates/gerrit_ui_polygerrit.html",
             status["changed_gerrit_files"],
         )
 
@@ -195,7 +192,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertFalse(res["update_status"]["update_available"])
         self.assertIn(
             "测试_🚀_é",
-            (self.lib_dir / "templates" / "gerrit_ui.html").read_text(encoding="utf-8"),
+            (self.lib_dir / "templates" / "gerrit_ui_polygerrit.html").read_text(encoding="utf-8"),
         )
 
     def test_local_committed_head_ahead_of_installed_triggers_and_already_installed_does_not(
@@ -208,12 +205,10 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         _git(self.aemu_repo, "commit", "-m", "feat(gerrit): Local committed feature")
 
         updater = self._make_updater()
-        # Before installing into `self.lib_dir`, local HEAD is ahead of installed sidecar.
         status_before = updater.get_update_status(force_fetch=True)
         self.assertTrue(status_before["update_available"])
         self.assertEqual(status_before["update_reason"], "local_ahead_of_installed")
 
-        # Once installed, local HEAD ahead of `goog/studio-main` must NOT prompt a downgrade.
         _sync_repo_to_installed_lib(self.aemu_repo, self.lib_dir)
         status_after = updater.get_update_status(force_fetch=True)
         self.assertFalse(status_after["update_available"])
@@ -222,7 +217,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
     def test_installed_uncommitted_worktree_edits_do_not_falsely_trigger_until_upstream_advances(
         self,
     ) -> None:
-        (self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui.html").write_text(
+        (self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui_polygerrit.html").write_text(
             "<html>local uncommitted installed WIP</html>\n", encoding="utf-8"
         )
         _sync_repo_to_installed_lib(self.aemu_repo, self.lib_dir)
@@ -233,7 +228,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertEqual(status["update_reason"], "up_to_date")
         self.assertTrue(status["has_unstaged_changes"])
 
-        # When upstream pushes a new Gerrit commit, Update Available turns True AND warns of dirty worktree.
         (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "lib" / "gerrit_api.py").write_text(
             "# upstream v2\n", encoding="utf-8"
         )
@@ -247,7 +241,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertTrue(status_upstream["has_unstaged_changes"])
 
     def test_dirty_worktree_with_unicode_blocks_until_force_discard_local_confirmed(self) -> None:
-        # Upstream adds a new Unicode file AND updates ui_server.py.
         unicode_rel = "tools/emu-dev-cli/src/commands/gerrit/helper_测试_🚀_é.py"
         (self.upstream_work / unicode_rel).write_text("# upstream unicode\n", encoding="utf-8")
         (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "commands" / "gerrit" / "ui_server.py").write_text(
@@ -257,8 +250,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         _git(self.upstream_work, "commit", "-m", "feat(gerrit): Upstream helper 测试_🚀_é")
         _git(self.upstream_work, "push", "goog", "studio-main")
 
-        # Local worktree has unstaged modification AND colliding untracked Unicode file,
-        # plus an unrelated non-colliding untracked scratch note that should be preserved.
         local_ui_srv = self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "commands" / "gerrit" / "ui_server.py"
         local_ui_srv.write_text("# local unstaged WIP\n", encoding="utf-8")
         local_colliding = self.aemu_repo / unicode_rel
@@ -278,7 +269,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertEqual(dirty_paths.get(unicode_rel), "untracked_conflict")
         self.assertNotIn("MY_LOCAL_NOTES.txt", dirty_paths)
 
-        # Calling perform_update without confirmation MUST refuse to wipe local changes.
         blocked = updater.perform_update(force_discard_local=False)
         self.assertEqual(blocked["status"], "dirty_worktree")
         self.assertTrue(blocked["requires_confirmation"])
@@ -286,7 +276,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertEqual(local_ui_srv.read_text(encoding="utf-8"), "# local unstaged WIP\n")
         self.assertEqual(local_colliding.read_text(encoding="utf-8"), "# local untracked collision\n")
 
-        # Confirming force_discard_local=True wipes dirty files, pulls upstream, and installs.
         confirmed = updater.perform_update(force_discard_local=True)
         self.assertEqual(confirmed["status"], "ok")
         self.assertEqual(len(self.install_calls), 1)
@@ -296,7 +285,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         self.assertFalse(confirmed["update_status"]["update_available"])
 
     def test_local_committed_branch_rebases_cleanly_or_aborts_on_conflict(self) -> None:
-        # Local committed change on gerrit_api.py.
         (self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "lib" / "gerrit_api.py").write_text(
             "# local committed api change\n", encoding="utf-8"
         )
@@ -304,8 +292,7 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
         _git(self.aemu_repo, "commit", "-m", "feat(gerrit): Local API helper")
         _sync_repo_to_installed_lib(self.aemu_repo, self.lib_dir)
 
-        # Upstream non-conflicting change on gerrit_ui.html -> rebases cleanly preserving local commit.
-        (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui.html").write_text(
+        (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui_polygerrit.html").write_text(
             "<html>upstream v2</html>\n", encoding="utf-8"
         )
         _git(self.upstream_work, "add", ".")
@@ -320,11 +307,10 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
             "# local committed api change\n",
         )
         self.assertEqual(
-            (self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui.html").read_text(encoding="utf-8"),
+            (self.aemu_repo / "tools" / "emu-dev-cli" / "src" / "templates" / "gerrit_ui_polygerrit.html").read_text(encoding="utf-8"),
             "<html>upstream v2</html>\n",
         )
 
-        # Upstream conflicting change on gerrit_api.py -> rebase aborts cleanly and raises actionable error.
         (self.upstream_work / "tools" / "emu-dev-cli" / "src" / "lib" / "gerrit_api.py").write_text(
             "# conflicting upstream api change\n", encoding="utf-8"
         )
@@ -334,7 +320,6 @@ class GerritSidecarUpdaterTest(unittest.TestCase):
 
         with self.assertRaisesRegex(RuntimeError, "aborted cleanly"):
             updater.perform_update(force_discard_local=False)
-        # Ensure repository is NOT left mid-rebase.
         self.assertFalse((self.aemu_repo / ".git" / "rebase-merge").exists())
         self.assertFalse((self.aemu_repo / ".git" / "rebase-apply").exists())
 

@@ -75,7 +75,6 @@ clang_tidy_test(
             result = build_file.read_text(encoding="utf-8")
             self.assertIn('":existing_target",', result)
             self.assertIn('":new_target",', result)
-            # Ensure no duplication of existing_target
 
     def test_handle_tidy_add_directory_resolution(self):
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -85,7 +84,6 @@ clang_tidy_test(
                 encoding="utf-8",
             )
 
-            # Pass the parent directory rather than BUILD.bazel explicitly
             args = argparse.Namespace(path=tmpdir, build_file=None, targets=["dir_lib"])
             handle_tidy_add(args)
 
@@ -131,7 +129,6 @@ cc_test(
                 encoding="utf-8",
             )
 
-            # Targets list is empty / None
             args = argparse.Namespace(path=tmpdir, build_file=None, targets=None)
             handle_tidy_add(args)
 

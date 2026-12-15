@@ -204,7 +204,6 @@ def _execute_or_load_target_for_compare(
     if resolved.kind == "json" and resolved.json_path:
         return load_perf_report_any_format(resolved.json_path)
 
-    # Check if cached run exists when --reuse-cache is set
     suite_key = "_".join(suites)
     cache_file = os.path.join(
         DEFAULT_RUN_CACHE_DIR,

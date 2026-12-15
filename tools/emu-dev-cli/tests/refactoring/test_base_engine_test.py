@@ -58,11 +58,9 @@ class BaseRefactoringEngineTest(unittest.TestCase):
             engine = DummyRefactoringEngine(
                 self.mock_runner, self.mock_oracle, self.mock_dispatcher, root
             )
-            # Falls back to source_path when not in repo_dir
             resolved = engine.resolve_declaration_path(repo_dir, unicode_rel)
             self.assertEqual(resolved, fallback_file)
 
-            # Prefers repo_dir when file exists there
             repo_file = repo_dir / unicode_rel
             repo_file.parent.mkdir(parents=True)
             repo_file.write_text("int y = 1;\n", encoding="utf-8")

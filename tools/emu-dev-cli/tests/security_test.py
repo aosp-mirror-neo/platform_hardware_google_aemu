@@ -78,7 +78,6 @@ class SecurityTest(unittest.TestCase):
             (real_target_dir / "script.sh").write_text("#!/bin/sh\n", encoding="utf-8")
             (real_target_dir / "script.sh").chmod(0o700)
 
-            # Accessing through the symlink parent must be rejected
             self.assertFalse(is_path_secure_user_owned(child_file, is_dir=False))
 
 

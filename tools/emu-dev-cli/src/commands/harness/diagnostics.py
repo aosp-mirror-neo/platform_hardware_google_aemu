@@ -22,20 +22,14 @@ append via Jetski's PostToolUse `overwriteResult` contract.
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
-from commands.harness.goldfish_libs import target_for_include
+from lib.goldfish_libs_catalog import target_for_include
 
 _MISSING_HEADER_MARKERS: Tuple[str, ...] = (
     "No such file or directory",
     "file not found",
     "undeclared inclusion",
 )
-# A header token must start at a token boundary, which keeps the scan linear on long
-# `[\w./+-]` runs, and must not be followed by `:LINE`, which marks a diagnostic
-# location or an `In file included from` frame rather than the missing header.
 _HEADER_TOKEN_PATTERN = re.compile(r"(?<![\w./+-])[\w./+-]+\.h\b(?!:\d)")
-# Jetski prefixes failed `run_command` results with this line; successful commands
-# (for example `sed` or `grep` over test files) can quote failure strings verbatim.
-# `[ \t]*` instead of `\s*` keeps `^` from scanning across runs of blank lines.
 _FAILED_EXIT_CODE_PATTERN = re.compile(r"(?m)^[ \t]*(?:Command )?exited with code [1-9]\d*\b")
 
 

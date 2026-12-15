@@ -26,8 +26,8 @@ _WORKFLOWS_DIR = os.path.join(_EMU_DEV_CLI_DIR, "workflows")
 _SRC_DIR = os.path.join(_EMU_DEV_CLI_DIR, "src")
 
 
-
 from commands.workflow import find_workflow_target, list_available_workflows
+from testlib.commit_fixtures import make_remote_git_dir
 from testlib.git_repo import TempGitRepo
 from testlib.workflows import WorkflowTestCase
 from workflows.common.git_commit import (
@@ -67,10 +67,8 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
         self.assert_semantic_commit_rules_in_prompt()
 
     def test_commit_verifier_validations(self):
-        # Empty commit message
         self.assertEqual(validate_commit_message(""), ["Commit message is empty."])
 
-        # Message with forbidden tags
         msg_with_tags = (
             "feat: Test title\n\n"
             "Description.\n\n"
@@ -84,7 +82,6 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
         self.assertTrue(any("Tag=" in e for e in errors))
         self.assertTrue(any("CONV=" in e for e in errors))
 
-        # Agent conversation and authorship trailers are rejected as well
         msg_with_agent_trailers = (
             "feat: Test title\n\n"
             "Description.\n\n"
@@ -98,7 +95,6 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
         self.assertTrue(any("'CONVERSATION='" in e for e in errors))
         self.assertTrue(any("forbidden trailer 'AGY='" in e for e in errors))
 
-        # Prose that names a banned trailer is not a trailer
         msg_mentioning_trailers = (
             "feat: Test title\n\n"
             "Rejects the CONV= and AGY= trailers.\n\n"
@@ -107,17 +103,14 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
         )
         self.assertEqual(validate_commit_message(msg_mentioning_trailers), [])
 
-        # Missing Bug: line
         msg_missing_bug = "feat: Test title\n\nDescription.\n\nTest: Presubmit\n"
         errors = validate_commit_message(msg_missing_bug)
         self.assertTrue(any("Bug:" in e for e in errors))
 
-        # Missing Test: line
         msg_missing_test = "feat: Test title\n\nDescription.\n\nBug: 12345678\n"
         errors = validate_commit_message(msg_missing_test)
         self.assertTrue(any("Test:" in e for e in errors))
 
-        # Valid messages across all allowed semantic commit types
         for commit_type in ("feat", "fix", "build", "docs", "chore", "test", "refactor", "perf", "style"):
             for bug_val in ("Bug: 12345678", "Bug: N/A", "Bug: b/12345678"):
                 for test_val in ("Test: bazel test //...", "TEST: N/A", "Test: N/A"):
@@ -126,12 +119,9 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
 
     def test_messages_match_helper(self):
         proposed = "feat: Title\n\nBody.\n\nBug: 12345678\nTest: N/A\n"
-        # Exact match
         self.assertTrue(messages_match(proposed, proposed))
-        # Match with Gerrit hook added Change-Id
         git_with_hook_cid = proposed + "\nChange-Id: I1234567890abcdef1234567890abcdef12345678\n"
         self.assertTrue(messages_match(git_with_hook_cid, proposed, allow_added_change_id=True))
-        # Mismatch on different content
         self.assertFalse(messages_match("feat: Different", proposed))
 
     def test_verify_commit_cli(self):
@@ -250,6 +240,48 @@ class TestCreateCommitWorkflowIntegration(WorkflowTestCase):
             )
             self.assertEqual(res.returncode, 1)
             self.assertIn("not a Git repository", res.stderr)
+
+    def test_workflow_yaml_forwards_cwd_and_lists_dialects(self):
+        wf_data = load_yaml(Path(self.workflow_yaml))
+        step0 = wf_data["steps"][0]
+        self.assertIn('--cwd "{repo}"', step0["verifier_cmd"])
+        self.assertIn("studio_bracket", step0["prompt"])
+        self.assertIn("android_platform", step0["prompt"])
+        self.assertIn("generic", step0["prompt"])
+        self.assertIn("aemu_semantic (aemu/goldfish/qemu; default fallback)", step0["prompt"])
+        self.assertNotIn("freeform fallback dialect", step0["prompt"])
+        self.assertIn("DIALECT_SPECS", step0["prompt"])
+
+    def test_verify_proposed_msg_accepts_studio_bracket_and_rejects_flag_trailer(self):
+        ok_msg = (
+            "[Inspector] Display pairing status inside layout tree cleanly\n\n"
+            "Provide concise body context for the inspector entry.\n\n"
+            "Bug: 485291270\n"
+            "Test: bazel test //tools/base/...\n"
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            studio_repo = make_remote_git_dir(
+                Path(tmpdir) / "studio-main" / "tools" / "base",
+                "https://android.googlesource.com/platform/tools/base",
+            )
+            msg_file = Path(tmpdir) / "proposed.txt"
+            with self.subTest(case="valid_studio_bracket"):
+                msg_file.write_text(ok_msg, encoding="utf-8")
+                res_ok = subprocess.run(
+                    [sys.executable, self.verify_proposed_msg_py, str(msg_file), "--cwd", str(studio_repo)],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_ok.returncode, 0, msg=res_ok.stderr)
+            with self.subTest(case="forbidden_flag_trailer"):
+                msg_file.write_text(ok_msg + "Flag: EXEMPT bugfix\n", encoding="utf-8")
+                res_flag = subprocess.run(
+                    [sys.executable, self.verify_proposed_msg_py, str(msg_file), "--cwd", str(studio_repo)],
+                    capture_output=True, text=True,
+                    encoding="utf-8", errors="replace",
+                )
+                self.assertEqual(res_flag.returncode, 1)
+                self.assertIn("Flag:", res_flag.stderr)
 
 
 if __name__ == "__main__":

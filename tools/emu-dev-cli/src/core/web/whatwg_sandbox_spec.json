@@ -1,0 +1,265 @@
+{
+  "version": 1,
+  "cspPolicy": "default-src 'none'; base-uri 'none'; form-action 'none'; img-src data:; font-src data:; style-src 'unsafe-inline'",
+  "whitespaceChars": ["\t", "\n", "\f", " "],
+  "foreignRootTags": {
+    "svg": "SVG",
+    "math": "MATHML"
+  },
+  "voidHtmlElements": [
+    "area",
+    "base",
+    "basefont",
+    "bgsound",
+    "br",
+    "col",
+    "embed",
+    "frame",
+    "hr",
+    "img",
+    "input",
+    "keygen",
+    "link",
+    "meta",
+    "param",
+    "source",
+    "track",
+    "wbr"
+  ],
+  "htmlScopeElements": [
+    "applet",
+    "caption",
+    "html",
+    "marquee",
+    "object",
+    "select",
+    "table",
+    "td",
+    "template",
+    "th"
+  ],
+  "svgScopeElements": [
+    "desc",
+    "foreignobject",
+    "title"
+  ],
+  "svgHtmlIntegrationPoints": [
+    "desc",
+    "foreignobject",
+    "title"
+  ],
+  "mathmlScopeElements": [
+    "annotation-xml",
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext"
+  ],
+  "mathmlTextIntegrationPoints": [
+    "mi",
+    "mn",
+    "mo",
+    "ms",
+    "mtext"
+  ],
+  "mathmlIntegrationExcludedTags": [
+    "malignmark",
+    "mglyph"
+  ],
+  "mathmlHtmlIntegrationTag": "annotation-xml",
+  "mathmlHtmlIntegrationEncodings": [
+    "application/xhtml+xml",
+    "text/html"
+  ],
+  "foreignBreakoutStartTags": [
+    "b",
+    "big",
+    "blockquote",
+    "body",
+    "br",
+    "center",
+    "code",
+    "dd",
+    "div",
+    "dl",
+    "dt",
+    "em",
+    "embed",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "h5",
+    "h6",
+    "head",
+    "hr",
+    "i",
+    "img",
+    "li",
+    "listing",
+    "menu",
+    "meta",
+    "nobr",
+    "ol",
+    "p",
+    "pre",
+    "ruby",
+    "s",
+    "small",
+    "span",
+    "strike",
+    "strong",
+    "sub",
+    "sup",
+    "table",
+    "tt",
+    "u",
+    "ul",
+    "var"
+  ],
+  "foreignBreakoutFontTag": "font",
+  "foreignBreakoutFontAttrs": [
+    "color",
+    "face",
+    "size"
+  ],
+  "foreignBreakoutEndTags": [
+    "br",
+    "p"
+  ],
+  "rcdataHtmlTags": [
+    "textarea",
+    "title"
+  ],
+  "plaintextHtmlTags": [
+    "plaintext"
+  ],
+  "scriptHtmlTags": [
+    "script"
+  ],
+  "neutralizedTags": [
+    "base",
+    "link",
+    "meta",
+    "noscript"
+  ],
+  "strippedActiveTags": [
+    "animate",
+    "animatecolor",
+    "animatemotion",
+    "animatetransform",
+    "applet",
+    "discard",
+    "embed",
+    "iframe",
+    "noembed",
+    "noframes",
+    "object",
+    "plaintext",
+    "script",
+    "set",
+    "xmp"
+  ],
+  "rawBodyDiscardedHtmlTags": [
+    "iframe",
+    "noembed",
+    "noframes",
+    "xmp"
+  ],
+  "headAllowedHtmlTags": [
+    "style",
+    "title"
+  ],
+  "rootHtmlThemeAttributes": [
+    "class",
+    "data-theme",
+    "dir",
+    "lang"
+  ],
+  "rootHtmlThemeAttrPattern": "^[a-zA-Z0-9 _-]+$",
+  "linkElements": [
+    "a",
+    "area"
+  ],
+  "allowedLinkSchemes": [
+    "http:",
+    "https:",
+    "mailto:"
+  ],
+  "externalLinkTarget": "_blank",
+  "externalLinkRel": "noopener noreferrer",
+  "svgFragmentUrlAttributes": [
+    "href",
+    "xlink:href"
+  ],
+  "svgSafeFragmentPattern": "^#[A-Za-z0-9_.:-]+$",
+  "svgPresentationUrlAttributes": [
+    "clip-path",
+    "cursor",
+    "fill",
+    "filter",
+    "marker",
+    "marker-end",
+    "marker-mid",
+    "marker-start",
+    "mask",
+    "stroke"
+  ],
+  "svgSafeUrlFuncPattern": "^url\\(\\s*(['\"]?)#[A-Za-z0-9_.:-]+\\1\\s*\\)$",
+  "droppedAttributes": [
+    "action",
+    "attributionsrc",
+    "background",
+    "codebase",
+    "formaction",
+    "imagesrcset",
+    "longdesc",
+    "ping",
+    "poster",
+    "srcdoc",
+    "srcset",
+    "usemap"
+  ],
+  "mediaSrcAttributes": [
+    "data",
+    "src"
+  ],
+  "safeDataImageUriPattern": "^data:image/(?:png|jpeg|jpg|gif|webp|svg\\+xml);base64,[A-Za-z0-9+/=\\s]+$",
+  "blockedCssFunctions": [
+    "-webkit-image-set",
+    "expression",
+    "image-set",
+    "src"
+  ],
+  "blockedCssProperties": [
+    "-moz-binding",
+    "behavior"
+  ],
+  "namedCharRefs": {
+    "AMP": "&",
+    "Colon": "\u2237",
+    "GT": ">",
+    "LT": "<",
+    "NewLine": "\n",
+    "QUOT": "\"",
+    "Tab": "\t",
+    "amp": "&",
+    "apos": "'",
+    "bsol": "\\",
+    "colon": ":",
+    "equals": "=",
+    "gt": ">",
+    "lpar": "(",
+    "lt": "<",
+    "nbsp": "\u00a0",
+    "num": "#",
+    "quot": "\"",
+    "rpar": ")",
+    "semi": ";",
+    "sol": "/"
+  },
+  "svgPreviewCss": "html,body{margin:0;padding:12px;background:#ffffff;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;}img.aemu-svg-preview{display:block;max-width:100%;height:auto;margin:0 auto;}.aemu-trunc-card{max-width:640px;margin:24px auto;padding:16px 20px;border:1px solid #d97706;border-radius:8px;background:#fffbeb;color:#78350f;line-height:1.5;}.aemu-trunc-card h2{margin:0 0 8px;font-size:15px;}.aemu-trunc-card p{margin:4px 0;font-size:13px;}",
+  "markdownPreviewCss": "body{margin:0;padding:16px 20px;background:#ffffff;color:#1f2937;font-family:system-ui,-apple-system,sans-serif;line-height:1.6;font-size:14px;}h1,h2,h3,h4,h5,h6{margin:16px 0 8px;font-weight:600;line-height:1.25;}h1{font-size:1.5em;border-bottom:1px solid #e5e7eb;padding-bottom:4px;}h2{font-size:1.25em;border-bottom:1px solid #e5e7eb;padding-bottom:4px;}p{margin:8px 0;}a{color:#1a73e8;text-decoration:underline;}code{background:#f3f4f6;padding:1px 4px;border-radius:3px;font-family:ui-monospace,SFMono-Regular,monospace;font-size:0.9em;}pre{background:#f3f4f6;padding:10px 12px;border-radius:6px;overflow-x:auto;}pre code{background:transparent;padding:0;}blockquote{margin:8px 0;padding:4px 12px;border-left:3px solid #cbd5e1;color:#4b5563;}ul,ol{margin:8px 0;padding-left:24px;}table{border-collapse:collapse;margin:10px 0;}th,td{border:1px solid #d1d5db;padding:6px 10px;text-align:left;}th{background:#f9fafb;}hr{border:0;border-top:1px solid #e5e7eb;margin:16px 0;}img.aemu-md-img{display:block;max-width:100%;height:auto;margin:8px 0;}.aemu-md-img-badge{display:inline-block;padding:2px 8px;border:1px dashed #9ca3af;border-radius:4px;background:#f9fafb;color:#4b5563;font-size:12px;}.aemu-md-blocked-link{color:#6b7280;font-family:ui-monospace,SFMono-Regular,monospace;font-size:0.9em;}",
+  "textPreviewCss": "body{margin:0;padding:12px;font-family:ui-monospace,monospace;font-size:13px;}pre{margin:0;white-space:pre-wrap;}"
+}

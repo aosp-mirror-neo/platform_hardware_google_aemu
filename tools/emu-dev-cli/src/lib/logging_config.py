@@ -46,17 +46,18 @@ def setup_logging(
     root_logger = logging.getLogger()
     root_logger.setLevel(log_level)
 
-    # Clear existing handlers to prevent duplicate logs
     for h in list(root_logger.handlers):
         root_logger.removeHandler(h)
+        try:
+            h.close()
+        except Exception:
+            pass
 
-    # Console StreamHandler sending logs to sys.stderr
     console_handler = logging.StreamHandler(sys.stderr)
     console_handler.setLevel(log_level)
     console_handler.setFormatter(logging.Formatter(fmt, datefmt=DATE_FORMAT))
     root_logger.addHandler(console_handler)
 
-    # Optional FileHandler logging
     target_log_file = log_file or os.environ.get("EMU_DEV_CLI_LOG_FILE")
     if target_log_file:
         try:

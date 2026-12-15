@@ -37,7 +37,6 @@ def verify_rating_file(filepath: Path) -> int:
 
     lines = content.splitlines()
 
-    # Look for rating line matching: Rating: x.x / 10 or Rating: x / 10
     rating_pattern = re.compile(r"^\s*Rating:\s*([0-9]+(?:\.[0-9]+)?)\s*/\s*10\s*$", re.IGNORECASE)
     rating_val = None
     summary_lines = []
@@ -71,7 +70,6 @@ def verify_rating_file(filepath: Path) -> int:
     summary_text = " ".join(summary_lines).strip()
     words = [w for w in re.split(r"\s+", summary_text) if w]
 
-    # Validate that there is a substantive summary paragraph (at least 15 words)
     if len(words) < 15:
         print(
             f"Error: Summary is too brief ({len(words)} words found; minimum 15 words required for pros and cons).",

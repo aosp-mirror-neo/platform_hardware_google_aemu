@@ -119,7 +119,6 @@ def check_git_history_fixes(
     if not git_dir.exists() and not Path(source_dir).is_dir():
         return False, [], None
 
-    # Check git log for target file
     if target_file and (Path(source_dir) / target_file).exists():
         try:
             cmd = [
@@ -151,7 +150,6 @@ def check_git_history_fixes(
         except Exception as exc:
             logger.debug("Failed to inspect git log for '%s': %s", target_file, exc)
 
-    # Check git log by issue ID if available
     if issue_id:
         try:
             cmd = [
@@ -231,7 +229,6 @@ def evaluate_crash_fix_status(
                 fixed_issues.append(iss)
                 bug_reason = f"Buganizer issue b/{iss.get('issue_id')} is {status}"
 
-    # Check local git history
     first_issue_id = fixed_issues[0].get("issue_id") if fixed_issues else None
     has_git_fix, recent_commits, git_reason = check_git_history_fixes(
         source_dir=source_dir,

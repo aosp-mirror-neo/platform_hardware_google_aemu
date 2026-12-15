@@ -4,7 +4,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
 )
@@ -18,7 +17,6 @@ class CreateTest(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.sysimg_dir = os.path.join(self.temp_dir.name, "sysimg")
         os.makedirs(self.sysimg_dir, exist_ok=True)
-        # Create dummy kernel and source.properties
         with open(os.path.join(self.sysimg_dir, "kernel-ranchu"), "w") as f:
             f.write("mock-kernel")
         with open(os.path.join(self.sysimg_dir, "source.properties"), "w") as f:

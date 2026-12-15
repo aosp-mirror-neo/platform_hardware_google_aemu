@@ -13,7 +13,10 @@
 # limitations under the License.
 
 import os
+from pathlib import Path
 import sys
+import tempfile
+from typing import Any
 import unittest
 
 _TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -21,8 +24,12 @@ _EMU_DEV_CLI_DIR = os.path.dirname(_TESTS_DIR)
 _WORKFLOWS_DIR = os.path.join(_EMU_DEV_CLI_DIR, "workflows")
 _SRC_DIR = os.path.join(_EMU_DEV_CLI_DIR, "src")
 
-
-
+from testlib.commit_fixtures import (
+    UNIVERSAL_FORBIDDEN_TRAILERS,
+    make_remote_git_dir,
+    pushd,
+    sample_restricted_codename,
+)
 from workflows.common.git_commit import (
     CommitMessage,
     ErrorType,
@@ -41,6 +48,7 @@ from workflows.common.git_commit import (
     remove_consecutive_blank_lines,
     split_paragraph,
     validate_commit_message,
+    validate_commit_message_file,
 )
 
 
@@ -64,7 +72,6 @@ class TestGerritFormatter(unittest.TestCase):
         raw = "feat: Subject\n\nThis is paragraph one.\n\nThis is paragraph two."
         msg = parse_commit_message_string(raw)
         self.assertEqual(msg.subject, "feat: Subject")
-        # Since the last paragraph has no FOOTER_REGEX lines, it is ported to body
         self.assertEqual(msg.body, ["This is paragraph one.", "", "This is paragraph two."])
         self.assertEqual(msg.footer, [])
         self.assertFalse(msg.has_trailing_blank_line)
@@ -96,28 +103,24 @@ class TestGerritFormatter(unittest.TestCase):
             ported.footer,
             ["Bug: 12345", "Test: N/A", "Change-Id: Iabcdef"],
         )
+        self.assertIn("multi-line footers", port_footers_from_body.__doc__ or "")
 
     def test_is_untouched_line(self):
-        # Quotes
         self.assertTrue(is_untouched_line("> Quoted text", False))
         self.assertTrue(is_untouched_line("  > Indented quote", False))
 
-        # Indented blocks (>= 4 spaces)
         self.assertTrue(is_untouched_line("    code indentation", False))
         self.assertTrue(is_untouched_line("\t\tcode tabs", False))
 
-        # Bullet points
         self.assertTrue(is_untouched_line("- Item 1", False))
         self.assertTrue(is_untouched_line("* Item 2", False))
         self.assertTrue(is_untouched_line("+ Item 3", False))
         self.assertTrue(is_untouched_line("# Item 4", False))
         self.assertTrue(is_untouched_line("  - Nested bullet", False))
 
-        # List continuation (indentation when previousWasEmpty=False)
         self.assertTrue(is_untouched_line("  continuation of bullet", previous_was_empty=False))
         self.assertFalse(is_untouched_line("  continuation after blank", previous_was_empty=True))
 
-        # Regular lines
         self.assertFalse(is_untouched_line("Normal text line", False))
         self.assertFalse(is_untouched_line("Another normal line", True))
 
@@ -134,7 +137,6 @@ class TestGerritFormatter(unittest.TestCase):
         for line in wrapped:
             self.assertLessEqual(len(line), 72)
 
-        # Word longer than 72 characters
         huge_word = "A" * 80
         mixed = f"Intro text {huge_word} trailing text"
         mixed_wrapped = split_paragraph(mixed)
@@ -164,17 +166,14 @@ class TestGerritFormatter(unittest.TestCase):
             "Final concluding sentence.",
         ]
         formatted = format_body(body)
-        # Verify code block was untouched
         self.assertIn("```", formatted)
         self.assertIn(
             "    long_code_line_that_should_not_be_wrapped_at_all_because_it_is_in_code_block = 123",
             formatted,
         )
-        # Verify bullet points were untouched
         self.assertIn("- Bullet point 1", formatted)
         self.assertIn("  Continuation of bullet point 1", formatted)
         self.assertIn("- Bullet point 2", formatted)
-        # Verify consecutive blanks are removed
         for i in range(len(formatted) - 1):
             self.assertFalse(formatted[i] == "" and formatted[i + 1] == "")
 
@@ -192,22 +191,18 @@ class TestGerritFormatter(unittest.TestCase):
         self.assertTrue(formatted.endswith("\n"))
 
     def test_detect_formatting_errors_subject(self):
-        # Subject too long (> 50 chars)
-        long_subject = "feat: " + "a" * 45
+        long_subject = "feat: " + "a" * 67
         errors = detect_formatting_errors_in_string(long_subject + "\n\nBody.\n\nBug: 1\nTest: N/A\n")
         self.assertTrue(any(e.type == ErrorType.SUBJECT_TOO_LONG for e in errors))
 
-        # Subject exactly 50 chars is allowed
-        exact_50_subject = "feat: " + "a" * 44
-        self.assertEqual(len(exact_50_subject), 50)
-        errors_50 = detect_formatting_errors_in_string(exact_50_subject + "\n\nBody.\n\nBug: 1\nTest: N/A\n")
-        self.assertFalse(any(e.type == ErrorType.SUBJECT_TOO_LONG for e in errors_50))
+        exact_72_subject = "feat: " + "a" * 66
+        self.assertEqual(len(exact_72_subject), 72)
+        errors_72 = detect_formatting_errors_in_string(exact_72_subject + "\n\nBody.\n\nBug: 1\nTest: N/A\n")
+        self.assertFalse(any(e.type == ErrorType.SUBJECT_TOO_LONG for e in errors_72))
 
-        # Leading spaces in subject
         errors = detect_formatting_errors_in_string(" feat: Title\n\nBody.\n\nBug: 1\nTest: N/A\n")
         self.assertTrue(any(e.type == ErrorType.LEADING_SPACES for e in errors))
 
-        # Trailing spaces in subject
         errors = detect_formatting_errors_in_string("feat: Title \n\nBody.\n\nBug: 1\nTest: N/A\n")
         self.assertTrue(any(e.type == ErrorType.TRAILING_SPACES for e in errors))
 
@@ -227,13 +222,44 @@ class TestGerritFormatter(unittest.TestCase):
         errors = detect_formatting_errors_in_string(raw)
         self.assertTrue(any(e.type == ErrorType.EXTRA_BLANK_LINE for e in errors))
 
+        one_line_body_cases = (
+            ("no_trailing_nl", "feat: Add widget\n\n\nBody line\n\nBug: 123", 3),
+            ("with_trailing_nl", "feat: Add widget\n\n\nBody line\n\nBug: 123\n", 3),
+            ("before_footer", "feat: Add widget\n\nBody line\n\n\nBug: 123", 5),
+        )
+        for label, msg, expected_line in one_line_body_cases:
+            with self.subTest(case=label):
+                errs = detect_formatting_errors_in_string(msg)
+                extra = [e for e in errs if e.type == ErrorType.EXTRA_BLANK_LINE]
+                self.assertEqual([e.line for e in extra], [expected_line], msg=errs)
+
+        trailing_raw = "feat: Add widget\n\nBody line\n\nBug: 123\n\n"
+        direct_errs = detect_formatting_errors(
+            CommitMessage(
+                subject="feat: Add widget",
+                body=["Body line"],
+                footer=["Bug: 123"],
+            ),
+            trailing_raw,
+        )
+        self.assertEqual(
+            [e.line for e in direct_errs if e.type == ErrorType.EXTRA_BLANK_LINE],
+            [7],
+        )
+
+        self.assertEqual(
+            detect_formatting_errors_in_string(
+                "feat: Add widget\n\nBody line\n\nBug: 123\n"
+            ),
+            [],
+        )
+
     def test_detect_formatting_errors_line_too_long(self):
         long_line = "b" * 75
         raw = f"feat: Title\n\n{long_line}\n\nBug: 1\nTest: N/A\n"
         errors = detect_formatting_errors_in_string(raw)
         self.assertTrue(any(e.type == ErrorType.LINE_TOO_LONG for e in errors))
 
-        # URL longer than 72 chars should NOT trigger LINE_TOO_LONG
         long_url = "See https://android.googlesource.com/platform/hardware/google/aemu/+/refs/heads/emu-main-next"
         raw_url = f"feat: Title\n\n{long_url}\n\nBug: 1\nTest: N/A\n"
         errors_url = detect_formatting_errors_in_string(raw_url)
@@ -249,7 +275,6 @@ class TestGerritFormatter(unittest.TestCase):
         self.assertTrue(any(e.type == ErrorType.LEADING_SPACES for e in errors_f))
 
     def test_validate_commit_message_integration(self):
-        # Valid message passes both Gerrit and emu-dev-cli rules
         valid = (
             "feat: Implement feature\n\n"
             "This is a proper description.\n\n"
@@ -258,7 +283,6 @@ class TestGerritFormatter(unittest.TestCase):
         )
         self.assertEqual(validate_commit_message(valid), [])
 
-        # Valid message with optional scope and BREAKING CHANGE footer
         valid_scoped = (
             "refactor(display): Simplify frame pipeline\n\n"
             "Consolidates frame buffer handoff to avoid redundant copies.\n\n"
@@ -268,35 +292,166 @@ class TestGerritFormatter(unittest.TestCase):
         )
         self.assertEqual(validate_commit_message(valid_scoped), [])
 
-        # Message with subject > 50 chars rejected by validate_commit_message
-        invalid_subject = "feat: " + ("x" * 46) + "\n\nBody.\n\nBug: 1\nTest: N/A\n"
+        invalid_subject = "feat: " + ("x" * 67) + "\n\nBody.\n\nBug: 1\nTest: N/A\n"
         errors = validate_commit_message(invalid_subject)
-        self.assertTrue(any("Subject exceeds 50 characters" in e for e in errors))
+        self.assertTrue(any("Subject exceeds 72 characters" in e for e in errors))
 
-        # Message with invalid or missing semantic <type> rejected
         invalid_type = "foo: Implement feature\n\nBody.\n\nBug: 1\nTest: N/A\n"
         errors = validate_commit_message(invalid_type)
         self.assertTrue(any("Semantic Commit format" in e for e in errors))
 
-        # Message with lowercase <description> rejected
         lowercase_desc = "feat: implement feature\n\nBody.\n\nBug: 1\nTest: N/A\n"
         errors = validate_commit_message(lowercase_desc)
         self.assertTrue(any("start with a capital letter" in e for e in errors))
 
-        # Message with trailing period in subject rejected
         trailing_period = "feat: Implement feature.\n\nBody.\n\nBug: 1\nTest: N/A\n"
         errors = validate_commit_message(trailing_period)
         self.assertTrue(any("must not end with a period" in e for e in errors))
 
-        # Message missing explanatory body rejected
         no_body = "feat: Implement feature\n\nBug: 12345678\nTest: N/A\n"
         errors = validate_commit_message(no_body)
         self.assertTrue(any("missing an explanatory body" in e for e in errors))
 
-        # Message with trailing spaces rejected
         trailing_msg = "feat: Title \n\nBody.\n\nBug: 1\nTest: N/A\n"
         errors = validate_commit_message(trailing_msg)
         self.assertTrue(any("Subject should not end with spaces" in e for e in errors))
+
+    def test_dialect_subject_limits_accept_studio_and_reject_overflow(self):
+        subject_60 = "[Pairing] " + "a" * 50
+        raw_60 = f"{subject_60}\n\nBody.\n\nBug: 1\nTest: unit\n"
+        for label, kwargs in (
+            ("explicit_dialect", {"dialect": "studio_bracket"}),
+            ("project_name", {"project_name": "platform/tools/base"}),
+            ("rel_path", {"rel_path": "tools/base"}),
+        ):
+            with self.subTest(via=label):
+                self.assertEqual(detect_formatting_errors_in_string(raw_60, **kwargs), [])
+        formatted = format_commit_message_string(raw_60, rel_path="tools/base")
+        self.assertTrue(formatted.startswith(subject_60))
+
+        aemu_60 = f"feat: {'a' * 54}\n\nBody.\n\nBug: 1\nTest: unit\n"
+        self.assertEqual(
+            detect_formatting_errors_in_string(aemu_60, dialect="aemu_semantic"), []
+        )
+
+        raw_73 = f"[Pairing] {'a' * 63}\n\nBody.\n\nBug: 1\nTest: unit\n"
+        studio_errs = detect_formatting_errors_in_string(raw_73, dialect="studio_bracket")
+        self.assertTrue(any(e.type == ErrorType.SUBJECT_TOO_LONG for e in studio_errs))
+        aemu_errs = detect_formatting_errors_in_string(
+            f"feat: {'a' * 67}\n\nBody.\n\nBug: 1\nTest: unit\n", dialect="aemu_semantic"
+        )
+        self.assertTrue(any(e.type == ErrorType.SUBJECT_TOO_LONG for e in aemu_errs))
+
+    def test_format_preserves_original_author_above_trailer_block(self):
+        raw = (
+            "feat(docs): Keep attribution above trailers\n\n"
+            "Explains what changed and why.\n\n"
+            "ORIGINAL_AUTHOR=joe_username\n\n"
+            "Bug: 123456\n"
+            "Test: unit\n"
+        )
+        formatted = format_commit_message_string(raw)
+        self.assertIn("ORIGINAL_AUTHOR=joe_username\n\nBug: 123456", formatted)
+        self.assertEqual(validate_commit_message(formatted), [])
+
+    def test_dialect_subject_limit_resolves_from_repo_root(self):
+        subject_60 = "[Pairing] A" + "a" * 49
+        raw_60 = f"{subject_60}\n\nBody.\n\nBug: 1\nTest: unit\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            studio_repo = make_remote_git_dir(
+                Path(tmp) / "studio-main" / "tools" / "base",
+                "https://android.googlesource.com/platform/tools/base",
+            )
+            self.assertEqual(
+                detect_formatting_errors_in_string(raw_60, repo_root=studio_repo), []
+            )
+            self.assertEqual(
+                detect_formatting_errors_in_string(raw_60, dialect="   ", repo_root=studio_repo), []
+            )
+            self.assertTrue(
+                format_commit_message_string(raw_60, repo_root=studio_repo).startswith(subject_60)
+            )
+            self.assertEqual(
+                validate_commit_message(raw_60, dialect="   ", repo_root=studio_repo), []
+            )
+            bad_dialect: Any = 123
+            with self.assertRaises(TypeError):
+                detect_formatting_errors_in_string(raw_60, dialect=bad_dialect)
+            with self.assertRaises(TypeError):
+                validate_commit_message(raw_60, dialect=bad_dialect)
+
+    def test_validate_commit_message_studio_flag_and_platform_codename(self):
+        studio_msg = (
+            "[Pairing] Allow sixty character studio bracket title easily\n\n"
+            "Explain the pairing fix briefly.\n\n"
+            "Bug: 123456\nTest: bazel test //tools/base/...\n"
+        )
+        self.assertEqual(validate_commit_message(studio_msg, dialect="studio_bracket"), [])
+        flag_errs = validate_commit_message(studio_msg + "Flag: EXEMPT bugfix\n", dialect="studio_bracket")
+        self.assertTrue(any("Flag:" in e for e in flag_errs), msg=flag_errs)
+
+        codename = sample_restricted_codename()
+        platform_msg = (
+            f"[Goldfish] Update {codename} host bridge\n\n"
+            "Body explains the update.\n\n"
+            "Bug: 123456\nTest: m test\n"
+        )
+        self.assertTrue(validate_commit_message(platform_msg, dialect="android_platform"))
+
+    def test_validate_commit_message_rejects_universal_forbidden_trailers(self):
+        for trailer in UNIVERSAL_FORBIDDEN_TRAILERS:
+            for dialect in ("aemu_semantic", "studio_bracket", "android_platform"):
+                with self.subTest(dialect=dialect, trailer=trailer):
+                    base = (
+                        "feat: Short title\n\nBody.\n\nBug: 1\nTest: unit\n"
+                        if dialect == "aemu_semantic"
+                        else "[Pairing] Short title\n\nBody.\n\nBug: 1\nTest: unit\n"
+                    )
+                    self.assertTrue(
+                        validate_commit_message(f"{base}{trailer}\n", dialect=dialect)
+                    )
+
+    def test_repo_root_expands_tilde_errors_and_resolves_relative_paths(self):
+        subject_60 = "[Pairing] A" + "a" * 49
+        raw_60 = f"{subject_60}\n\nBody.\n\nBug: 1\nTest: unit\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            msg_file = Path(tmp) / "msg.txt"
+            msg_file.write_text(raw_60, encoding="utf-8")
+
+            with self.assertRaises(ValueError):
+                validate_commit_message(raw_60, repo_root="~nosuchuser_999")
+            with self.assertRaises(ValueError):
+                validate_commit_message_file(msg_file, repo_root="~nosuchuser_999")
+            with self.assertRaises(ValueError):
+                detect_formatting_errors_in_string(raw_60, repo_root="~nosuchuser_999")
+            with self.assertRaises(ValueError):
+                format_commit_message_string(raw_60, repo_root="~nosuchuser_999")
+
+            base_dir = Path(tmp) / "studio-main" / "tools" / "base"
+            sibling_dir = Path(tmp) / "studio-main" / "tools" / "other"
+            base_dir.mkdir(parents=True)
+            sibling_dir.mkdir(parents=True)
+            with pushd(base_dir):
+                self.assertEqual(validate_commit_message(raw_60, repo_root="."), [])
+                self.assertEqual(validate_commit_message_file(msg_file, repo_root="."), [])
+                self.assertEqual(
+                    detect_formatting_errors_in_string(raw_60, repo_root="."), []
+                )
+            with pushd(sibling_dir):
+                self.assertEqual(
+                    validate_commit_message(raw_60, repo_root="../base"), []
+                )
+                self.assertEqual(
+                    detect_formatting_errors_in_string(raw_60, repo_root="../base"), []
+                )
+
+    def test_validate_commit_message_accepts_compact_known_trailers(self):
+        compact = "feat: Add widget\n\nBody.\n\nBug:123\nTest:unit\n"
+        self.assertEqual(validate_commit_message(compact), [])
+
+        spaced_colon = "feat: Add widget\n\nBody.\n\nBug : 123\nTest:unit\n"
+        errors = validate_commit_message(spaced_colon)
+        self.assertTrue(any("Bug:" in e for e in errors), errors)
 
 
 if __name__ == "__main__":

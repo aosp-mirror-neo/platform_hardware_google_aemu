@@ -37,7 +37,6 @@ def make_progress_callback(
             filled = int((pct / 100) * 20)
             bar = "█" * filled + "░" * (20 - filled)
 
-        # Truncate message to avoid visual overflow
         trunc_msg = msg[:50] + "..." if len(msg) > 50 else msg
         line = f"\r⏳ [{bar}] {current}/{total} ({pct}%) - {trunc_msg}\033[K"
         with lock:

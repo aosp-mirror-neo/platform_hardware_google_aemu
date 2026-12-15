@@ -28,6 +28,8 @@ import uuid
 
 import yaml
 
+from lib.workflow_runner_lease import probe_runner_lease
+
 try:
     from .state_store import (
         SessionMetadata,
@@ -63,7 +65,12 @@ def _build_subprocess_env(base_env: Optional[Dict[str, str]] = None) -> Dict[str
     env = dict(base_env if base_env is not None else os.environ)
     extra_paths = [
         p
-        for p in (str(_SRC_DIR), str(_EMU_DEV_CLI_DIR), str(_WORKFLOWS_DIR))
+        for p in (
+            str(_SRC_DIR),
+            str(_EMU_DEV_CLI_DIR / "core" / "src"),
+            str(_EMU_DEV_CLI_DIR),
+            str(_WORKFLOWS_DIR),
+        )
         if os.path.isdir(p)
     ]
     existing = env.get("PYTHONPATH", "")
@@ -285,7 +292,6 @@ def get_nested_context_val(ctx: Dict[str, Any], path: str) -> Any:
                 break
         if found:
             return curr
-    # Fallback: search across nested workflow metadata dicts
     for k, v in ctx.items():
         if isinstance(v, dict) and not k.startswith("_") and path in v:
             return v[path]
@@ -367,6 +373,33 @@ def _format_human_verify_prompt(prompt: str, active_continuation: str, state_id:
     )
 
 
+def _translate_grep_to_python(tokens: List[str]) -> List[str]:
+    """Translates simple grep invocations to Python when grep is absent on Windows."""
+    ignore_case = False
+    quiet = False
+    positional: List[str] = []
+    for tok in tokens[1:]:
+        if tok.startswith("-") and tok != "-":
+            if "i" in tok:
+                ignore_case = True
+            if "q" in tok:
+                quiet = True
+        else:
+            positional.append(tok)
+    if len(positional) < 2:
+        return tokens
+    pattern_str = positional[0]
+    files = positional[1:]
+    py_code = (
+        "import re, sys; "
+        f"pat = re.compile({pattern_str!r}, re.MULTILINE | ({int(ignore_case)} and re.IGNORECASE)); "
+        f"files = {files!r}; "
+        "matched = any(pat.search(open(f, encoding='utf-8', errors='replace').read()) for f in files); "
+        "sys.exit(0 if matched else 1)"
+    )
+    return [sys.executable, "-c", py_code]
+
+
 def build_cmd_args(cmd_spec: Union[str, List[str]], context: Dict[str, Any]) -> List[str]:
     """Constructs a parameterized list of command arguments for safe shell=False execution."""
     if isinstance(cmd_spec, list):
@@ -374,16 +407,28 @@ def build_cmd_args(cmd_spec: Union[str, List[str]], context: Dict[str, Any]) -> 
     else:
         raw_tokens = shlex.split(str(cmd_spec))
 
+    is_python_cmd = bool(raw_tokens and raw_tokens[0] in ("python3", "python"))
     pattern = re.compile(r"\{([a-zA-Z0-9_.-]+)\}")
-    tokens = [
-        pattern.sub(
-            lambda m: str(val) if (val := get_nested_context_val(context, m.group(1))) is not None else m.group(0),
-            tok,
+    tokens: List[str] = []
+    for idx, tok in enumerate(raw_tokens):
+        is_inline_code = is_python_cmd and idx > 0 and raw_tokens[idx - 1] == "-c"
+        tokens.append(
+            pattern.sub(
+                lambda m, inline=is_inline_code: (
+                    str(val).replace("\\", "/") if inline else str(val)
+                )
+                if (val := get_nested_context_val(context, m.group(1))) is not None
+                else m.group(0),
+                tok,
+            )
         )
-        for tok in raw_tokens
-    ]
-    if tokens and tokens[0] in ("python3", "python"):
+    if is_python_cmd:
         tokens[0] = sys.executable
+    elif os.name == "nt" and tokens and tokens[0] == "grep":
+        import shutil
+
+        if shutil.which("grep") is None:
+            tokens = _translate_grep_to_python(tokens)
     return tokens
 
 
@@ -410,10 +455,18 @@ def execute_init(init_spec: Dict[str, Any], init_context: Optional[Dict[str, Any
                 raise RuntimeError(
                     f"Init command for '{key}' failed with exit code {e.returncode}."
                 ) from None
+            if os.name == "nt" and re.match(r"^[A-Za-z]:[\\/]", output) and "\n" not in output:
+                output = os.path.normpath(output)
             metadata[key] = output
             ctx[key] = output
         elif isinstance(val, str):
             interpolated_val = interpolate(val, ctx)
+            if (
+                os.name == "nt"
+                and re.match(r"^[A-Za-z]:[\\/]", interpolated_val)
+                and "\n" not in interpolated_val
+            ):
+                interpolated_val = os.path.normpath(interpolated_val)
             metadata[key] = interpolated_val
             ctx[key] = interpolated_val
         else:
@@ -496,7 +549,6 @@ def resolve_workflow_file(target_name: str, base_hint: Optional[Path] = None) ->
             if c.is_file():
                 return c.resolve()
 
-    # Check state base dir for dynamically created custom workflows
     state_wf_dir = get_state_base_dir() / target_name
     if state_wf_dir.is_dir():
         wf_yaml = state_wf_dir / "workflow.yaml"
@@ -592,7 +644,6 @@ def init_workflow_session(
                 init_ctx[arg_name] = clean_val
                 initial_metadata[arg_name] = clean_val
 
-        # Also preserve any additional shared arguments or internal metadata keys passed in dict
         for k, v in args_input.items():
             if k not in declared_names and v is not None:
                 if k.startswith("_"):
@@ -605,7 +656,6 @@ def init_workflow_session(
         parser = build_init_argparser(f"emu-dev-cli workflow {wf_name} init", workflow_args)
         parsed_args = parser.parse_args(args_input)
 
-        # Smart positional swap: if workflow expects repo and commit
         arg_names = [a.get("name") for a in workflow_args if a.get("name")]
         if "repo" in arg_names and "commit" in arg_names:
             repo_val = getattr(parsed_args, "repo", None)
@@ -674,7 +724,11 @@ def init_workflow_session(
 
 def detect_active_conversation_id() -> Optional[str]:
     """Detects the active Jetski/Antigravity conversation ID from environment variables."""
-    for env_key in ("ANTIGRAVITY_CONVERSATION_ID", "JETSKI_CONVERSATION_ID"):
+    for env_key in (
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "JETSKI_CONVERSATION_ID",
+        "EMU_DEV_CLI_CONVERSATION_ID",
+    ):
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
@@ -885,7 +939,6 @@ def approve_workflow_session(
     metadata = state_data.setdefault("metadata", {})
     current_step = state_data.get("step", 0)
 
-    # If there is an active child sub-workflow, approve it recursively as well
     sub_wf = metadata.get("_sub_workflow")
     if isinstance(sub_wf, dict) and sub_wf.get("state_id") and sub_wf.get("name"):
         approve_workflow_session(
@@ -936,6 +989,61 @@ def execute_workflow_step(
     error_stream: Optional[TextIO] = None,
 ) -> int:
     """Executes a single step of a workflow using polymorphic WorkflowStep handlers."""
+    path = Path(spec_path).resolve()
+    spec = load_yaml(path)
+    wf_name = spec.get("name", path.stem).replace("_", "-")
+    effective_base_dir = resolve_default_state_base_dir(state_base_dir)
+    clean_id, state_file = resolve_state_file(effective_base_dir / wf_name, state_arg)
+    if not state_file or not state_file.is_file():
+        print(
+            f"Error: State file '{state_file}' does not exist.",
+            file=error_stream or sys.stderr,
+        )
+        return 1
+
+    store = WorkflowStateStore(effective_base_dir)
+    with store.acquire_active_runner_lease(clean_id, wf_name, state_file=state_file) as lease:
+        if not lease.acquired:
+            probe = probe_runner_lease(state_file)
+            owner_ctx = (
+                f"PID {probe.runner_pid}, lock '{lease.lock_path}'"
+                if probe.runner_pid is not None
+                else f"lock '{lease.lock_path}'"
+            )
+            print(
+                f"Error: Workflow '{wf_name}' (state {clean_id}) is already "
+                f"executing in another runner ({owner_ctx}). Wait for the "
+                f"active step to finish before re-running "
+                f"'emu-dev-cli workflow {wf_name} --state={clean_id}'.",
+                file=error_stream or sys.stderr,
+            )
+            return 1
+        return _execute_workflow_step_locked(
+            path=path,
+            spec=spec,
+            wf_name=wf_name,
+            clean_id=clean_id,
+            state_file=state_file,
+            state_base_dir=effective_base_dir if state_base_dir is not None else None,
+            continuation_cmd=continuation_cmd,
+            output_stream=output_stream,
+            error_stream=error_stream,
+        )
+
+
+def _execute_workflow_step_locked(
+    *,
+    path: Path,
+    spec: Dict[str, Any],
+    wf_name: str,
+    clean_id: str,
+    state_file: Path,
+    state_base_dir: Optional[Path],
+    continuation_cmd: Optional[str],
+    output_stream: Optional[TextIO],
+    error_stream: Optional[TextIO],
+) -> int:
+    """Executes one workflow step; caller must hold `SessionExecutionLease` for `state_file`."""
     try:
         from .steps import StepExecutionContext, WorkflowStepFactory
     except ImportError:
@@ -944,20 +1052,6 @@ def execute_workflow_step(
         except ImportError:
             from steps import StepExecutionContext, WorkflowStepFactory
 
-    path = Path(spec_path).resolve()
-    spec = load_yaml(path)
-    wf_name = spec.get("name", path.stem).replace("_", "-")
-    effective_base_dir = resolve_default_state_base_dir(state_base_dir)
-    state_dir = effective_base_dir / wf_name
-
-    clean_id, state_file = resolve_state_file(state_dir, state_arg)
-    if not state_file or not state_file.is_file():
-        print(
-            f"Error: State file '{state_file}' does not exist.",
-            file=error_stream or sys.stderr,
-        )
-        return 1
-
     state_data = load_state_yaml(state_file)
     metadata = state_data.setdefault("metadata", {})
     detected_cid = detect_active_conversation_id()
@@ -965,7 +1059,6 @@ def execute_workflow_step(
         metadata["conversation_id"] = detected_cid
         save_state_yaml(state_file, state_data)
 
-    # Support session-specific composed workflow YAML override
     custom_spec_path = metadata.get("_workflow_spec_path")
     if custom_spec_path and Path(custom_spec_path).is_file():
         path = Path(custom_spec_path).resolve()
@@ -980,7 +1073,6 @@ def execute_workflow_step(
 
     active_continuation = continuation_cmd or f"emu-dev-cli workflow {wf_name} --state={clean_id}"
 
-    # Build context for template interpolation
     context = dict(metadata)
     context["workflow_name"] = wf_name
     context["workflow_dir"] = str(path.parent)
@@ -1024,7 +1116,7 @@ def execute_workflow_step(
         active_continuation=active_continuation,
         context=context,
         execute_step_fn=execute_workflow_step,
-        state_base_dir=effective_base_dir if state_base_dir is not None else None,
+        state_base_dir=state_base_dir,
         output_stream=output_stream,
         error_stream=error_stream,
     )
@@ -1086,7 +1178,6 @@ def run_yaml_workflow(spec_path: Union[str, Path], argv: Optional[List[str]] = N
     args, extra_sub_args = parser.parse_known_args(argv)
 
     if args.subcommand == "init":
-        # Extract init arguments from argv after "init"
         init_idx = argv.index("init")
         init_argv = argv[init_idx + 1:]
         try:

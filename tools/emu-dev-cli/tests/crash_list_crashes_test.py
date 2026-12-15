@@ -117,7 +117,6 @@ class CrashListAndLinkTest(unittest.TestCase):
                 "bug_ids": "",
             },
         ]
-        # Simulate that PthreadWaiter::Wait-a030f826 was just linked via link-bug 10 seconds ago
         live_annotations = {
             "PthreadWaiter::Wait-a030f826": [
                 {

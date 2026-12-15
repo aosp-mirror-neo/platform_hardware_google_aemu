@@ -57,7 +57,6 @@ def format_markdown_table(headers: list, rows: list) -> str:
     str_rows = [[str(cell) for cell in row] for row in rows]
 
     num_cols = len(str_headers)
-    # Calculate max width for each column (minimum 3 chars for standard separator '---')
     col_widths = [
         max(3, get_display_width(str_headers[i])) for i in range(num_cols)
     ]
@@ -125,7 +124,6 @@ def print_result(
                 "total_nodes",
                 "action",
             ):
-                # Omit redundant summary lines when the structured markdown table already presents this data
                 continue
             elif isinstance(val, list):
                 print(f"  • {key}: [{len(val)} items]")

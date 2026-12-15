@@ -28,6 +28,8 @@ _CUR_DIR = Path(__file__).resolve().parent
 _TOOL_ROOT = _CUR_DIR.parent.parent
 _SRC_DIR = _TOOL_ROOT / "src"
 
+from core.actor_policy import ActorPolicy  # noqa: E402
+from core.errors import AuthError  # noqa: E402
 from core.git import GitService, ProdGitService  # noqa: E402
 from lib.gerrit_api import (  # noqa: E402
     DEFAULT_GERRIT_HOST,
@@ -36,6 +38,7 @@ from lib.gerrit_api import (  # noqa: E402
     render_comments_markdown,
     upload_cl,
 )
+from lib.gerrit_policy import require_gerrit_review_action  # noqa: E402
 from workflows.common.git_commit.verifier_cli import (  # noqa: E402
     CHECK_CLEAN_TREE,
     VerifierContext,
@@ -74,15 +77,35 @@ def upload_resolve_and_poll(
     poll_interval_sec: int = 15,
     wait_for_approval: bool = False,
     host: str = DEFAULT_GERRIT_HOST,
+    *,
+    actor_policy: ActorPolicy | None = None,
 ) -> int:
     """Uploads amended CL(s), posts staged replies, and polls Gerrit for new feedback.
 
     Returns:
       - `0` when all comments are resolved and no new unresolved comments arrived.
-      - `1` when an error occurred (dirty working tree, upload failure, API failure).
+      - `1` when an error occurred (policy block, dirty working tree, upload/API failure).
       - `2` (`loop_exit_code`) when new unresolved comments arrived during polling,
         after refreshing `queue_file` and `dossier_file` for the next review round.
     """
+    try:
+        policy = require_gerrit_review_action(
+            "address-review upload, reply, and thread resolution",
+            actor_policy=actor_policy,
+            remediation=(
+                "Interactive Gerrit upload/reply requires a verified human or "
+                "autonomous role-agent session (`can_review_gerrit`; unset "
+                "`AEMU_DISABLE_REMOTE_MUTATION` if set). For local-only fixes "
+                "without remote Gerrit upload/reply, use: "
+                "emu-dev-cli workflow address-review-local init"
+            ),
+        )
+    except AuthError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        if exc.remediation and exc.remediation not in str(exc):
+            print(f"Next step: {exc.remediation}", file=sys.stderr)
+        return 1
+
     q_path = Path(queue_file)
     d_path = Path(dossier_file)
     if not q_path.is_file():
@@ -90,7 +113,7 @@ def upload_resolve_and_poll(
         return 1
 
     q_data = json.loads(q_path.read_text(encoding="utf-8"))
-    client = GerritClient(host=host)
+    client = GerritClient(host=host, actor_policy=policy)
 
     uploaded_repos: set[str] = set()
     for cl_entry in q_data.get("cls") or []:
@@ -102,7 +125,7 @@ def upload_resolve_and_poll(
 
         if not skip_upload and str(repo_path) not in uploaded_repos:
             try:
-                upload_cl(repo_path, presubmit=presubmit)
+                upload_cl(repo_path, presubmit=presubmit, actor_policy=policy)
                 uploaded_repos.add(str(repo_path))
             except Exception as exc:
                 print(f"Error uploading CL in '{repo_path}': {exc}", file=sys.stderr)

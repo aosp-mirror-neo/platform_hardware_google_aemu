@@ -22,56 +22,24 @@ from pathlib import Path
 import re
 from typing import Any
 
+from commands.gerrit.ai_analysis_schema import (
+    ALTERNATIVE_VERDICTS,
+    EXPECTED_ANALYSIS_KEYS,
+    MAX_ALTERNATIVES,
+    SCOPE_ASSESSMENTS,
+    build_ai_analysis_response_payload,
+    is_ready_ai_analysis_entry,
+    normalize_ai_analysis_payload,
+    normalize_persisted_ai_analysis_entry,
+)
 from core.process import ProcessRunner, SubprocessRunner
 
 AI_ANALYSIS_PROMPT_HEADER: str = "[AEMU_INTANGIBLES_ANALYSIS v1"
 DEFAULT_ISSUES_CLI_BIN: str = "/google/bin/releases/issues-cli/issues"
 MAX_PROMPT_FILES: int = 24
 MAX_PROMPT_LINES_PER_FILE: int = 200
-MAX_ALTERNATIVES: int = 3
 MAX_BUG_IDS: int = 3
 MAX_BUG_CONTEXT_CHARS: int = 1600
-
-SCOPE_ASSESSMENTS: dict[str, dict[str, str]] = {
-    "root_cause": {
-        "label": "Fixes Root Cause",
-        "icon": "🎯",
-        "tone": "good",
-    },
-    "symptom_patch": {
-        "label": "Patches Symptom / Workaround",
-        "icon": "🩹",
-        "tone": "warn",
-    },
-    "incremental_step": {
-        "label": "Incremental Step",
-        "icon": "🧱",
-        "tone": "focus",
-    },
-    "feature_or_refactor": {
-        "label": "Design / Feature Choice",
-        "icon": "🧭",
-        "tone": "focus",
-    },
-}
-
-ALTERNATIVE_VERDICTS: dict[str, dict[str, str]] = {
-    "worth_asking": {
-        "label": "Worth Asking Author",
-        "icon": "💡",
-        "tone": "warn",
-    },
-    "viable_tradeoff": {
-        "label": "Viable Tradeoff",
-        "icon": "⚖️",
-        "tone": "focus",
-    },
-    "worse_fit": {
-        "label": "Rightly Avoided",
-        "icon": "✓",
-        "tone": "muted",
-    },
-}
 
 _BUG_ID_RE = re.compile(r"(?:(?:\bbug\s*[:=]\s*)|(?:\bb/))(\d{6,12})\b", re.IGNORECASE)
 _JSON_FENCE_RE = re.compile(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", re.IGNORECASE)
@@ -245,7 +213,10 @@ def build_ai_analysis_prompt(
         "is this CL trying to solve? Does it fix the root cause or patch a downstream symptom?\n"
         "  2. **Chosen Solution & Tradeoffs**: What core mechanism/strategy did the author pick, and what "
         "tradeoffs, coupling, complexity, or implicit assumptions does that choice bake in?\n"
-        "  3. **Alternative Solutions**: What 1-3 concrete alternative approaches in this codebase could "
+        "  3. **In Your Own Words, Blast Radius & State Delta**: Summarize in plain English what the CL "
+        "actually does (`in_your_own_words`), what callers/subsystems/runtime paths it affects (`blast_radius`), "
+        "and any state transitions, invariants, locks, or lifecycle deltas (`state_machine_delta`).\n"
+        "  4. **Alternative Solutions**: What 1-3 concrete alternative approaches in this codebase could "
         "have solved the same underlying problem? Be candid: highlight if an alternative looks cleaner/simpler "
         "(`worth_asking`), if both are reasonable engineering tradeoffs (`viable_tradeoff`), or why a "
         "tempting alternative would actually be worse (`worse_fit`).\n\n"
@@ -254,8 +225,11 @@ def build_ai_analysis_prompt(
         "{\n"
         '  "scope_assessment": "root_cause | symptom_patch | incremental_step | feature_or_refactor",\n'
         '  "bottom_line": "1 crisp sentence giving the high-level design verdict for the human reviewer.",\n'
+        '  "in_your_own_words": "2-3 plain-English sentences explaining what this CL actually does (not paraphrasing the commit message).",\n'
         '  "underlying_problem": "2-3 clear sentences explaining what actually went wrong or was missing in the system and why.",\n'
         '  "chosen_solution": "2-3 clear sentences explaining the strategy the author picked to solve it.",\n'
+        '  "blast_radius": "1-3 sentences covering affected callers, subsystems, configs, or runtime paths (and what is untouched).",\n'
+        '  "state_machine_delta": "1-3 sentences describing state transitions, locks, or invariant deltas (or empty string if stateless).",\n'
         '  "key_tradeoffs": [\n'
         '    "Concrete tradeoff, assumption, or architectural consequence #1",\n'
         '    "Concrete tradeoff or benefit #2"\n'
@@ -278,72 +252,6 @@ def build_ai_analysis_prompt(
     )
 
 
-def normalize_ai_analysis_payload(raw: dict[str, Any]) -> dict[str, Any]:
-    """Validates and normalizes the Agent's Intangibles JSON object for UI rendering."""
-    raw_scope = str(raw.get("scope_assessment") or "feature_or_refactor").strip().lower()
-    scope_key = raw_scope if raw_scope in SCOPE_ASSESSMENTS else "feature_or_refactor"
-    scope_meta = SCOPE_ASSESSMENTS[scope_key]
-
-    underlying_problem = str(raw.get("underlying_problem") or "").strip()
-    chosen_solution = str(raw.get("chosen_solution") or "").strip()
-    bottom_line = str(raw.get("bottom_line") or raw.get("summary") or "").strip()
-
-    raw_tradeoffs = raw.get("key_tradeoffs")
-    key_tradeoffs: list[str] = []
-    if isinstance(raw_tradeoffs, list):
-        key_tradeoffs = [str(x).strip() for x in raw_tradeoffs if str(x).strip()][:4]
-    elif isinstance(raw_tradeoffs, str) and raw_tradeoffs.strip():
-        key_tradeoffs = [raw_tradeoffs.strip()]
-
-    raw_alts = raw.get("alternatives")
-    alternatives: list[dict[str, Any]] = []
-    if isinstance(raw_alts, list):
-        for idx, item in enumerate(raw_alts[:MAX_ALTERNATIVES], start=1):
-            if not isinstance(item, dict):
-                continue
-            title = str(item.get("title") or "").strip()
-            how_it_works = str(item.get("how_it_works") or item.get("description") or "").strip()
-            tradeoff = str(item.get("tradeoff") or item.get("pros_cons") or "").strip()
-            if not title and not how_it_works:
-                continue
-            raw_verdict = str(item.get("verdict") or "viable_tradeoff").strip().lower()
-            verdict_key = (
-                raw_verdict if raw_verdict in ALTERNATIVE_VERDICTS else "viable_tradeoff"
-            )
-            verdict_meta = ALTERNATIVE_VERDICTS[verdict_key]
-            ask_prompt = str(item.get("ask_prompt") or "").strip() or (
-                f"Can you check the codebase to compare the alternative `{title}` "
-                f"({how_it_works}) against this CL's approach?"
-            )
-            review_draft = str(item.get("review_comment_draft") or "").strip() or (
-                f"Out of curiosity, did we consider {title.lower()}? ({how_it_works})"
-            )
-            alternatives.append({
-                "id": f"alt-{idx}",
-                "verdict": verdict_key,
-                "verdict_label": verdict_meta["label"],
-                "verdict_icon": verdict_meta["icon"],
-                "verdict_tone": verdict_meta["tone"],
-                "title": title or f"Alternative {idx}",
-                "how_it_works": how_it_works,
-                "tradeoff": tradeoff,
-                "ask_prompt": ask_prompt,
-                "review_comment_draft": review_draft,
-            })
-
-    return {
-        "scope_assessment": scope_key,
-        "scope_label": scope_meta["label"],
-        "scope_icon": scope_meta["icon"],
-        "scope_tone": scope_meta["tone"],
-        "bottom_line": bottom_line,
-        "underlying_problem": underlying_problem,
-        "chosen_solution": chosen_solution,
-        "key_tradeoffs": key_tradeoffs,
-        "alternatives": alternatives,
-    }
-
-
 def _extract_analysis_json_from_text(text: str) -> dict[str, Any] | None:
     """Extracts the Intangibles JSON object from an Agent `PLANNER_RESPONSE` string."""
     if not text:
@@ -354,11 +262,10 @@ def _extract_analysis_json_from_text(text: str) -> dict[str, Any] | None:
     last_brace = text.rfind("}")
     if first_brace >= 0 and last_brace > first_brace:
         candidates.append(text[first_brace : last_brace + 1])
-    expected_keys = {"underlying_problem", "chosen_solution", "alternatives", "bottom_line"}
     for raw_cand in candidates:
         try:
             parsed = json.loads(raw_cand)
-            if isinstance(parsed, dict) and (expected_keys & set(parsed.keys())):
+            if isinstance(parsed, dict) and (EXPECTED_ANALYSIS_KEYS & set(parsed.keys())):
                 return parsed
         except Exception:
             continue
@@ -434,3 +341,26 @@ def parse_ai_analysis_from_conversation(
     if latest_parsed is None:
         return None
     return normalize_ai_analysis_payload(latest_parsed)
+
+
+__all__ = [
+    "AI_ANALYSIS_PROMPT_HEADER",
+    "ALTERNATIVE_VERDICTS",
+    "DEFAULT_ISSUES_CLI_BIN",
+    "MAX_ALTERNATIVES",
+    "MAX_BUG_CONTEXT_CHARS",
+    "MAX_BUG_IDS",
+    "MAX_PROMPT_FILES",
+    "MAX_PROMPT_LINES_PER_FILE",
+    "SCOPE_ASSESSMENTS",
+    "build_ai_analysis_prompt",
+    "build_ai_analysis_response_payload",
+    "extract_bug_ids_from_text",
+    "fetch_buganizer_context",
+    "format_diff_for_intangibles_prompt",
+    "is_ready_ai_analysis_entry",
+    "normalize_ai_analysis_payload",
+    "normalize_persisted_ai_analysis_entry",
+    "parse_ai_analysis_from_conversation",
+    "resolve_local_repo_root",
+]

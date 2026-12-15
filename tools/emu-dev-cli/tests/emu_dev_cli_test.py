@@ -2,7 +2,6 @@ import unittest
 import os
 import sys
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.abspath(
     os.path.join(
         os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
@@ -40,7 +39,6 @@ class EmuDevCliTest(unittest.TestCase):
                     os.path.join(tmp_dir, "workflows", "hello_world_example", "workflow.yaml")
                 )
             )
-            # Verify copying when src and dst are the same directory does not raise SameFileError
             copy_src_to_release_lib(tmp_dir, tmp_dir)
 
     def test_prepare_environment(self):
@@ -122,18 +120,15 @@ Crashing Thread:
         subparsers = parser.add_subparsers(dest="subcommand")
         crash.register_parser(subparsers)
 
-        # Verify find-bug parsing
         args = parser.parse_args(["crash", "find-bug", "123456"])
         self.assertEqual(args.subcommand, "crash")
         self.assertEqual(args.crash_cmd, "find-bug")
         self.assertEqual(args.crash_id, "123456")
 
-        # Verify autofix parsing with dry-run
         args = parser.parse_args(["crash", "autofix", "654321", "--dry-run"])
         self.assertEqual(args.crash_cmd, "autofix")
         self.assertTrue(args.dry_run)
 
-        # Verify crash analyze subcommand parsing
         args = parser.parse_args(["crash", "analyze", "05d8356e2f800000"])
         self.assertEqual(args.subcommand, "crash")
         self.assertEqual(args.crash_cmd, "analyze")
@@ -148,7 +143,6 @@ Crashing Thread:
     def test_acquire_auth_token(self):
         from commands.crash import acquire_auth_token
 
-        # Test explicit user token with Bearer prefix stripping
         self.assertEqual(acquire_auth_token("Bearer my_test_token\n"), "my_test_token")
         self.assertEqual(acquire_auth_token("my_test_token"), "my_test_token")
 
@@ -165,22 +159,18 @@ Crashing Thread:
         from commands.crash import is_path_secure_user_owned
 
         with tempfile.TemporaryDirectory() as tmp_dir:
-            # 1. Secure directory (mode 0o700)
             os.chmod(tmp_dir, 0o700)
             self.assertTrue(is_path_secure_user_owned(tmp_dir, is_dir=True))
             self.assertFalse(
                 is_path_secure_user_owned(tmp_dir, is_dir=False)
-            )  # Mismatch: expected file
+            )
 
-            # 2. Insecure directory (mode 0o777)
             if os.name != "nt":
                 os.chmod(tmp_dir, 0o777)
                 self.assertFalse(is_path_secure_user_owned(tmp_dir, is_dir=True))
 
-                # Restore dir permissions for cleanup
                 os.chmod(tmp_dir, 0o700)
 
-            # 3. Secure file (mode 0o700)
             test_file = os.path.join(tmp_dir, "test.sh")
             with open(test_file, "w") as f:
                 f.write("#!/bin/sh\necho test\n")
@@ -188,20 +178,17 @@ Crashing Thread:
             self.assertTrue(is_path_secure_user_owned(test_file, is_dir=False))
             self.assertFalse(
                 is_path_secure_user_owned(test_file, is_dir=True)
-            )  # Mismatch: expected dir
+            )
 
-            # 4. Insecure file (group & other writable 0o777)
             if os.name != "nt":
                 os.chmod(test_file, 0o777)
                 self.assertFalse(is_path_secure_user_owned(test_file, is_dir=False))
 
-            # 5. Symlink check
             symlink_path = os.path.join(tmp_dir, "test_symlink.sh")
             os.chmod(test_file, 0o700)
             os.symlink(test_file, symlink_path)
             self.assertFalse(is_path_secure_user_owned(symlink_path, is_dir=False))
 
-            # 6. Non-existent path
             self.assertFalse(
                 is_path_secure_user_owned(
                     os.path.join(tmp_dir, "nonexistent.sh"), is_dir=False
@@ -215,7 +202,6 @@ Crashing Thread:
         import tempfile
         from unittest.mock import MagicMock, patch
 
-        # 1. update_cmd with json=True on success (stdout is strictly JSON, no progress banners)
         from commands.update_cmd import run_update_cmd
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -250,7 +236,6 @@ Crashing Thread:
             self.assertEqual(parsed["status"], "success")
             self.assertEqual(parsed["action"], "update")
 
-        # 2. docs with json=True
         from commands.docs import run_docs_index
 
         buf = StringIO()
@@ -263,7 +248,6 @@ Crashing Thread:
         self.assertEqual(parsed["status"], "success")
         self.assertEqual(parsed["action"], "docs index")
 
-        # 3. tidy add with json=True
         from commands.tidy.add_cmd import handle_tidy_add
 
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -282,7 +266,6 @@ Crashing Thread:
             self.assertEqual(parsed["status"], "success")
             self.assertEqual(parsed["action"], "tidy add")
 
-        # 4. crash autofix with json=True on dry_run
         from commands.crash.autofix import CrashAutofixCommand
         from core.context import ExecutionContext
 

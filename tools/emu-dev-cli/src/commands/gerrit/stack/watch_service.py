@@ -61,19 +61,16 @@ DEFAULT_WATCH_POLL_INTERVAL_SEC = 60
 DEFAULT_WATCH_TIMEOUT_SEC = 7200
 MAX_PING_LEDGER_ENTRIES = 500
 
-# Outcomes of a single poll; the command adds timeout, aborted, and interrupted.
 OUTCOME_COMPLETE = "complete"
 OUTCOME_IN_PROGRESS = "in_progress"
 OUTCOME_ATTENTION = "attention"
 
-# Blocker kinds from `gerrit stack status` that waiting will not fix.
 ATTENTION_BLOCKERS = frozenset({
     BLOCKER_PARENT_ABANDONED,
     BLOCKER_MERGE_CONFLICT,
     BLOCKER_CODE_REVIEW_VETO,
     BLOCKER_PRESUBMIT_FAILED,
 })
-# Presubmit states worth replacing with a rebase; a passed or running run is kept.
 _REBASE_PRESUBMIT_STATES = frozenset({PRESUBMIT_FAILED, PRESUBMIT_NOT_STARTED})
 
 EVENT_STATUS = "status"
@@ -406,14 +403,10 @@ class StackWatchService:
         self._ledger = ledger
         self._sync = StackSyncService(client, args.host, ctx)
         self._query: dict[str, Any] = {}
-        # The CL number that later polls re-read; a Change-Id could match cherry-picks.
         self._refresh_cl = ""
         self._previous: dict[int, ChangeStatus] = {}
-        # (CL, patch set) pairs already rebased or found up to date during this run.
         self._attempted_rebases: set[tuple[int, int]] = set()
-        # Conflicts stay on the attention list until the CL gets a new patch set.
         self._conflicts: dict[tuple[int, int], WatchEvent] = {}
-        # (CL, patch set) pairs replaced by a pushed rebase; their presubmit result is stale.
         self._superseded: set[tuple[int, int]] = set()
         self._iteration = 0
 
@@ -568,7 +561,6 @@ class StackWatchService:
         try:
             (result,) = self._sync.sync_chains([chain], self._sync_args(), local_branch=branch)
         except EmuCliError as exc:
-            # Forget the attempt so a later poll can retry once the cause is fixed.
             self._attempted_rebases -= plan.keys
             self._restore_checkout(branch, head)
             message = (

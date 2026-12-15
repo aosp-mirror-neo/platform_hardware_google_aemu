@@ -817,7 +817,6 @@ def analyze_single_build(
 
     tmp_dir = tempfile.mkdtemp(prefix=f"emu_prof_{build_id}_{target}_")
     try:
-        # 1. Download and parse BUILD_INFO if available
         try:
             bi_file = str(
                 ab_client.download_artifact(str(build_id), target, "BUILD_INFO", tmp_dir)
@@ -838,7 +837,6 @@ def analyze_single_build(
         except Exception as e:
             logger.debug("BUILD_INFO not available for %s/%s: %s", build_id, target, e)
 
-        # 2. Discover, download, and parse all stage profile artifacts under logs/bazel/
         profile_artifacts = discover_bazel_profile_artifacts(ab_client, str(build_id), target)
         parsed_stages: List[StageProfileMetrics] = []
         for artifact_path in profile_artifacts:
@@ -927,12 +925,9 @@ def annotate_regressions(history: List[BuildProfileMetrics]) -> Tuple[Optional[B
     bazel_times = sorted(m.bazel_wall_sec for m in valid if m.bazel_wall_sec > 0)
     ci_times = sorted(m.total_ci_sec for m in valid if m.total_ci_sec > 0)
 
-    # Use 25th percentile (fast normal builds) as baseline reference so that if 5/10 builds regressed,
-    # the baseline still reflects healthy build performance.
     base_bazel = bazel_times[max(0, len(bazel_times) // 4)] if bazel_times else 0.0
     base_ci = ci_times[max(0, len(ci_times) // 4)] if ci_times else 0.0
 
-    # Compute per-stage 25th percentile baselines
     stage_times_by_id: Dict[str, List[float]] = defaultdict(list)
     for m in valid:
         for s in m.stages:
@@ -944,7 +939,6 @@ def annotate_regressions(history: List[BuildProfileMetrics]) -> Tuple[Optional[B
         if times
     }
 
-    # Pick the most recent healthy build near the 25th percentile as the concrete baseline build
     baseline_candidates = [
         m for m in valid
         if (base_bazel <= 0 or m.bazel_wall_sec <= base_bazel * 1.25)
@@ -1094,7 +1088,6 @@ def compare_build_profiles(
         "remote_executions": regressed.remote_executions - baseline.remote_executions,
     }
 
-    # 0. Per-stage comparisons
     stage_ids_ordered: List[str] = []
     for s in baseline.stages + regressed.stages:
         if s.stage_id not in stage_ids_ordered:
@@ -1133,7 +1126,6 @@ def compare_build_profiles(
             ),
         })
 
-    # 1. Critical path item deltas (keyed by (stage_id, name) with stage-agnostic fallback)
     base_cp_by_stage: Dict[Tuple[str, str], float] = {}
     base_cp_by_name: Dict[str, float] = {}
     for item in baseline.critical_path_items:
@@ -1161,7 +1153,6 @@ def compare_build_profiles(
             })
     cp_regressions.sort(key=lambda x: -x["delta_sec"])
 
-    # 2. Mnemonic deltas
     base_mnem_map = {m.mnemonic: m for m in baseline.mnemonics}
     mnemonic_regressions: List[Dict[str, Any]] = []
     for m in regressed.mnemonics:
@@ -1186,7 +1177,6 @@ def compare_build_profiles(
             })
     mnemonic_regressions.sort(key=lambda x: -x["delta_total_sec"])
 
-    # 3. Git repository revision diffs between the chronologically older and newer build
     older, newer = (
         (baseline, regressed)
         if int(baseline.build_id or 0) <= int(regressed.build_id or 0)
@@ -1209,7 +1199,6 @@ def compare_build_profiles(
                     "commits": commits,
                 })
 
-    # 4. Synthesize actionable root-cause findings
     primary_causes: List[str] = []
     if deltas["queue_sec"] > 300:
         primary_causes.append(

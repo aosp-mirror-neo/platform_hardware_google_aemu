@@ -16,10 +16,12 @@ import re
 from pathlib import Path
 from typing import Optional, Tuple, List
 
+from core.actor_policy import ActorPolicy
 from core.git import GitService, ProdGitService
 from core.process import ProcessRunner, SubprocessRunner
 from lib.bazel import BazelRunner
-from lib.git_transaction import GitTransactionContext
+from lib.gerrit_api import upload_cl
+from lib.git_transaction import GitTransactionContext, resolve_git_repo_for_target
 from lib.path_utils import normalize_build_path
 from lib.tidy_types import RefactoringConfig, TidyDiagnostic
 
@@ -101,12 +103,10 @@ def _extract_rename_symbols(diagnostic: TidyDiagnostic) -> Tuple[str, str]:
     old_name = ""
     new_name = ""
 
-    # Pattern 1: invalid case style for <kind> 'foo'
     m_old = re.search(r"invalid case style for [^']*'([^']+)'", msg)
     if m_old:
         old_name = m_old.group(1).strip()
     else:
-        # Pattern 2: any single quoted word before 'to' or in message
         quotes = re.findall(r"'([^']+)'", msg)
         if quotes:
             old_name = quotes[0].strip()
@@ -117,7 +117,6 @@ def _extract_rename_symbols(diagnostic: TidyDiagnostic) -> Tuple[str, str]:
     if to_match:
         new_name = to_match.group(1).strip()
 
-    # If new_name not in message, retrieve from clang-tidy replacement
     if not new_name:
         for r in diagnostic.replacements:
             if r.replacement_text:
@@ -173,8 +172,11 @@ def finalize_transaction(
     upload: bool = False,
     checks: Optional[str] = None,
     *,
+    git_service: Optional[GitService] = None,
     process_runner: Optional[ProcessRunner] = None,
-) -> str:
+    actor_policy: Optional[ActorPolicy] = None,
+    repo_dir: Optional[Path | str] = None,
+) -> Optional[str]:
     """Squashes all verified transaction step commits into a single atomic changelist."""
     if isinstance(target, RefactoringConfig):
         cfg = target
@@ -202,14 +204,45 @@ def finalize_transaction(
         commit_msg += f"Test: bazel test {test_target}\n"
 
     final_commit = tx.finalize_and_squash(final_commit_msg=commit_msg)
+    short_sha = final_commit[:8] if final_commit else "none"
     print(
-        f"\n🎉 [Transaction Complete] Squashed all steps into atomic commit {final_commit[:8]}!"
+        f"\n🎉 [Transaction Complete] Squashed all steps into atomic commit {short_sha}!"
     )
 
-    if upload:
+    if upload and not final_commit:
+        print("ℹ️ No changes were committed; skipping Gerrit upload.")
+    elif upload:
         print("\n🚀 Uploading change to Gerrit...")
-        runner = process_runner or SubprocessRunner()
-        runner.run(["repo", "upload", ".", "--cbr", "-y"], check=True)
+        resolved_git: Optional[GitService] = git_service
+        if (
+            resolved_git is None
+            and process_runner is None
+            and isinstance(tx, GitTransactionContext)
+        ):
+            resolved_git = tx.git_service
+        if repo_dir is not None:
+            upload_repo = Path(repo_dir)
+        else:
+            root_hint = (
+                tx.workspace_root
+                if isinstance(tx, GitTransactionContext)
+                else None
+            )
+            upload_repo = resolve_git_repo_for_target(
+                target,
+                root_hint=root_hint,
+                git_service=resolved_git,
+                process_runner=process_runner,
+            )
+        upload_cl(
+            upload_repo,
+            presubmit=False,
+            git_service=resolved_git,
+            process_runner=process_runner,
+            actor_policy=actor_policy,
+            branch_current_only=True,
+            no_verify=False,
+        )
         print("🚀 Successfully uploaded change to Gerrit!")
     else:
         print("✨ Working tree is clean and ready for review.")

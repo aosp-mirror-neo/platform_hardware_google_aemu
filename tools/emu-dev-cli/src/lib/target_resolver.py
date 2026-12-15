@@ -49,7 +49,6 @@ def resolve_report_targets(runner: BazelRunner, target: str) -> List[str]:
         except Exception as e:
             logger.debug("Failed to query tidy targets for wildcard %s: %s", target, e)
 
-    # Single target logic
     if not target.endswith("_report") and not target.endswith(":tidy"):
         if ":" in target:
             pkg, name = target.split(":", 1)

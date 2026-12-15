@@ -4,6 +4,7 @@ load("@grpc-java//:java_grpc_library.bzl", "java_grpc_library")
 load("@protobuf//bazel:cc_proto_library.bzl", "cc_proto_library")
 load("@protobuf//bazel:java_proto_library.bzl", "java_proto_library")
 load("@protobuf//bazel:proto_library.bzl", "proto_library")
+load("//protos/services_v2:ts_proto.bzl", "ts_proto_library")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -48,4 +49,10 @@ py_grpc_library(
     srcs = [":ui_controller_service_proto"],
     grpc_library = "@pypi_aemu//grpcio",
     deps = [":ui_controller_service_py_proto"],
+)
+
+ts_proto_library(
+    name = "ui_controller_service_ts_proto",
+    proto = ":ui_controller_service_proto",
+    deps = ["@protobuf//:empty_proto"],
 )

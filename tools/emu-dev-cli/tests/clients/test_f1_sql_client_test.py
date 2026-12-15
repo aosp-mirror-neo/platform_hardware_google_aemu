@@ -104,7 +104,6 @@ class F1SqlClientTest(unittest.TestCase):
             default_accounting_group="android-emulator-f1",
         )
 
-        # 1. query_csv + query_scalar
         runner.queue_response(
             stdout=(
                 "Hint: Read the F1 skill first\n"
@@ -125,7 +124,6 @@ class F1SqlClientTest(unittest.TestCase):
             "SELECT bug_id FROM crash.prod.latest LIMIT 1;",
         )
 
-        # 2. query_jsonl with Capacitor table binding
         runner.queue_response(
             stdout=(
                 '{"target": "//emulator:test_测试", "total_runs": 12}\n'
@@ -148,11 +146,9 @@ class F1SqlClientTest(unittest.TestCase):
             self.assertEqual(rows[0]["target"], "//emulator:test_测试")
             self.assertEqual(rows[0]["total_runs"], 12)
 
-        # 3. Malformed JSONL raises ExecutionError
         with self.assertRaises(ExecutionError):
             parse_f1_jsonl_output("{invalid json line\n")
 
-        # 4. Non-zero subprocess exit raises SubprocessError (not swallowed)
         runner.queue_response(returncode=1, stderr="NOT_AUTHORIZED: missing group")
         with self.assertRaises(SubprocessError) as err_ctx:
             client.query_csv("SELECT 1")

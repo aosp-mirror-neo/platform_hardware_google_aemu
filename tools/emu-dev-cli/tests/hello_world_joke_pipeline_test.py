@@ -47,7 +47,6 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             env["EMU_DEV_CLI_WORKFLOW_STATE_DIR"] = str(state_dir)
             env["EMU_DEV_CLI_WORKFLOW_CACHE_DIR"] = str(cache_dir)
 
-            # 1. Initialize Pipeline Session
             init_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, "init"],
                 capture_output=True,
@@ -62,7 +61,6 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             parent_state_file = state_dir / "hello-world-joke-pipeline" / f"STATE-{pipeline_id}.yaml"
             self.assertTrue(parent_state_file.is_file())
 
-            # 2. First Run: Starts Step 0 (Child hello-world-example Step 0)
             res0 = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={pipeline_id}"],
                 capture_output=True,
@@ -70,12 +68,9 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
                 check=True,
                 env=env,
             )
-            # Must prompt to write name into hello-file
             self.assertIn("Please write your name in the file", res0.stdout)
-            # MUST rewrite continuation command to parent pipeline state ID
             self.assertIn(f'emu-dev-cli workflow hello-world-joke-pipeline --state={pipeline_id}', res0.stdout)
 
-            # Load parent state and verify child tracking
             p_state = load_state_yaml(parent_state_file)
             self.assertEqual(p_state["step"], 0)
             self.assertEqual(p_state["state"], "RUNNING")
@@ -83,16 +78,13 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             child1_id = p_state["metadata"]["_sub_workflow"]["state_id"]
             self.assertEqual(p_state["metadata"]["_sub_workflow"]["name"], "hello-world-example")
 
-            # Locate child hello-file
             child1_state_file = state_dir / "hello-world-example" / f"STATE-{child1_id}.yaml"
             c1_state = load_state_yaml(child1_state_file)
             hello_file = Path(c1_state["metadata"]["hello-file"])
             hello_file.parent.mkdir(parents=True, exist_ok=True)
 
-            # 3. Write Name to satisfy child Step 0
             hello_file.write_text("Name: Joshua Duong\n", encoding="utf-8")
 
-            # 4. Advance Step: Child hello-world-example advances to Step 1 (Joke)
             res1 = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={pipeline_id}"],
                 capture_output=True,
@@ -103,13 +95,11 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             self.assertIn("Write your best two-sentence joke", res1.stdout)
             self.assertIn(f'emu-dev-cli workflow hello-world-joke-pipeline --state={pipeline_id}', res1.stdout)
 
-            # 5. Append Joke to satisfy child Step 1
             hello_file.write_text(
                 "Name: Joshua Duong\nJoke: Why do programmers prefer dark mode? Because light attracts bugs!\n",
                 encoding="utf-8",
             )
 
-            # 6. Advance Step: Child 1 finishes, parent extracts outputs and advances to Step 1 (hello-world-joke-rating)
             res2 = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={pipeline_id}"],
                 capture_output=True,
@@ -117,19 +107,16 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
                 check=True,
                 env=env,
             )
-            # Prompt must now be for rating the joke
             self.assertIn("Please read the joke in", res2.stdout)
             self.assertIn("Write a review into", res2.stdout)
             self.assertIn(f'emu-dev-cli workflow hello-world-joke-pipeline --state={pipeline_id}', res2.stdout)
 
-            # Parent state should now be on step 1 with joke_file output populated
             p_state = load_state_yaml(parent_state_file)
             self.assertEqual(p_state["step"], 1)
             self.assertIn("hello-world-example", p_state["metadata"])
             self.assertIn("joke_file", p_state["metadata"]["hello-world-example"])
             self.assertEqual(p_state["metadata"]["hello-world-example"]["joke_file"], str(hello_file))
 
-            # Check child 2 tracking
             self.assertIn("_sub_workflow", p_state["metadata"])
             child2_id = p_state["metadata"]["_sub_workflow"]["state_id"]
             self.assertEqual(p_state["metadata"]["_sub_workflow"]["name"], "hello-world-joke-rating")
@@ -139,7 +126,6 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             rating_file = Path(c2_state["metadata"]["rating-file"])
             rating_file.parent.mkdir(parents=True, exist_ok=True)
 
-            # 7. Write review and rating to satisfy child 2 Step 0
             valid_review = (
                 "The programmer joke is clever, memorable, and well paced for engineering teams. "
                 "Pros: High relatability and clean punchline execution. "
@@ -149,7 +135,6 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             )
             rating_file.write_text(valid_review, encoding="utf-8")
 
-            # 8. Advance Step: Child 2 completes -> Parent advances to Step 2 (Completion) -> Pipeline reaches DONE!
             res3 = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={pipeline_id}"],
                 capture_output=True,
@@ -161,7 +146,6 @@ class TestHelloWorldJokePipelineWorkflow(WorkflowTestCase):
             self.assertIn(str(hello_file), res3.stdout)
             self.assertIn(str(rating_file), res3.stdout)
 
-            # Verify final parent state
             final_p_state = load_state_yaml(parent_state_file)
             self.assertEqual(final_p_state["state"], "DONE")
             self.assertIn("hello-world-joke-rating", final_p_state["metadata"])

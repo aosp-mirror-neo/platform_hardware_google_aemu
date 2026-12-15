@@ -21,7 +21,6 @@ from typing import Dict, List, Optional
 from core.git import GitService, ProdGitService
 from core.process import ProcessRunner, SubprocessRunner
 
-# Git trailer keys used for stateless crash recovery
 TRAILER_TRANSACTION = "Tidy-Transaction"
 TRAILER_ANCHOR = "Tidy-Anchor"
 TRAILER_LEVEL = "Tidy-Level"
@@ -48,13 +47,15 @@ def resolve_git_repo_for_target(
         goldfish_dir = root / "hardware" / "generic" / "goldfish"
         if (goldfish_dir / ".git").exists():
             return goldfish_dir
+    if target.startswith("@aemu//"):
+        aemu_dir = root / "hardware" / "google" / "aemu"
+        if (aemu_dir / ".git").exists():
+            return aemu_dir
 
-    # Check if root itself is inside a git repo
     top = git.top_level(cwd=root)
     if top is not None:
         return top
 
-    # Try resolving the target package path via bazel query --output=location
     base_target = (
         target[:-5]
         if target.endswith("_tidy")
@@ -74,7 +75,6 @@ def resolve_git_repo_for_target(
                 return curr
             curr = curr.parent
 
-    # Fallback: check common Android Emulator subprojects under superproject root
     for sub in [
         "hardware/generic/goldfish",
         "hardware/google/aemu",

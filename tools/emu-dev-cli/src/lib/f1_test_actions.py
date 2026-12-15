@@ -504,9 +504,6 @@ def query_studio_flaky_tests(
         ):
             continue
 
-        # Keep latest_build_id as the newest build, while pointing latest_invocation_id
-        # to the latest failed run when the active window has failures so triage and
-        # sponge inspect the failing invocation directly.
         effective_inv_id = (
             latest_failed_inv
             if failed_runs > 0 and latest_failed_inv

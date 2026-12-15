@@ -103,7 +103,6 @@ class FlakinessListTest(unittest.TestCase):
                 latest_failed_invocation_id="ff0bab7a-ff89-4b52-b9f4-54561f5bc86e",
             )
         ]
-        # Omitting --min-flake-rate and --window defaults to ADH zero-tolerance (>0% over window=250)
         args = self.parser.parse_args(
             [
                 "flakiness",

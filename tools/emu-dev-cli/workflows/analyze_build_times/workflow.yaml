@@ -1,8 +1,3 @@
-# Analyze Build Times Workflow (YAML)
-# Guides developers and AI agents through inspecting Android Build (go/ab)
-# build times and Bazel command.profile.gz traces across emu-main-next targets,
-# diagnosing regressions, and generating a structured root-cause report.
-
 name: analyze-build-times
 description: Analyze CI build times and Bazel command.profile.gz profiles across emu-main-next targets and diagnose regressions.
 

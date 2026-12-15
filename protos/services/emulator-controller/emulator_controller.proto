@@ -127,7 +127,8 @@ service EmulatorController {
     // Sets the state of the GPS in the emulator. This operation is asynchronous
     // and executed on the main looper. It updates the emulator's GPS location
     // (latitude, longitude, altitude, speed, bearing, and satellites) and sets
-    // the timestamp.
+    // the timestamp. If `signal_enabled` is set, it also turns the GPS signal
+    // on or off.
     //
     // Note: Setting the GPS position will not be immediately reflected in the user
     // interface. Android typically samples GPS at 1 Hz.
@@ -403,6 +404,8 @@ service EmulatorController {
     //    - "multidisplay": "available" or "unavailable" based on display pipe readiness.
     //    - "androidVersion": The Android version of the guest OS.
     //    - "hypervisorVersion": The hypervisor version used by the guest.
+    // - `platformConfig`: A map of key-value pairs describing the emulator hardware configuration.
+    // - `variant`: The emulator architecture variant (`QEMU2` by default, including older QEMU2 releases predating this field, or `QEMU`).
     //
     // This method returns `OK` (code 0) upon successful retrieval of the emulator status.
     rpc getStatus(google.protobuf.Empty) returns (EmulatorStatus) {}
@@ -1573,6 +1576,15 @@ message GpsState {
 
     // The number of satellites used to derive the fix
     int32 satellites = 7;
+
+    // Whether the emulated GPS receiver has a signal. While it is false the
+    // guest gets no location fixes, as if the device had lost its GPS signal,
+    // and `satellites` may read back as 0.
+    //
+    // Leave it unset in `setGps` to keep the current signal state. `getGps`
+    // always sets it on emulators that can toggle the signal, so a reply
+    // without it means the emulator cannot.
+    optional bool signal_enabled = 8;
 }
 
 message BatteryState {
@@ -1778,6 +1790,15 @@ message EntryList {
 }
 
 message EmulatorStatus {
+    enum EmulatorVariant {
+        // Classic QEMU 2.12-based Android Emulator (default, including older
+        // QEMU2 builds predating this field).
+        QEMU2 = 0;
+
+        // Modern upstream QEMU-based Android Emulator with the Goldfish plugin.
+        QEMU = 1;
+    }
+
     // The emulator version string.
     string version = 1;
 
@@ -1808,6 +1829,9 @@ message EmulatorStatus {
 
     // Configuration of the emulator hardware
     map<string, string> platformConfig = 8;
+
+    // [Output Only] The emulator architecture variant (e.g., QEMU2 vs. QEMU).
+    EmulatorVariant variant = 9;
 }
 
 message AudioFormat {

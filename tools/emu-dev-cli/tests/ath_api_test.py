@@ -120,7 +120,6 @@ class AthApiTest(unittest.TestCase):
         )
 
     def test_get_bazel_flags_for_target(self):
-        # Linux x64
         cmd, flags = get_bazel_flags_for_target(
             "//emulator/videobridge:in_process_media_provider_test",
             "emulator_linux_x64",
@@ -133,7 +132,6 @@ class AthApiTest(unittest.TestCase):
         self.assertIn("--runs_per_test=20", flags)
         self.assertNotIn("--build_manual_tests", flags)
 
-        # ETS and release targets should include --build_manual_tests
         _, ets_flags = get_bazel_flags_for_target(
             "@@goldfish_test+//ets:presubmit",
             "emulator_linux_x64",
@@ -149,7 +147,6 @@ class AthApiTest(unittest.TestCase):
         )
         self.assertIn("--build_manual_tests", release_flags)
 
-        # ASAN
         _, asan_flags = get_bazel_flags_for_target(
             "//emulator/videobridge:in_process_media_provider_test",
             "emulator_linux_x64_asan",
@@ -158,7 +155,6 @@ class AthApiTest(unittest.TestCase):
         self.assertIn("--config=asan", asan_flags)
         self.assertIn("--runs_per_test=10", asan_flags)
 
-        # TSAN
         _, tsan_flags = get_bazel_flags_for_target(
             "//emulator/videobridge:in_process_media_provider_test",
             "emulator_linux_x64_tsan",
@@ -166,7 +162,6 @@ class AthApiTest(unittest.TestCase):
         )
         self.assertIn("--config=tsan", tsan_flags)
 
-        # Windows
         _, win_flags = get_bazel_flags_for_target(
             "//emulator/videobridge:in_process_media_provider_test",
             "emulator_windows_x64",
@@ -175,7 +170,6 @@ class AthApiTest(unittest.TestCase):
         expected_win_config = "--config=rbe-win-x64" if sys.platform.startswith("linux") else "--config=windows"
         self.assertIn(expected_win_config, win_flags)
 
-        # Mac ARM64
         _, mac_flags = get_bazel_flags_for_target(
             "//emulator/videobridge:in_process_media_provider_test",
             "emulator_mac_aarch64",
@@ -187,19 +181,14 @@ class AthApiTest(unittest.TestCase):
 
         from lib.ath_api import calculate_stress_test_timeout
 
-        # Explicit timeout override
         self.assertEqual(calculate_stress_test_timeout(explicit_timeout=600), 600)
 
-        # Standard target: max(300, 180 + 1 * 12 * 1.0) -> 300
         self.assertEqual(calculate_stress_test_timeout(target="emulator_linux_x64", iterations=1), 300)
 
-        # Standard target, 20 iterations: max(300, 180 + 20 * 12 * 1.0) -> 420
         self.assertEqual(calculate_stress_test_timeout(target="emulator_linux_x64", iterations=20), 420)
 
-        # TSAN target, 20 iterations: max(300, 180 + 20 * 12 * 3.5) -> 1020
         self.assertEqual(calculate_stress_test_timeout(target="emulator_linux_x64_tsan", iterations=20), 1020)
 
-        # ASAN target, 50 iterations: max(300, 180 + 50 * 12 * 2.5) -> 1680
         self.assertEqual(calculate_stress_test_timeout(target="emulator_linux_x64_asan", iterations=50), 1680)
 
 
@@ -233,7 +222,7 @@ class AthApiTest(unittest.TestCase):
         self.assertEqual(rec.flake_rate_pct, 15.0)
         self.assertEqual(rec.latest_invocation_id, "I75500010177130681")
 
-    @patch("lib.oauth.OAuthTokenManager.get_token")
+    @patch("clients.oauth.OAuthTokenManager.get_token")
     def test_get_android_build_token(self, mock_get_token):
         mock_get_token.return_value = "mock_oauth2_token"
         token = get_android_build_token()
@@ -269,7 +258,6 @@ class AthApiTest(unittest.TestCase):
         }
         from lib.ath_api import fetch_ath_invocations
         invs = fetch_ath_invocations(target="all", days=1, mode="presubmit")
-        # Should query each of 5 supported target platforms
         self.assertEqual(mock_get.call_count, 5)
         self.assertTrue(len(invs) > 0)
 

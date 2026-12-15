@@ -41,6 +41,7 @@ export * from './core/telephony';
 export * from './core/screen_capture';
 export * from './core/camera';
 export * from './core/system';
+export * from './core/vehicle';
 export * from './core/client';
 
 // React Components & Hooks

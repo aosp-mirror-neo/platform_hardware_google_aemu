@@ -72,7 +72,6 @@ class DiscoveryBenchmarkTest(unittest.TestCase):
     def test_skill_md_covers_operational_cli_tasks_and_fits_single_view(self):
         self.assertTrue(self.skill_path.is_file())
         skill_text = self.skill_path.read_text(encoding="utf-8")
-        # Ensure SKILL.md fits within a single 46,080-byte view_file call without truncation
         self.assertLessEqual(
             len(skill_text.encode("utf-8")),
             45600,
@@ -82,7 +81,6 @@ class DiscoveryBenchmarkTest(unittest.TestCase):
         cli_tasks = [
             t for t in data.get("tasks", []) if t["workflow"] == "operational_cli"
         ]
-        # Combined text includes SKILL.md filename so file rubrics matching SKILL.md pass
         corpus = f"File: {self.skill_path.name}\n{skill_text}"
         for task in cli_tasks:
             scored = score_benchmark.score_rubric(corpus, task["rubric"])
@@ -118,7 +116,6 @@ class DiscoveryBenchmarkTest(unittest.TestCase):
         self.assertEqual(scored["missing_invariants"], [])
         self.assertEqual(scored["forbidden_violations"], [])
 
-        # If a forbidden pattern appears, pass_at_1 drops to 0 and recall drops by 1/6
         bad_text = full_text + "\nregistry->RegisterDevice(plug);"
         bad_scored = score_benchmark.score_rubric(bad_text, rubric)
         self.assertEqual(bad_scored["pass_at_1"], 0)
@@ -134,7 +131,6 @@ class DiscoveryBenchmarkTest(unittest.TestCase):
         self.assertLess(stats["p_t"], 0.001)
         self.assertLess(stats["p_wilcoxon"], 0.05)
 
-        # Tied absolute differences (+10, -10, +10, +20) should be order-invariant
         stats_a = score_benchmark.paired_t_and_wilcoxon(
             [10.0, 20.0, 30.0, 40.0], [20.0, 10.0, 40.0, 60.0]
         )

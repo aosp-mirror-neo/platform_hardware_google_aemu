@@ -1,7 +1,3 @@
-# Bug to Markdown Workflow (YAML)
-# Guides developers and agents to collect Buganizer details and generate
-# a standardized b<bug-number>.md file in the user cache directory.
-
 name: bug-to-markdown
 description: Collect bug information and write b<bug number>.md into user cache.
 
@@ -14,7 +10,6 @@ init:
   bug-markdown-file: "{cache-dir}/b{bug-number}.md"
 
 steps:
-  # Step 0: Prompt agent to collect bug details and verify output
   - step: 0
     title: Collect Bug Details
     prompt:
@@ -38,7 +33,6 @@ steps:
       - "Please verify your 'b{bug-number}.md' file in '{cache-dir}'."
     stuck_reason: "Failed to create a valid b{bug-number}.md with all required fields in {cache-dir} after {retries} retries."
 
-  # Step 1: Completion
   - step: 1
     title: Completion
     prompt:

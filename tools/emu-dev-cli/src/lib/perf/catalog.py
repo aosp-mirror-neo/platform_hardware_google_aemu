@@ -151,10 +151,11 @@ BUILTIN_SUITES: Dict[str, Dict[str, Any]] = {
     },
     "boot": {
         "description": (
-            "Cold boot wall-clock duration and guest boot phase breakdown (ro.boottime.init/zygote, uptime)"
+            "Cold boot wall-clock duration and guest boot phase breakdown (Factory First-Boot + Warm-Disk Cold Boot)"
         ),
         "workloads": [
             "cold_boot",
+            "cold_boot_warm_disk",
         ],
     },
     "snapshot": {
@@ -231,7 +232,7 @@ class ResolvedPerfTarget:
     """Represents a resolved target for `perf run` or `perf compare`."""
 
     spec: str
-    kind: str  # "json", "emulator_dir", "running_device"
+    kind: str
     label: str
     emulator_dir: Optional[str] = None
     emulator_bin: Optional[str] = None
@@ -239,7 +240,7 @@ class ResolvedPerfTarget:
     build_id: Optional[str] = None
     branch: Optional[str] = None
     pkg_revision: Optional[str] = None
-    engine: Optional[str] = None  # "qemu-next" or "qemu-now"
+    engine: Optional[str] = None
 
 
 def _append_unique(target: List[str], items: Sequence[str]) -> None:

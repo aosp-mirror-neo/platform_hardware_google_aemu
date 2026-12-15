@@ -22,6 +22,7 @@ from typing import Any
 
 from core.command import Command, CommandResult
 from core.context import ExecutionContext
+from lib.corp_sso import build_media_dry_run_payload
 from lib.output import ensure_utf8_stdio, print_result, print_status
 from lib.screencast import (
     get_platform_auth_hint,
@@ -92,36 +93,18 @@ def _emit_dry_run_result(
     json_mode: bool,
 ) -> CommandResult[dict[str, Any]]:
     """Emits `--dry-run` validation and corporate transport diagnostics."""
-    diag = inspect_transports()
-    has_gosso = bool(diag.get("gosso_bin"))
-    basename = os.path.basename(abs_path)
-    summary = (
-        f"Validated {basename} ({mime_type}, {size_bytes} bytes); "
-        f"ready to upload via {', '.join(diag['transports'])}"
-        if has_gosso
-        else f"Validated {basename}, but `gosso` was not found. {get_platform_auth_hint()}"
-    )
-    return print_result(
-        {
-            "status": "success" if has_gosso else "error",
-            "action": "screencast",
-            "dry_run": True,
-            "summary": summary,
-            "title": resolved_title,
-            "description": description_arg,
-            "source_file": abs_path,
-            "mime_type": mime_type,
-            "size_bytes": size_bytes,
-            "platform": diag["platform"],
-            "gosso_bin": diag["gosso_bin"] or "missing",
-            "available_transports": (
-                diag["transports"] if json_mode else ", ".join(diag["transports"])
-            ),
-            "exit_code": 0 if has_gosso else 1,
-        },
+    payload, is_error = build_media_dry_run_payload(
+        action="screencast",
+        abs_path=abs_path,
+        mime_type=mime_type,
+        size_bytes=size_bytes,
+        resolved_title=resolved_title,
+        diag=inspect_transports(),
+        auth_hint=get_platform_auth_hint(),
         json_mode=json_mode,
-        is_error=not has_gosso,
+        extra_fields={"description": description_arg},
     )
+    return print_result(payload, json_mode=json_mode, is_error=is_error)
 
 
 def run_screencast_cmd(args: argparse.Namespace) -> CommandResult[dict[str, Any]]:

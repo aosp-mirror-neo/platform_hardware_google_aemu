@@ -15,7 +15,6 @@
 
 #include "aemu/base/Compiler.h"
 
-#include "aemu/base/files/PathUtils.h"
 #include "aemu/base/system/Memory.h"
 #include "android/utils/debug.h"
 
@@ -88,7 +87,7 @@ private:
                              MemoryProfiler::MemoryUsageBytes change) {
         double megabyte = 1024.0 * 1024.0;
         derror("%s %s: %f mb current. change: %f mb",
-                c_str(tag).get(), c_str(stage).get(),
+                std::string(tag).c_str(), std::string(stage).c_str(),
                 (double)currentResident / megabyte, (double)change / megabyte);
     }};
 

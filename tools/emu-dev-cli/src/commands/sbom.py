@@ -30,14 +30,11 @@ from lib.output import format_markdown_table, print_result
 
 SPDX_VALIDATOR_BIN = "/google/bin/releases/opensource/tools/spdx_validator/validate"
 DEFAULT_SBOM_TARGET = "@goldfish//emulator:emulator_sbom_spdx"
-# Locations of DEFAULT_SBOM_TARGET's output relative to the workspace root, checked in order.
 DEFAULT_BUILTIN_SBOM_CANDIDATES = (
     "bazel-bin/external/goldfish+/emulator/sbom.spdx.json",
     "bazel-bin/external/goldfish/emulator/sbom.spdx.json",
     "bazel-bin/emulator/sbom.spdx.json",
 )
-# Files that identify a source workspace, strongest group first, so that an emu-main-next
-# checkout wins over a nested Bazel module such as hardware/generic/goldfish.
 _WORKSPACE_MARKERS = (
     (
         os.path.join("build", "bazel", "toplevel.MODULE.bazel"),
@@ -48,15 +45,17 @@ _WORKSPACE_MARKERS = (
 _MAIN_PACKAGE_ID = "SPDXRef-Package-main"
 _SPDX_ID_RE = re.compile(r"SPDXRef-[A-Za-z0-9.\-]+")
 _LICENSE_REF_RE = re.compile(r"LicenseRef-[A-Za-z0-9.\-]+")
-# Values that a relationship may use instead of an element identifier (SPDX 2.3, clause 11.1).
 _SPDX_NO_ELEMENT_VALUES = frozenset({"NONE", "NOASSERTION"})
 
 
 def _abspath(path: str) -> Optional[str]:
     """Returns the absolute form of a user-supplied path, or None if it cannot be resolved."""
     try:
-        return os.path.abspath(os.path.expanduser(path))
-    except OSError:  # Relative paths need os.getcwd(), which fails if the cwd was deleted.
+        expanded = os.path.expanduser(path)
+        if not os.path.isabs(expanded):
+            expanded = os.path.join(os.getcwd(), expanded)
+        return os.path.abspath(expanded)
+    except OSError:
         return None
 
 
@@ -80,7 +79,7 @@ def _resolve_workspace_dir(branch: str = "emu-main-next", source_dir: Optional[s
         return os.path.abspath(configured)
     try:
         cwd = os.path.realpath(os.getcwd())
-    except OSError:  # The current working directory was deleted.
+    except OSError:
         return None
     ancestors = [cwd]
     while os.path.dirname(ancestors[-1]) != ancestors[-1]:
@@ -215,7 +214,6 @@ def validate_spdx_structure(doc: Dict[str, Any], spdx_path: Optional[str] = None
         if not _as_str(lic.get("extractedText")):
             errors.append(f"Extracted license {license_id} has no extractedText")
 
-    # Identifiers that relationships may reference: the document, packages, files, snippets.
     element_ids = {"SPDXRef-DOCUMENT"}
     for key in ("files", "snippets"):
         element_ids.update(_as_str(item.get("SPDXID")) for item in _object_list(doc, key, errors))
@@ -428,7 +426,6 @@ def run_generate(args: argparse.Namespace) -> CommandResult:
         try:
             if out_abs is None:
                 raise OSError(f"cannot resolve {args.out!r}: the current directory no longer exists")
-            # Like cp, an existing directory or a trailing separator means "copy into this directory".
             if args.out.endswith(("/", os.sep)) or os.path.isdir(out_abs):
                 out_abs = os.path.join(out_abs, os.path.basename(built_sbom))
             os.makedirs(os.path.dirname(out_abs), exist_ok=True)
@@ -746,7 +743,7 @@ def run_diff(args: argparse.Namespace) -> CommandResult[dict[str, Any]]:
                 doc = json.load(f)
         except OSError as exc:
             error = f"Failed to read SBOM {path}: {exc}"
-        except ValueError as exc:  # json.JSONDecodeError and UnicodeDecodeError.
+        except ValueError as exc:
             error = f"Failed to parse SBOM JSON in {path}: {exc}"
         else:
             if not isinstance(doc, dict):

@@ -1,7 +1,3 @@
-# Custom Composed Workflow (YAML)
-# Placeholder specification for dynamically composed workflows created via the Workflow UI.
-# Individual sessions override their step definitions via metadata._workflow_spec_path.
-
 name: custom-workflow
 description: Dynamically composed multi-step workflow created via the Workflow UI.
 

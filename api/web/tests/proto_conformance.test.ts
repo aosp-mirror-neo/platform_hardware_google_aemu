@@ -31,6 +31,7 @@ import * as rtcService from '@android/emulator-services/webrtc_service';
 import * as sensorsService from '@android/emulator-services/sensors_service';
 import * as systemService from '@android/emulator-services/system_service';
 import * as telephonyService from '@android/emulator-services/telephony_service';
+import { VehicleServiceDefinition } from '../src/deprecated/v1/incubating/vehicle_service';
 
 interface ServiceDefinition {
   fullName: string;
@@ -67,6 +68,31 @@ const ALL_SERVICES: ServiceDefinition[] = GENERATED_MODULES.flatMap((module) =>
     .filter(([name]) => name.endsWith('ServiceDefinition'))
     .map(([, definition]) => definition as ServiceDefinition)
 );
+
+/**
+ * Incubating v1 services wrapped by `@android/web` clients. Kept separate from
+ * `ALL_SERVICES` so `services_v2` completeness and docstring checks stay scoped
+ * to `//protos/services_v2`.
+ */
+const INCUBATING_SERVICES: ServiceDefinition[] = [VehicleServiceDefinition];
+const INCUBATING_SERVICE_SET = new Set<ServiceDefinition>(INCUBATING_SERVICES);
+
+/** Normalizes incubating lowerCamelCase RPC names to `@android/web`'s PascalCase RPC convention. */
+function toPascalRpcName(name: string): string {
+  return name.charAt(0).toUpperCase() + name.slice(1);
+}
+
+/**
+ * Expected PascalCase client method names for `service`: exact `.proto` RPC
+ * names for `services_v2`, and PascalCase-normalized names for incubating v1
+ * services whose `.proto` declares `lowerCamelCase` RPCs.
+ */
+function expectedClientRpcNames(service: ServiceDefinition): Set<string> {
+  const normalize = INCUBATING_SERVICE_SET.has(service)
+    ? toPascalRpcName
+    : (name: string) => name;
+  return new Set(Object.values(service.methods).map((method) => normalize(method.name)));
+}
 
 /**
  * Locates the directory holding the compiled client sources. Resolving a known
@@ -217,7 +243,7 @@ function isClass(value: unknown): boolean {
  */
 function discoverClients(sources: Array<{ file: string; source: string }>) {
   const servicesByImpl = new Map<string, ServiceDefinition>(
-    ALL_SERVICES.map((service) => {
+    [...ALL_SERVICES, ...INCUBATING_SERVICES].map((service) => {
       const shortName = service.fullName.slice(service.fullName.lastIndexOf('.') + 1);
       return [`${shortName}ClientImpl`, service];
     })
@@ -272,7 +298,7 @@ describe('method naming mirrors the proto', () => {
 
     for (const { name, ctor, service } of clients) {
       if (!service) continue;
-      const rpcNames = new Set(Object.values(service.methods).map((method) => method.name));
+      const rpcNames = expectedClientRpcNames(service);
 
       for (const method of methodsOf(ctor)) {
         if (!/^[A-Z]/.test(method)) continue;
@@ -294,7 +320,7 @@ describe('method naming mirrors the proto', () => {
 
     for (const { name, ctor, service } of clients) {
       if (!service) continue;
-      const rpcNames = new Set(Object.values(service.methods).map((method) => method.name));
+      const rpcNames = expectedClientRpcNames(service);
 
       for (const method of methodsOf(ctor)) {
         if (/^[A-Z]/.test(method)) continue;

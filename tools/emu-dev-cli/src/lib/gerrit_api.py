@@ -12,17 +12,13 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gerrit REST API client and local Git workspace coordination utilities.
-
-Provides authenticated inspection of Gerrit changes, comment thread tree
-reconstruction, automated inline reply and thread resolution publishing,
-active review polling, and local repository checkout/upload operations.
-"""
+"""Gerrit REST API client and local Git workspace coordination utilities."""
 
 from __future__ import annotations
 
 import base64
 from collections import defaultdict
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 import gzip
@@ -34,7 +30,6 @@ import os
 from pathlib import Path
 import re
 import shutil
-import subprocess
 import threading
 import time
 from typing import Any, Callable
@@ -43,10 +38,16 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+from clients.oauth import OAuthTokenManager, get_ssl_context
+from core.actor_policy import ActorPolicy
 from core.git import GitService, ProdGitService
 from core.poller import poll_until
 from core.process import ProcessRunner, SubprocessRunner
-from lib.oauth import OAuthTokenManager, get_ssl_context
+from lib.gerrit_policy import (
+    require_change_edit_policy,
+    require_gerrit_review_action,
+)
+from lib.gerrit_upload import upload_cl as upload_cl
 from lib.workspace import WorkspacePathResolver
 
 logger = logging.getLogger(__name__)
@@ -331,6 +332,7 @@ class GerritClient:
         gob_curl_bin: str | None = None,
         prefer_cli: bool = False,
         urlopen: Callable[..., Any] | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         self.host = host.rstrip("/")
         self.api_host = self.host.replace(
@@ -340,6 +342,7 @@ class GerritClient:
         self._runner = runner
         self._gob_curl_bin = gob_curl_bin
         self._urlopen = urlopen
+        self._actor_policy = actor_policy
         self._urllib_auth_failed = bool(prefer_cli and token is None)
         self._conn_lock = threading.Lock()
         self._idle_conns: dict[str, list[http.client.HTTPSConnection]] = {}
@@ -348,6 +351,11 @@ class GerritClient:
             scopes=[GERRIT_OAUTH_SCOPE],
             env_vars=["GERRIT_TOKEN", "OAUTH2_TOKEN", "ANDROID_BUILD_TOKEN"],
         )
+
+    @property
+    def actor_policy(self) -> ActorPolicy | None:
+        """Returns the bound `ActorPolicy`, or `None` for fail-closed lazy lookup."""
+        return self._actor_policy
 
     def close(self) -> None:
         """Closes all pooled idle Keep-Alive HTTPS connections."""
@@ -465,8 +473,9 @@ class GerritClient:
                 self._urllib_auth_failed = True
             transport_errors.append("no OAuth token available")
             return None
+        auth_header = token if token.startswith("Basic ") else f"Bearer {token}"
         headers = {
-            "Authorization": f"Bearer {token}",
+            "Authorization": auth_header,
             "Accept": "application/json",
             "Accept-Encoding": "gzip",
         }
@@ -498,40 +507,21 @@ class GerritClient:
         allow_empty: bool = False,
     ) -> str | None:
         """Executes a `gob-curl` or `gosso` CLI fallback command with UTF-8 decoding."""
-        if self._runner is not None:
-            proc = self._runner.run(
-                cmd,
-                check=False,
-                timeout_sec=GERRIT_CLI_TIMEOUT_SEC,
-            )
-            if proc.timed_out:
-                transport_errors.append(f"{label} TimeoutExpired")
-                return None
-            if proc.returncode == 0 and (allow_empty or proc.stdout.strip()):
-                return proc.stdout
-            err_lines = (proc.stderr or "").strip().splitlines()
-            err_detail = f" ({err_lines[0].split('?', 1)[0]})" if err_lines else ""
-            transport_errors.append(f"{label} exit code {proc.returncode}{err_detail}")
+        runner = self._runner if self._runner is not None else SubprocessRunner()
+        proc = runner.run(
+            cmd,
+            check=False,
+            input_text="",
+            timeout_sec=GERRIT_CLI_TIMEOUT_SEC,
+        )
+        if proc.timed_out:
+            transport_errors.append(f"{label} TimeoutExpired")
             return None
-        try:
-            res = subprocess.run(
-                cmd,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                check=False,
-                timeout=GERRIT_CLI_TIMEOUT_SEC,
-            )
-        except (subprocess.TimeoutExpired, OSError) as exc:
-            transport_errors.append(f"{label} {type(exc).__name__}")
-            return None
-        if res.returncode == 0 and (allow_empty or res.stdout.strip()):
-            return res.stdout
-        err_lines = (res.stderr or "").strip().splitlines()
+        if proc.returncode == 0 and (allow_empty or proc.stdout.strip()):
+            return proc.stdout
+        err_lines = (proc.stderr or "").strip().splitlines()
         err_detail = f" ({err_lines[0].split('?', 1)[0]})" if err_lines else ""
-        transport_errors.append(f"{label} exit code {res.returncode}{err_detail}")
+        transport_errors.append(f"{label} exit code {proc.returncode}{err_detail}")
         return None
 
     def _try_cli_fallbacks(
@@ -723,8 +713,18 @@ class GerritClient:
         file_path: str,
         reviewed: bool = True,
         revision: str = "current",
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> bool:
-        """Marks or unmarks a file as reviewed for the authenticated user via `PUT`/`DELETE /changes/{id}/revisions/{rev}/files/{file}/reviewed`."""
+        """Marks or unmarks a file as reviewed for the authenticated user via `PUT`/`DELETE /changes/{id}/revisions/{rev}/files/{file}/reviewed`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_gerrit_review_action(
+            f"set file reviewed state on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         encoded_rev = urllib.parse.quote(str(revision).strip(), safe="")
         clean_path = str(file_path).strip()
@@ -907,17 +907,23 @@ class GerritClient:
         change_id: str | int,
         file_path: str,
         content: str | bytes,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Saves file content to a change edit via `PUT /changes/{id}/edit/{file_path}`."""
+        """Saves file content to a change edit via `PUT /changes/{id}/edit/{file_path}`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"save change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         encoded_file = urllib.parse.quote(file_path.strip(), safe="")
         endpoint = f"/a/changes/{encoded_id}/edit/{encoded_file}"
-        if isinstance(content, str):
-            content_bytes = content.encode("utf-8")
-        else:
-            content_bytes = content
-        b64_content = base64.b64encode(content_bytes).decode("ascii")
-        payload = {"binary_content": b64_content}
+        content_bytes = content.encode("utf-8") if isinstance(content, str) else content
+        payload = {"binary_content": base64.b64encode(content_bytes).decode("ascii")}
         raw_res = self._request_raw(endpoint, method="PUT", data=payload)
         return {
             "status": "ok",
@@ -933,12 +939,20 @@ class GerritClient:
         message: str,
         *,
         notify: str = "OWNER",
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Modifies the commit message of a change edit via `PUT /changes/{id}/message` with mandatory notify: OWNER."""
+        """Modifies the commit message of a change edit with mandatory notify: OWNER.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"edit commit message on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
-        endpoint = f"/a/changes/{encoded_id}/message"
         payload = {"message": message, "notify": notify or "OWNER"}
-        raw_res = self._request_raw(endpoint, method="PUT", data=payload)
+        raw_res = self._request_raw(f"/a/changes/{encoded_id}/message", method="PUT", data=payload)
         return {
             "status": "ok",
             "change_id": str(change_id),
@@ -953,12 +967,20 @@ class GerritClient:
         change_id: str | int,
         *,
         notify: str = "OWNER",
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Publishes the change edit as a new patchset via `POST /changes/{id}/edit:publish` with mandatory notify: OWNER."""
+        """Publishes the change edit as a new patchset with mandatory notify: OWNER.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"publish change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
-        endpoint = f"/a/changes/{encoded_id}/edit:publish"
         payload = {"notify": notify or "OWNER"}
-        raw_res = self._request_raw(endpoint, method="POST", data=payload)
+        raw_res = self._request_raw(f"/a/changes/{encoded_id}/edit:publish", method="POST", data=payload)
         return {
             "status": "ok",
             "change_id": str(change_id),
@@ -970,8 +992,18 @@ class GerritClient:
     def discard_change_edit(
         self,
         change_id: str | int,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> dict[str, Any]:
-        """Discards the active change edit via `DELETE /changes/{id}/edit`."""
+        """Discards the active change edit via `DELETE /changes/{id}/edit`.
+
+        When provided, `actor_policy` only narrows this client's bound policy.
+        """
+        require_change_edit_policy(
+            f"discard change edit on ag/{str(change_id).strip()}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id).strip(), safe="")
         endpoint = f"/a/changes/{encoded_id}/edit"
         raw_res = self._request_raw(endpoint, method="DELETE")
@@ -1028,17 +1060,26 @@ class GerritClient:
         change_id: str,
         replies: list[GerritReplyInput],
         top_message: str | None = None,
+        *,
+        actor_policy: ActorPolicy | None = None,
     ) -> list[dict[str, Any]]:
-        """Posts inline comment replies grouped by their target patchset.
+        """Posts inline comment replies grouped by patchset without voting labels.
 
         Voting on review labels (e.g. `Code-Review+2`) is intentionally unsupported
-        and blocked so agents can only reply to and resolve review comment threads.
+        and blocked so actors can only reply to and resolve review comment threads.
+        When provided, `actor_policy` only narrows this client's bound policy.
 
         @param change_id Gerrit CL number or Change-Id.
         @param replies List of `GerritReplyInput` objects specifying `comment_id`, `patch_set`, and `message`.
         @param top_message Optional top-level CL review summary message.
+        @param actor_policy Optional `ActorPolicy` narrowing this client's bound policy.
         @return List of Gerrit ReviewResult response dictionaries.
         """
+        require_gerrit_review_action(
+            f"post review replies on ag/{change_id}",
+            actor_policy=actor_policy,
+            ctx=self,
+        )
         encoded_id = urllib.parse.quote(str(change_id), safe="")
         by_patchset: dict[int, dict[str, list[dict[str, Any]]]] = defaultdict(
             lambda: defaultdict(list)
@@ -1057,6 +1098,7 @@ class GerritClient:
         for ps in sorted(by_patchset.keys()):
             payload: dict[str, Any] = {
                 "comments": dict(by_patchset[ps]),
+                "notify": "OWNER",
             }
             res = self._request_json(
                 f"/a/changes/{encoded_id}/revisions/{ps}/review",
@@ -1066,7 +1108,10 @@ class GerritClient:
             responses.append(res if isinstance(res, dict) else {})
 
         if top_message:
-            cur_payload: dict[str, Any] = {"message": top_message}
+            cur_payload: dict[str, Any] = {
+                "message": top_message,
+                "notify": "OWNER",
+            }
             res = self._request_json(
                 f"/a/changes/{encoded_id}/revisions/current/review",
                 method="POST",
@@ -1567,6 +1612,8 @@ def render_comments_markdown(
     repo_path: Path | None = None,
     queue_file: Path | str | None = None,
     context_lines: int = 4,
+    *,
+    local_only: bool = False,
 ) -> str:
     """Renders a compact, token-efficient Markdown dossier for a CL's comment threads."""
     cl_num = change_detail.get("_number", "?")
@@ -1633,16 +1680,14 @@ def render_comments_markdown(
             for mline in m.message.splitlines():
                 lines.append(f"    > {mline}")
 
-        if t.unresolved:
+        if t.unresolved and not local_only:
             q_arg = f' --queue-file "{queue_file}" --stage-only' if queue_file else ""
-            lines.extend(
-                [
-                    "- **Command to Record Reply:**",
-                    "  ```bash",
-                    f'  emu-dev-cli gerrit reply {cl_num} --comment-id "{t.leaf_id}" --message "Done: <concise explanation>" --resolve{q_arg}',
-                    "  ```",
-                ]
-            )
+            lines.extend([
+                "- **Command to Record Reply:**",
+                "  ```bash",
+                f'  emu-dev-cli gerrit reply {cl_num} --comment-id "{t.leaf_id}" --message "Done: <concise explanation>" --resolve{q_arg}',
+                "  ```",
+            ])
         lines.append("")
 
     return "\n".join(lines)
@@ -1750,53 +1795,3 @@ def _detect_git_remote(
     except Exception as exc:
         logging.getLogger(__name__).debug("Ignored error in _detect_git_remote: %s", exc)
     return f"https://googleplex-android.googlesource.com/{project_name}"
-
-
-def upload_cl(
-    repo_path: Path,
-    presubmit: bool = True,
-    *,
-    git_service: GitService | None = None,
-    process_runner: ProcessRunner | None = None,
-) -> dict[str, Any]:
-    """Configures `push.negotiate=false` and uploads the current branch via `repo upload`."""
-    git = git_service or ProdGitService(process_runner, default_cwd=repo_path)
-    runner = process_runner or (
-        git.process_runner if isinstance(git, ProdGitService) else SubprocessRunner()
-    )
-    git.set_config("push.negotiate", "false", cwd=repo_path, check=False)
-    cmd = ["repo", "upload", ".", "--cbr", "-y", "-o", "nokeycheck", "-o", "notify=OWNER"]
-    if presubmit:
-        cmd.extend(["--label", "Presubmit-Ready+1"])
-
-    res = runner.run(cmd, check=False, cwd=str(repo_path))
-    combined = (res.stdout or "") + "\n" + (res.stderr or "")
-    if res.returncode != 0:
-        upstream_match = re.search(
-            r"git branch --set-upstream-to\s+(\S+)", combined
-        )
-        if upstream_match:
-            upstream_ref = upstream_match.group(1).strip()
-            git.run_git(
-                ["branch", "--set-upstream-to", upstream_ref],
-                cwd=repo_path,
-                check=False,
-            )
-            res = runner.run(cmd, check=False, cwd=str(repo_path))
-            combined = (res.stdout or "") + "\n" + (res.stderr or "")
-
-    if res.returncode != 0 and "--no-verify" in combined and "--no-verify" not in cmd:
-        res = runner.run([*cmd, "--no-verify"], check=False, cwd=str(repo_path))
-        combined = (res.stdout or "") + "\n" + (res.stderr or "")
-
-    if res.returncode != 0:
-        raise RuntimeError(
-            f"repo upload failed in '{repo_path}' (exit {res.returncode}):\n{combined.strip()}"
-        )
-    return {
-        "status": "success",
-        "repo_path": str(repo_path),
-        "presubmit": presubmit,
-        "output": combined.strip(),
-    }
-

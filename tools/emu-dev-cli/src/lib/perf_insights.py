@@ -37,8 +37,8 @@ DEFAULT_RUN_CACHE_DIR = os.path.expanduser("~/.cache/emu-dev-cli/perf_runs")
 class SignificanceResult:
     """Statistical comparison verdict between a baseline and candidate metric."""
 
-    verdict: str  # "GAIN", "REGRESSION", "NOISE"
-    badge: str  # "🟢 GAIN", "🔴 REGRESSION", "⚪ NOISE"
+    verdict: str
+    badge: str
     pct_delta_p50: float
     pct_delta_mean: float
     t_stat: float = 0.0
@@ -156,7 +156,6 @@ def evaluate_ab_significance(
         se = math.sqrt(se_sq)
         if se > 0:
             t_stat = (c_mean - b_mean) / se
-            # Welch-Satterthwaite degrees of freedom
             num = se_sq * se_sq
             den = 0.0
             if b_n > 1 and b_std > 0:
@@ -168,10 +167,6 @@ def evaluate_ab_significance(
             t_crit = 2.2 if df < 10 else 1.96
             ci_95_pct = (t_crit * se / b_mean) * 100.0
 
-            # Non-parametric separation & order-statistic dominance check for small N >= 3:
-            # 1) Complete separation (`min(cand) > max(base)` or `max(cand) < min(base)`), or
-            # 2) Strict order-statistic dominance (`all(cs <= bs)` or `all(cs >= bs)` across sorted samples
-            #    when candidate CV <= 8% and baseline had a cold-iteration tail).
             if (
                 len(b_svals) >= 3
                 and len(c_svals) >= 3
@@ -190,8 +185,6 @@ def evaluate_ab_significance(
                     ):
                         p_val = min(p_val, 0.045)
     else:
-        # When stdev is not available (e.g. single sample or summary-only JSON),
-        # require at least 5% change to classify outside noise.
         p_val = 0.01 if abs(pct_p50) >= max(5.0, min_effect_pct) else 0.50
         ci_95_pct = max(b_cv, c_cv, 3.0)
 
@@ -281,7 +274,6 @@ def generate_diagnostic_insights(
     insights: List[str] = []
     prefix = f"[{label}] " if label else ""
 
-    # 1. Variance / Guest Settle Check
     noisy_tests: List[str] = []
     for t_name, t_data in tests.items():
         mean = float(t_data.get("wall_mib_s_mean", 0.0) or 0.0)
@@ -296,7 +288,6 @@ def generate_diagnostic_insights(
             "Consider `--settle-seconds 45` or `--boots 2`."
         )
 
-    # 2. Transport vs. Block I/O Isolation (tmpfs vs disk)
     for size in ("256MiB", "64MiB"):
         push_tmp = tests.get(f"push_{size}_tmpfs", {}).get("wall_mib_s_p50")
         push_dsk = tests.get(f"push_{size}_disk", {}).get("wall_mib_s_p50")
@@ -317,7 +308,6 @@ def generate_diagnostic_insights(
                 )
             break
 
-    # 3. Directional Asymmetry (push vs pull on tmpfs)
     for size in ("256MiB", "64MiB"):
         push_t = tests.get(f"push_{size}_tmpfs", {}).get("wall_mib_s_p50")
         pull_t = tests.get(f"pull_{size}_tmpfs", {}).get("wall_mib_s_p50")
@@ -336,7 +326,6 @@ def generate_diagnostic_insights(
                 )
             break
 
-    # 4. Bulk Bandwidth vs. Per-File Turnaround Latency (64MiB vs 100x1MiB dir)
     bulk_push = tests.get("push_64MiB_tmpfs", {}).get(
         "wall_mib_s_p50"
     ) or tests.get("push_64MiB_disk", {}).get("wall_mib_s_p50")
@@ -349,7 +338,6 @@ def generate_diagnostic_insights(
                 f"bandwidth (`{bulk_push:.1f} MiB/s`), indicating per-file STAT/OPEN round-trip latency."
             )
 
-    # 5. Host CPU Efficiency & Dominant Threads
     for t_name, t_data in tests.items():
         cpu_ms_mib = t_data.get("cpu_ms_per_mib")
         top_threads = t_data.get("top_threads_cpu_pct") or {}
@@ -363,7 +351,6 @@ def generate_diagnostic_insights(
             )
             break
 
-    # 6. Input Pipeline Decomposition (key_arrival_latency & touch_to_photon)
     key_test = tests.get("key_arrival_latency") or {}
     if "kernel_to_app_ms_p50" in key_test and "app_to_frame_ms_p50" in key_test:
         k2a = float(key_test["kernel_to_app_ms_p50"])
@@ -386,7 +373,6 @@ def generate_diagnostic_insights(
             f"Host gRPC/renderer readback `~{host_display_ms:.1f} ms`)."
         )
 
-    # 7. Raw Guest Storage vs. Sync IOPS (disk_seq_128mib & disk_rand_4k_fsync)
     dseq = tests.get("disk_seq_128mib") or {}
     drand = tests.get("disk_rand_4k_fsync") or {}
     if "write_mib_s_p50" in dseq or "iops_p50" in drand:
@@ -405,7 +391,6 @@ def generate_diagnostic_insights(
             f"💽 {prefix}**Guest `virtio-blk` Storage Profile**: " + "; ".join(parts) + "."
         )
 
-    # 8. Hypervisor EPT / Stage-2 Demand Paging & SMP Scaling
     mept = tests.get("mem_ept_page_fault") or {}
     if "pages_per_sec_p50" in mept:
         insights.append(
@@ -431,7 +416,6 @@ def generate_diagnostic_insights(
             f"⚡ {prefix}**vCPU & Hypervisor Scheduling**: " + "; ".join(cparts) + "."
         )
 
-    # 9. vCPU Guest vs. Hypervisor Exit Overhead Check
     for t_name, t_data in tests.items():
         k_exit = float(t_data.get("vcpu_kernel_exit_pct", 0.0) or 0.0)
         u_exit = float(t_data.get("vcpu_userspace_exit_pct", 0.0) or 0.0)

@@ -55,7 +55,7 @@ def protocol_stdio() -> Iterator[tuple[TextIO, TextIO]]:
         stdout_fd = sys.stdout.fileno()
         stderr_fd = sys.stderr.fileno()
     except (AttributeError, OSError, ValueError):
-        yield sys.stdin, sys.stdout  # No real file descriptors to protect.
+        yield sys.stdin, sys.stdout
         return
     protocol_in, protocol_out = os.dup(stdin_fd), os.dup(stdout_fd)
     empty_fd = os.open(os.devnull, os.O_RDONLY)
@@ -123,7 +123,6 @@ class McpServeCommand(Command[argparse.Namespace, dict[str, Any]]):
                 server_version=_installed_version(),
                 instructions=INSTRUCTIONS.format(cwd=os.getcwd()),
             ).serve()
-        # stdout belongs to the client until the end, so there is nothing to print.
         return CommandResult.success(
             {"tools": len(tools)},
             action=SERVE_ACTION,

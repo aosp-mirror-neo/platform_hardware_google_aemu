@@ -74,7 +74,6 @@ def apply_yaml_fixes(
         with open(file_path, "rb") as f:
             content = f.read()
 
-        # Sort in reverse offset order to prevent offset shifts
         sorted_reps = sorted(reps, key=lambda x: (-x.offset, -x.length))
         for rep in sorted_reps:
             prefix = content[: rep.offset]

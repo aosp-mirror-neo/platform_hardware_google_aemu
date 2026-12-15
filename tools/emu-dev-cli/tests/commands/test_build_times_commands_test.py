@@ -299,7 +299,6 @@ class BuildTimesCommandsTest(unittest.TestCase):
 
     def test_build_times_history_empty(self) -> None:
         fake_artifact = _FakeBuildTimesArtifactService()
-        # No builds in fake_artifact.list_builds -> empty history
         factory = FakeServiceFactory(services={SERVICE_ARTIFACT: fake_artifact})
         ctx = ExecutionContext.for_testing(factory=factory)
         cmd = BuildTimesHistoryCommand()
@@ -362,7 +361,6 @@ class BuildTimesCommandsTest(unittest.TestCase):
     def test_build_times_diagnose_explicit_baseline_and_regressed(self) -> None:
         fake_artifact = _FakeBuildTimesArtifactService()
         runner = FakeProcessRunner()
-        # Mock git log for repo revision changes
         runner.register_prefix(
             ["git", "log", "--oneline"],
             ProcessResult(

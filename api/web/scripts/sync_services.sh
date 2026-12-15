@@ -34,7 +34,7 @@ if [ -z "${EMU_ROOT}" ]; then
 fi
 
 echo "Building @android/emulator-services and deprecated v1/incubating protos with Bazel from ${EMU_ROOT}..."
-(cd "${EMU_ROOT}" && bazel build @@aemu+//api/web:emulator_services_node_module @@aemu+//protos/services/emulator-controller:emulator_controller_ts_proto @@aemu+//protos/services/incubating:incubating_ts_proto)
+(cd "${EMU_ROOT}" && bazel build @@aemu+//api/web:emulator_services_node_module @@aemu+//protos/client:grpc_endpoint_description_ts_proto @@aemu+//protos/services/emulator-controller:emulator_controller_ts_proto @@aemu+//protos/services/forwarder:service_forwarder_ts_proto @@aemu+//protos/services/incubating:incubating_ts_proto @@aemu+//protos/services/ui-controller:ui_controller_service_ts_proto)
 
 sync_generated_package() {
   local pkg_name="$1"
@@ -100,17 +100,23 @@ V1_DEST_DIR="${WEB_DIR}/src/deprecated/v1"
 INCUBATING_DEST_DIR="${V1_DEST_DIR}/incubating"
 mkdir -p "${V1_DEST_DIR}/google/protobuf" "${INCUBATING_DEST_DIR}/google/protobuf"
 
+copy_bazel_proto_file "protos/client/grpc_endpoint_description.ts" "${V1_DEST_DIR}/grpc_endpoint_description.ts"
 copy_bazel_proto_file "protos/services/emulator-controller/emulator_controller.ts" "${V1_DEST_DIR}/emulator_controller.ts"
+copy_bazel_proto_file "protos/services/forwarder/service_forwarder.ts" "${V1_DEST_DIR}/service_forwarder.ts"
+copy_bazel_proto_file "protos/services/ui-controller/ui_controller_service.ts" "${V1_DEST_DIR}/ui_controller_service.ts"
 cp "${WEB_DIR}/node_modules/@android/emulator-services/google/protobuf/empty.ts" "${V1_DEST_DIR}/google/protobuf/empty.ts"
 
 copy_bazel_proto_file "protos/services/incubating/avd/avd_service.ts" "${INCUBATING_DEST_DIR}/avd_service.ts"
 copy_bazel_proto_file "protos/services/incubating/car/car_service.ts" "${INCUBATING_DEST_DIR}/car_service.ts"
+copy_bazel_proto_file "protos/services/incubating/car/VehicleHalProto.ts" "${INCUBATING_DEST_DIR}/VehicleHalProto.ts"
+copy_bazel_proto_file "protos/services/incubating/car/sensor_session.ts" "${INCUBATING_DEST_DIR}/sensor_session.ts"
 copy_bazel_proto_file "protos/services/incubating/car/vehicle_service.ts" "${INCUBATING_DEST_DIR}/vehicle_service.ts"
 copy_bazel_proto_file "protos/services/incubating/modem/modem_service.ts" "${INCUBATING_DEST_DIR}/modem_service.ts"
 copy_bazel_proto_file "protos/services/incubating/recording/screen_recording_service.ts" "${INCUBATING_DEST_DIR}/screen_recording_service.ts"
 copy_bazel_proto_file "protos/services/incubating/sensor/sensor_service.ts" "${INCUBATING_DEST_DIR}/sensor_service.ts"
 copy_bazel_proto_file "protos/services/incubating/virtualscene/virtual_scene_service.ts" "${INCUBATING_DEST_DIR}/virtual_scene_service.ts"
 copy_bazel_proto_file "protos/services_v2/google/protobuf/empty.ts" "${INCUBATING_DEST_DIR}/google/protobuf/empty.ts"
+copy_bazel_proto_file "protos/services_v2/google/protobuf/timestamp.ts" "${INCUBATING_DEST_DIR}/google/protobuf/timestamp.ts"
 copy_bazel_proto_file "protos/services_v2/google/protobuf/wrappers.ts" "${INCUBATING_DEST_DIR}/google/protobuf/wrappers.ts"
 chmod -R u+w "${V1_DEST_DIR}"
 

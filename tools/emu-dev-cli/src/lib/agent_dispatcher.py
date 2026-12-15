@@ -126,7 +126,6 @@ class AgentDispatcher:
 
         rca_summary_path = sandbox_dir / "rca_summary.md"
 
-        # Check if valid cached report already exists
         if rca_summary_path.exists():
             existing_text = rca_summary_path.read_text(
                 encoding="utf-8", errors="replace"
@@ -139,7 +138,6 @@ class AgentDispatcher:
                 logging.getLogger(__name__).debug("Ignored error in dispatch_investigation: %s", exc)
 
         if self.is_agent_session_active():
-            # Mode A: Active Agent Session -> Dispatch Subagent via agentapi
             logger.info(
                 "Dispatching subagent via agentapi for %s (model=%s, profile=%s)",
                 record.test_identifier,
@@ -163,7 +161,6 @@ class AgentDispatcher:
                 )
             )
 
-            # Poll for completion
             start_time = time.time()
 
             def _check_rca_complete() -> bool:
@@ -218,7 +215,6 @@ class AgentDispatcher:
                 )
 
         else:
-            # Mode B: Standalone Mode -> Invoke Jetski CLI Directly
             standalone_bin = self.resolve_standalone_cli()
             if not standalone_bin:
                 raise RuntimeError(
@@ -293,7 +289,6 @@ class AgentDispatcher:
             )
             return False
 
-        # Mode A: Active Agent Session with Language Server IPC
         model_tier = "flash" if model in ("auto", "flash", "flash_lite") else "pro"
         logger.info(
             "Dispatching refactor step to subagent (model=%s, profile=%s)",

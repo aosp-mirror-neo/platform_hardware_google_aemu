@@ -1,8 +1,3 @@
-# Code Review: Unicode Strings & File Paths Workflow (YAML)
-# Reviews a commit for proper cross-platform Unicode string and file path handling
-# and verifies unit test coverage for non-ASCII UTF-8 strings/paths across
-# emu-main-next and emu-main-dev.
-
 name: review-unicode
 description: Review a commit for proper Unicode string and file path handling and Unicode unit test coverage across emu-main-next and emu-main-dev.
 

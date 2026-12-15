@@ -25,7 +25,7 @@ emu-dev-cli harness status
 
 1. **Deterministic Lifecycle Hooks (`hooks.json`)**:
    - **`PreToolUse` (`aemu-git-gerrit-guardrail`)**:
-     - Intercepts direct `git commit -m` / `git commit -F` commands and validates the commit message against `emu-dev-cli`'s Semantic Commit Message verifier (`<type>[optional scope]: <Description>`, `<= 50` char subject, mandatory explanatory body `<= 72` chars, `Bug:` and `Test:` footers, no `Tag=`/`CONV=`).
+     - Intercepts direct `git commit -m` / `git commit -F` commands and validates the commit message against `emu-dev-cli`'s Semantic Commit Message verifier (`<type>[optional scope]: <Description>`, `<= 72` char subject with `<= 50` preferred, mandatory explanatory body `<= 72` chars, `Bug:` and `Test:` footers, no `Tag=`/`CONV=`/`CONVERSATION=`/`AGY=`).
      - Intercepts `gerrit vote`, `gerrit messages post`, `gerrit comments publish`, and `gob-curl .../review` commands to enforce `--notify=OWNER` / `"notify": "OWNER"` (`b/567559614`).
    - **`PostToolUse` (`aemu-session-ledger-tracker`)**:
      - Tracks `emu-dev-cli launch emulator|mesh` and teardown commands in the per-conversation Session Ledger (`~/.cache/emu-dev-cli/harness/sessions/<conversationId>.json`).

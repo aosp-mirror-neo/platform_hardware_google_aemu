@@ -77,7 +77,6 @@ class F1TestActionsTest(unittest.TestCase):
         )
 
     def test_resolve_studio_window_and_min_flake_threshold(self):
-        # ADH defaults to window=250 and any flake (min_flake_rate=0.0, min_failed_runs=1)
         self.assertEqual(resolve_studio_window(None, None), 250)
         self.assertEqual(
             resolve_studio_window(
@@ -220,7 +219,6 @@ class F1TestActionsTest(unittest.TestCase):
             },
         ]
 
-        # Window 100 with min_flake_rate=0.5 -> only :test (1.0% on l100) matches
         recs_100 = query_studio_flaky_tests(
             target="studio-all",
             min_flake_rate=0.5,
@@ -239,7 +237,6 @@ class F1TestActionsTest(unittest.TestCase):
         self.assertEqual(recs_100[0].latest_build_id, "16630659")
         self.assertEqual(recs_100[0].latest_failed_build_id, "16630553")
 
-        # Window 250 with min_flake_rate=5.0 -> :package_test (27.2% on l250) matches
         recs_250 = query_studio_flaky_tests(
             target="studio-all",
             min_flake_rate=5.0,
@@ -252,7 +249,6 @@ class F1TestActionsTest(unittest.TestCase):
         )
         self.assertEqual(recs_250[0].flake_rate_pct, 27.2)
 
-        # Window 250 with min_flake_rate=0.0 and min_failed_runs=1 -> both rare (0.4%) and frequent (27.2%) match
         mock_exec.return_value.append(
             {
                 "ab_target": "studio-linux",

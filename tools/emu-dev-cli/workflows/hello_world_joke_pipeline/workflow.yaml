@@ -1,6 +1,3 @@
-# Hello World Joke Pipeline Workflow (YAML)
-# Composes hello-world-example and hello-world-joke-rating into an end-to-end pipeline.
-
 name: hello-world-joke-pipeline
 description: Generate a joke with hello-world-example, then review and rate it with hello-world-joke-rating.
 

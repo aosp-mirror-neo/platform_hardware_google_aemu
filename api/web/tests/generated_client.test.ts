@@ -33,6 +33,13 @@ import {
 } from '../src/deprecated/v1/incubating/avd_service';
 import { CarServiceClientImpl } from '../src/deprecated/v1/incubating/car_service';
 import {
+  EmulatorMessage,
+  MsgType,
+  Status,
+  VehicleAreaConfig,
+  VehiclePropStatus,
+} from '../src/deprecated/v1/incubating/VehicleHalProto';
+import {
   CellInfo,
   CellInfo_CellStandard,
   CellSignalStrength_CellSignalLevel,
@@ -45,8 +52,23 @@ import {
   PhysicalModelValue_PhysicalType,
   SensorServiceClientImpl,
 } from '../src/deprecated/v1/incubating/sensor_service';
+import {
+  SensorSession,
+  SensorSession_SensorRecord_PositionProto_PositionProvider,
+  SensorType,
+} from '../src/deprecated/v1/incubating/sensor_session';
 import { VehicleServiceClientImpl } from '../src/deprecated/v1/incubating/vehicle_service';
 import { VirtualSceneServiceClientImpl } from '../src/deprecated/v1/incubating/virtual_scene_service';
+import {
+  ForwardingRule,
+  ServiceForwarderClientImpl,
+} from '../src/deprecated/v1/service_forwarder';
+import {
+  ExtendedControlsStatus,
+  PaneEntry,
+  PaneEntry_PaneIndex,
+  UiControllerClientImpl,
+} from '../src/deprecated/v1/ui_controller_service';
 
 import { DeviceError } from '../src/core/auth';
 import { GrpcWebTransport } from '../src/core/transport';
@@ -66,6 +88,8 @@ describe('generated client compatibility', () => {
     const sensorService = new SensorServiceClientImpl(transport);
     const vehicleService = new VehicleServiceClientImpl(transport);
     const virtualScene = new VirtualSceneServiceClientImpl(transport);
+    const serviceForwarder = new ServiceForwarderClientImpl(transport);
+    const uiController = new UiControllerClientImpl(transport);
 
     expect(hypervisor).toBeDefined();
     expect(v1Controller).toBeDefined();
@@ -76,6 +100,8 @@ describe('generated client compatibility', () => {
     expect(sensorService).toBeDefined();
     expect(vehicleService).toBeDefined();
     expect(virtualScene).toBeDefined();
+    expect(serviceForwarder).toBeDefined();
+    expect(uiController).toBeDefined();
   });
 
   it('routes a unary call to the service and method named in the proto', async () => {
@@ -211,6 +237,134 @@ describe('generated client compatibility', () => {
     expect(cell.cellSignalStrength?.level).toBe(
       CellSignalStrength_CellSignalLevel.SIGNAL_STRENGTH_GREAT
     );
+  });
+
+  it('routes a ServiceForwarder unary call', async () => {
+    const transport = new FakeTransport();
+    transport.respondWith(new Uint8Array(0));
+
+    await new ServiceForwarderClientImpl(transport).registerForwarder(
+      ForwardingRule.fromPartial({
+        serviceUri: 'android.emulation.control.UiController',
+        endpoint: {
+          target: '127.0.0.1:12345',
+          requiredHeaders: [{ key: 'authorization', value: 'Bearer token' }],
+        },
+      })
+    );
+
+    expect(transport.lastCall.service).toBe('android.emulation.forwarding.ServiceForwarder');
+    expect(transport.lastCall.method).toBe('registerForwarder');
+  });
+
+  it('routes a UiController unary call', async () => {
+    const transport = new FakeTransport();
+    transport.respondWith(
+      ExtendedControlsStatus.encode(
+        ExtendedControlsStatus.fromPartial({ visibilityChanged: true })
+      ).finish()
+    );
+
+    const status = await new UiControllerClientImpl(transport).showExtendedControls(
+      PaneEntry.fromPartial({ index: PaneEntry_PaneIndex.BATTERY })
+    );
+
+    expect(transport.lastCall.service).toBe('android.emulation.control.UiController');
+    expect(transport.lastCall.method).toBe('showExtendedControls');
+    expect(status.visibilityChanged).toBe(true);
+  });
+
+  it('round-trips a recorded SensorSession proto', () => {
+    const encoded = SensorSession.encode(
+      SensorSession.fromPartial({
+        sessionMetadata: {
+          unixTimestampMs: 1700000000000,
+          sensors: [
+            SensorType.SENSOR_TYPE_CAR_PROPERTY,
+            SensorType.SENSOR_TYPE_PLATFORM_LOCATION,
+          ],
+          gnssStatusRegistered: true,
+        },
+        sensorRecords: [
+          {
+            timestampNs: 123456789,
+            locations: [
+              {
+                provider:
+                  SensorSession_SensorRecord_PositionProto_PositionProvider.GPS,
+                point: { latE7: 374179327, lngE7: -1220862334 },
+              },
+            ],
+            gnssStatuses: [{ numInView: 12, numUsedInFix: 8 }],
+          },
+        ],
+      })
+    ).finish();
+
+    const decoded = SensorSession.decode(encoded);
+
+    expect(decoded.sessionMetadata?.unixTimestampMs).toBe(1700000000000);
+    expect(decoded.sessionMetadata?.gnssStatusRegistered).toBe(true);
+    expect(decoded.sensorRecords).toHaveLength(1);
+    expect(decoded.sensorRecords[0].locations[0].point?.lngE7).toBe(-1220862334);
+    expect(decoded.sensorRecords[0].gnssStatuses[0].numUsedInFix).toBe(8);
+  });
+
+  it('round-trips a VehicleHalProto EmulatorMessage', () => {
+    const samplePropertyId = 0x11200407;
+    const globalAreaId = 0;
+    const int64Min = -9223372036854775808n;
+    const int64Max = 9223372036854775807n;
+    const sampleTimestampNs = 1700000000123456789n;
+
+    // Proto2 required fields with value 0 must still be emitted on the wire.
+    const getConfigWire = EmulatorMessage.encode(
+      EmulatorMessage.fromPartial({ msgType: MsgType.GET_CONFIG_CMD })
+    ).finish();
+    expect(Array.from(getConfigWire)).toEqual([0x08, 0x00]);
+    expect(EmulatorMessage.decode(getConfigWire).msgType).toBe(MsgType.GET_CONFIG_CMD);
+
+    const globalAreaWire = VehicleAreaConfig.encode(
+      VehicleAreaConfig.fromPartial({
+        areaId: globalAreaId,
+        minInt64Value: int64Min,
+        maxInt64Value: int64Max,
+      })
+    ).finish();
+    expect(globalAreaWire.length).toBeGreaterThan(0);
+    const decodedArea = VehicleAreaConfig.decode(globalAreaWire);
+    expect(decodedArea.areaId).toBe(globalAreaId);
+    expect(decodedArea.minInt64Value).toBe(int64Min);
+    expect(decodedArea.maxInt64Value).toBe(int64Max);
+
+    const encoded = EmulatorMessage.encode(
+      EmulatorMessage.fromPartial({
+        msgType: MsgType.SET_PROPERTY_CMD,
+        status: Status.RESULT_OK,
+        value: [
+          {
+            prop: samplePropertyId,
+            areaId: globalAreaId,
+            timestamp: sampleTimestampNs,
+            status: VehiclePropStatus.AVAILABLE,
+            int32Values: [1],
+            int64Values: [int64Min, int64Max],
+          },
+        ],
+      })
+    ).finish();
+
+    const decoded = EmulatorMessage.decode(encoded);
+
+    expect(decoded.msgType).toBe(MsgType.SET_PROPERTY_CMD);
+    expect(decoded.status).toBe(Status.RESULT_OK);
+    expect(decoded.value).toHaveLength(1);
+    expect(decoded.value[0].prop).toBe(samplePropertyId);
+    expect(decoded.value[0].areaId).toBe(globalAreaId);
+    expect(decoded.value[0].timestamp).toBe(sampleTimestampNs);
+    expect(decoded.value[0].status).toBe(VehiclePropStatus.AVAILABLE);
+    expect(decoded.value[0].int32Values).toEqual([1]);
+    expect(decoded.value[0].int64Values).toEqual([int64Min, int64Max]);
   });
 });
 

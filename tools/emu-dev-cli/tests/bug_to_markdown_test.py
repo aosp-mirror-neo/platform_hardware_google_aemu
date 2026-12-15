@@ -38,12 +38,10 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
         self.assertEqual(workflows["bug-to-markdown"]["name"], "bug-to-markdown")
         self.assertTrue(os.path.isfile(workflows["bug-to-markdown"]["target_path"]))
 
-        # Exact match succeeds
         main_path = find_workflow_main("bug-to-markdown")
         self.assertIsNotNone(main_path)
         self.assertTrue(os.path.isfile(main_path))
 
-        # Variations without exact match return None
         self.assertIsNone(find_workflow_main("bug_to_markdown"))
         self.assertIsNone(find_workflow_main("bug2md"))
         self.assertIsNone(find_workflow_main("bug-markdown"))
@@ -97,7 +95,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             with open(fpath, "w") as f:
                 f.write(sample)
 
-            # Specifying a different expected bug should fail
             res = subprocess.run(
                 [sys.executable, self.verifier_py, tmp_dir, "99999999"],
                 capture_output=True,
@@ -144,7 +141,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             env["EMU_DEV_CLI_WORKFLOW_STATE_DIR"] = tmp_state_dir
             env["EMU_DEV_CLI_WORKFLOW_CACHE_DIR"] = os.path.join(tmp_state_dir, "cache")
 
-            # 1. No arguments prints help
             help_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml],
                 capture_output=True,
@@ -155,7 +151,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             self.assertIn("usage:", help_res.stdout.lower())
             self.assertIn("init", help_res.stdout.lower())
 
-            # 2. Init without bug argument fails
             init_fail_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, "init"],
                 capture_output=True,
@@ -165,7 +160,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             self.assertNotEqual(init_fail_res.returncode, 0)
             self.assertIn("required: bug-number", init_fail_res.stderr)
 
-            # 3. Initialize session with bug argument
             init_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, "init", "b/987654"],
                 capture_output=True,
@@ -188,7 +182,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             cache_dir = state_data["metadata"]["cache-dir"]
             self.assertTrue(os.path.isdir(cache_dir))
 
-            # 4. Step 0 instruction prompt
             step0_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={state_id}"],
                 capture_output=True,
@@ -201,7 +194,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             self.assertIn("Bug number: 987654", step0_res.stdout)
             self.assertIn("Proposed Fix:", step0_res.stdout)
 
-            # 5. Failed verification attempt increments retries
             fail_res = subprocess.run(
                 [sys.executable, self.yaml_runner_py, self.workflow_yaml, f"--state={state_id}"],
                 capture_output=True,
@@ -211,7 +203,6 @@ class BugToMarkdownWorkflowTest(unittest.TestCase):
             self.assertEqual(fail_res.returncode, 1)
             self.assertIn("attempt 1 of 3", fail_res.stderr)
 
-            # 6. Write valid markdown file and verify completion
             test_file = os.path.join(cache_dir, "b987654.md")
             with open(test_file, "w") as f:
                 f.write(

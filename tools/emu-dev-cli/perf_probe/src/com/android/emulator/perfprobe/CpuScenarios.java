@@ -23,9 +23,6 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.locks.LockSupport;
 import org.json.JSONObject;
 
-/**
- * Explicit CPU compute scaling (1-thread vs N-vCPU threads) and cross-vCPU IPI wakeup benchmarks.
- */
 public final class CpuScenarios {
     private CpuScenarios() {}
 
@@ -82,15 +79,10 @@ public final class CpuScenarios {
         return (totalOps.get() / 1_000_000.0) / (elapsedNs / 1_000_000_000.0);
     }
 
-    /**
-     * Runs a deterministic 64-bit integer mixing workload on 1 thread vs N vCPU threads
-     * to measure single-core guest speed and multi-vCPU SMP scaling efficiency.
-     */
     public static JSONObject runComputeScaling(long phaseDurationMs) throws Exception {
         long clampedMs = Math.max(200L, Math.min(phaseDurationMs, 3000L));
         int vcpus = Math.max(1, Runtime.getRuntime().availableProcessors());
 
-        // Untimed JIT warmup so ART compiles runHashMixChunk before 1-thread measurement
         if (runHashMixChunk(1L, 500_000) == 42L) {
             System.nanoTime();
         }
@@ -109,12 +101,6 @@ public final class CpuScenarios {
         return res;
     }
 
-    /**
-     * Bounces a token back and forth between two threads using LockSupport.unpark/park,
-     * forcing cross-vCPU Linux futex/scheduler wakeups and RESCHEDULE_VECTOR IPI VM-exits.
-     * Uses 3 untimed warmup batches + 30 timed sub-batches of 100 exchanges and reports
-     * the median batch round-trip latency to filter out nested-KVM host preemption spikes.
-     */
     public static JSONObject runIpiPingPong(int exchanges) throws Exception {
         final int batchSize = 100;
         final int warmupBatches = 3;

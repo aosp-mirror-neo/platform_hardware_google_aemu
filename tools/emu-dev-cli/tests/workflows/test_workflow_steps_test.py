@@ -104,14 +104,12 @@ steps:
         )
         state_id = init_workflow_session(wf_file, {})
 
-        # 1. Initial call transitions INIT -> RUNNING and outputs step 0 prompt
         out0 = StringIO()
         with patch("sys.stdout", out0):
             rc0 = execute_workflow_step(wf_file, state_id)
         self.assertEqual(rc0, 0)
         self.assertIn("Step 0 Unicode 测试_🚀_é", out0.getvalue())
 
-        # 2. Second call runs verifier_cmd (passes) and enters HumanVerifyStep (WAITING_HUMAN)
         out1 = StringIO()
         with patch("sys.stdout", out1):
             rc1 = execute_workflow_step(wf_file, state_id)
@@ -120,7 +118,6 @@ steps:
         state_file = self.base_path / "state" / "unicode-wf" / f"STATE-{state_id}.yaml"
         self.assertEqual(load_state_yaml(state_file)["state"], "WAITING_HUMAN")
 
-        # 3. Approve session and advance into PassiveStep -> DONE
         ok, _ = approve_workflow_session(
             state_id=state_id,
             workflow_name="unicode-wf",
@@ -157,15 +154,12 @@ steps:
         state_id = init_workflow_session(wf_file, {})
         state_file = self.base_path / "state" / "loop-wf" / f"STATE-{state_id}.yaml"
 
-        # INIT -> RUNNING step 0
         with patch("sys.stdout", StringIO()):
             execute_workflow_step(wf_file, state_id)
-        # Step 0 passes -> advances to step 1
         with patch("sys.stdout", StringIO()):
             execute_workflow_step(wf_file, state_id)
         self.assertEqual(load_state_yaml(state_file)["step"], 1)
 
-        # Step 1 returns 2 -> loops back to step 0 with iteration=1
         out_loop = StringIO()
         with patch("sys.stdout", out_loop):
             rc = execute_workflow_step(wf_file, state_id)
@@ -175,7 +169,6 @@ steps:
         self.assertEqual(st["step"], 0)
         self.assertEqual(st["iteration"], 1)
 
-        # Advance to step 1 again; next loop hits max_iterations=2 -> STUCK
         with patch("sys.stdout", StringIO()):
             execute_workflow_step(wf_file, state_id)
         with patch("sys.stderr", StringIO()):
@@ -212,7 +205,6 @@ steps:
         custom_state_dir = self.base_path / "isolated_state_测试_🚀_é"
         store = WorkflowStateStore(custom_state_dir)
 
-        # 1. Save, load, update, list, and delete via WorkflowStateStore
         initial = WorkflowState(
             state="RUNNING",
             step=1,
@@ -250,7 +242,6 @@ steps:
         self.assertTrue(store.delete_session("sess01", workflow_name="demo-wf"))
         self.assertIsNone(store.load_session_state("sess01", workflow_name="demo-wf"))
 
-        # 2. Explicit state_base_dir and output_stream work without mutating os.environ or sys.stdout
         wf_file = self.base_path / "stream_wf.yaml"
         wf_file.write_text(
             """
@@ -278,7 +269,6 @@ steps:
         self.assertEqual(rc, 0)
         self.assertIn("Stream prompt 测试_🚀_é", buf.getvalue())
 
-        # 3. WorkflowRegistry caches scan results and invalidates when mtime changes
         wf_catalog_dir = self.base_path / "catalog_dir"
         sample_wf_dir = wf_catalog_dir / "sample_wf"
         sample_wf_dir.mkdir(parents=True)
@@ -297,7 +287,6 @@ steps:
         self.assertEqual(len(scan_calls), 1)
         self.assertEqual(res1, res2)
 
-        # Touch workflow.yaml mtime to trigger cache invalidation
         new_ns = sample_yaml.stat().st_mtime_ns + 10_000_000
         os.utime(sample_yaml, ns=(new_ns, new_ns))
         WorkflowRegistry.get_or_scan([str(wf_catalog_dir)], _fake_scanner)

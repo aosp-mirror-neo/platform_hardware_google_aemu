@@ -63,10 +63,8 @@ from workflows.core.yaml_runner import (
 )
 import yaml
 from commands.workflow import find_workflow_target, list_available_workflows
-from core.web.assets import (
-    StaticAssetResolver,
-    read_bounded_utf8_preview,
-)
+from core.web.assets import StaticAssetResolver
+from lib.formal import understand_prove_presenter
 from core.web.handler import JsonRequestHandler
 from core.web.router import Router, is_truthy_query_flag
 from core.web.security import (
@@ -85,7 +83,6 @@ from core.web.server import (
 )
 
 MAX_ARTIFACT_PREVIEW_BYTES = 128 * 1024
-# Linux caps a single command-line argument at 128 KiB, so prompts stay well below it.
 MAX_AGENT_PROMPT_BYTES = 64 * 1024
 _CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
 _UI_TOKEN_HINT = (
@@ -234,8 +231,13 @@ def get_workspace_roots() -> List[Path]:
 
 
 def get_artifact_roots() -> List[Path]:
-    """Returns the directories `/api/artifact` may read: workflow state, workflow cache and workspaces."""
-    return [get_state_base_dir(), get_workflow_cache_root()] + get_workspace_roots()
+    """Returns allowed `/api/artifact` roots (state, cache, ws, formal)."""
+    return list(
+        understand_prove_presenter.merge_artifact_roots(
+            [get_state_base_dir(), get_workflow_cache_root()]
+            + get_workspace_roots()
+        )
+    )
 
 
 def validate_agent_prompt(prompt: Any) -> Optional[str]:
@@ -255,7 +257,6 @@ def validate_agent_prompt(prompt: Any) -> Optional[str]:
     return None
 
 
-# In-memory registry of background jetski_cli processes spawned by this UI server
 _ACTIVE_AGENT_PROCS: Dict[str, subprocess.Popen] = {}
 _STARTING_AGENTS: set = set()
 _ACTIVE_CONV_PROCS: Dict[str, subprocess.Popen] = {}
@@ -391,7 +392,6 @@ def resolve_live_agent_status(
     if _is_session_agent_alive(state_id, metadata):
         return "RUNNING", "Agent process is actively running."
 
-    # Background agent process is not running. Check if transcript is mid-turn / interrupted.
     is_interrupted, interrupt_reason = _inspect_transcript_interruption(conv_id)
     if is_interrupted:
         if raw_status == "RUNNING" and state_file and state_file.is_file():
@@ -403,7 +403,6 @@ def resolve_live_agent_status(
                 logging.getLogger(__name__).debug("Ignored error in resolve_live_agent_status: %s", exc)
         return "INTERRUPTED", interrupt_reason
 
-    # If state file still claims RUNNING but no background process is alive
     if raw_status == "RUNNING":
         if wf_state == "RUNNING":
             reason = "Agent process is no longer running while workflow is still active. Poke the agent to continue."
@@ -460,7 +459,6 @@ def scan_all_sessions(
 
     available_wfs = list_available_workflows()
 
-    # Pass 1: Parse all sessions, and collect child IDs from parent sessions
     raw_sessions = []
     child_ids = set()
 
@@ -479,11 +477,9 @@ def scan_all_sessions(
                 data = load_state_yaml(state_file)
                 metadata = data.get("metadata", {})
 
-                # Check if this session is marked with a call stack indicating sub-workflow
                 call_stack = metadata.get("_call_stack", [])
                 is_sub = isinstance(call_stack, list) and len(call_stack) > 1
 
-                # Collect child IDs declared in parent
                 sub_wf = metadata.get("_sub_workflow")
                 if isinstance(sub_wf, dict) and sub_wf.get("state_id"):
                     child_ids.add(str(sub_wf["state_id"]))
@@ -499,13 +495,11 @@ def scan_all_sessions(
                 logging.getLogger(__name__).debug("Ignored error in scan_all_sessions: %s", exc)
                 continue
 
-    # Pass 2: Filter and build summaries
     for wf_name, state_id, state_file, data, metadata, mtime, iso_time, is_sub in raw_sessions:
         is_child = is_sub or (state_id in child_ids)
         if not include_sub_workflows and is_child:
             continue
 
-        # Count total steps from workflow definition if available
         total_steps = 0
         custom_spec_path = metadata.get("_workflow_spec_path")
         if custom_spec_path and Path(custom_spec_path).is_file():
@@ -523,7 +517,6 @@ def scan_all_sessions(
                 except Exception as exc:
                     logging.getLogger(__name__).debug("Ignored error in scan_all_sessions: %s", exc)
 
-        # Extract key user-facing arguments
         key_args = {}
         for k in ("bug-number", "bug_number", "repo", "joke-file"):
             if k in metadata and str(metadata[k]).strip():
@@ -554,7 +547,6 @@ def scan_all_sessions(
             "agent_status_reason": agent_reason,
         })
 
-    # Sort most recent first
     sessions.sort(key=lambda s: s["mtime"], reverse=True)
     return sessions
 
@@ -575,13 +567,14 @@ def extract_artifacts_from_metadata(
                 if k in ("_sub_workflow", "_sub_workflow_history", "_workflow_spec_path"):
                     continue
                 next_prefix = f"{prefix}.{k}" if prefix else k
-                # If entering a namespace dictionary (e.g. metadata["hello-world-example"])
                 sub_source = current_source or (k if isinstance(v, dict) and not k.startswith("_") else None)
                 _walk(v, next_prefix, sub_source)
         elif isinstance(data, (list, tuple)):
             for idx, item in enumerate(data):
                 _walk(item, f"{prefix}[{idx}]", current_source)
-        elif isinstance(data, str) and (data.startswith("/") or data.startswith("~")):
+        elif isinstance(data, str) and (
+            data.startswith("/") or data.startswith("~") or os.path.isabs(data)
+        ):
             p = Path(os.path.expanduser(data))
             if p.is_file():
                 canonical_path = str(p.resolve())
@@ -620,7 +613,6 @@ def get_session_detail(
     base_dir = state_base_dir or get_state_base_dir()
     state_file = base_dir / workflow_name / f"STATE-{state_id}.yaml"
     if not state_file.is_file():
-        # Fallback to .yml
         state_file = base_dir / workflow_name / f"STATE-{state_id}.yml"
         if not state_file.is_file():
             return None
@@ -630,7 +622,6 @@ def get_session_detail(
     current_step_idx = state_data.get("step", 0)
     metadata = state_data.get("metadata", {})
 
-    # Load workflow specification (check custom session spec override first)
     custom_spec_path = metadata.get("_workflow_spec_path")
     if custom_spec_path and Path(custom_spec_path).is_file():
         wf_file = Path(custom_spec_path).resolve()
@@ -647,7 +638,6 @@ def get_session_detail(
         s_title = raw_s.get("title") or raw_s.get("name") or f"Step {idx}"
         s_desc = raw_s.get("description", "")
 
-        # Determine step status
         if current_state == "DONE":
             status = "completed"
         elif current_state in ("STOPPED", "CANCELLED"):
@@ -673,7 +663,6 @@ def get_session_detail(
         else:
             status = "pending"
 
-        # Format prompt including custom_instructions
         interpolated_prompt = format_step_prompt(raw_s, metadata)
 
         step_custom = raw_s.get("custom_instructions", "")
@@ -693,7 +682,6 @@ def get_session_detail(
             "is_sub_workflow": "workflow" in raw_s,
         }
 
-        # Sub-workflow inspection
         if "workflow" in raw_s:
             sub_spec = raw_s["workflow"]
             if isinstance(sub_spec, str):
@@ -712,12 +700,10 @@ def get_session_detail(
             if child_name == "human-verify":
                 step_info["human_verify"] = True
 
-            # Check if this sub-workflow is currently active
             if active_sub_wf and active_sub_wf.get("parent_step") == idx:
                 child_id = active_sub_wf.get("state_id")
                 step_info["active_child"] = get_session_detail(child_name, child_id, base_dir, visited.copy())
 
-            # Check if archived in history
             matching_history = [h for h in sub_history if h.get("parent_step") == idx]
             if matching_history:
                 step_info["child_history"] = []
@@ -729,11 +715,9 @@ def get_session_detail(
 
         steps_detail.append(step_info)
 
-    # Discover referenced artifact files in metadata (recursive)
     seen_paths = set()
     artifacts = extract_artifacts_from_metadata(metadata, seen_paths=seen_paths)
 
-    # Aggregate artifacts from child executions into parent list
     for step_info in steps_detail:
         if step_info.get("active_child"):
             c_arts = step_info["active_child"].get("artifacts", [])
@@ -749,7 +733,6 @@ def get_session_detail(
                         seen_paths.add(c_art["path"])
                         artifacts.append(dict(c_art))
 
-    # Parent workflow resolution for sub-workflows
     parent_info = None
     if metadata.get("_parent_workflow") and metadata.get("_parent_state_id"):
         parent_info = {
@@ -880,7 +863,6 @@ def create_composed_session(
                 step_obj["custom_instructions"] = s_custom
             yaml_steps.append(step_obj)
 
-    # Append final passive completion step
     yaml_steps.append({
         "step": len(yaml_steps),
         "title": "Completion",
@@ -910,7 +892,6 @@ def create_composed_session(
         state_id_override=state_id,
         state_base_dir=base_dir,
     )
-    # Immediately enter Step 0 so the session starts active (RUNNING or WAITING_HUMAN)
     buf = io.StringIO()
     execute_workflow_step(
         spec_file,
@@ -983,7 +964,6 @@ def get_conversation_transcript(
 
     if conversation_id and str(conversation_id).strip():
         cid = str(conversation_id).strip()
-        # Prevent path traversal
         if "/" not in cid and "\\" not in cid and ".." not in cid:
             t_path = get_jetski_brain_dir() / cid / ".system_generated" / "logs" / "transcript.jsonl"
             if t_path.is_file():
@@ -1078,7 +1058,6 @@ def get_session_transcript(
                         resolved_cid = meta.get("conversation_id")
                     log_file = meta.get("agent-log-file")
                     agent_status, agent_status_reason = resolve_live_agent_status(state_id, data, sf)
-                    # Fallback to parent workflow if this is a sub-workflow
                     if not resolved_cid and meta.get("_parent_workflow") and meta.get("_parent_state_id"):
                         pwf = meta["_parent_workflow"]
                         psid = meta["_parent_state_id"]
@@ -1101,7 +1080,6 @@ def get_session_transcript(
         db_map = _query_conversation_summaries_db()
         db_row = db_map.get(resolved_cid)
         agent_status, agent_status_reason = resolve_conversation_status(resolved_cid, db_row=db_row)
-        # Check if there is a poke log file for standalone conversation
         poke_log = get_jetski_brain_dir() / resolved_cid / ".system_generated" / "logs" / "ui_poke.log"
         if poke_log.is_file():
             log_file = str(poke_log)
@@ -1236,7 +1214,6 @@ def _inspect_conversation_transcript_meta(
                         logging.getLogger(__name__).debug("Ignored error in _inspect_conversation_transcript_meta: %s", exc)
                         continue
 
-            # Read tail 16KB to inspect latest step
             seek_pos = max(0, size - 16384)
             f.seek(seek_pos)
             tail_text = f.read().decode("utf-8", errors="replace")
@@ -1357,7 +1334,6 @@ def scan_all_conversations(
     db_rows = _query_conversation_summaries_db(limit=limit)
     brain_dir = get_jetski_brain_dir()
 
-    # Map conversation_id -> linked workflow session
     wf_sessions = scan_all_sessions(state_base_dir=state_base_dir, include_sub_workflows=True)
     conv_to_wf: Dict[str, Dict[str, Any]] = {}
     for s in wf_sessions:
@@ -1376,7 +1352,6 @@ def scan_all_conversations(
                     "is_sub_workflow": s.get("is_sub_workflow", False),
                 }
 
-    # Combine conversation IDs from DB, workflow sessions, and fallback brain_dir
     candidate_ids: List[str] = list(db_rows.keys())
     seen_ids = set(candidate_ids)
 
@@ -1385,7 +1360,6 @@ def scan_all_conversations(
             candidate_ids.append(cid)
             seen_ids.add(cid)
 
-    # Only scan brain_dir on disk if DB had fewer entries than limit (e.g. in tests or standalone CLI)
     if len(candidate_ids) < limit and brain_dir.is_dir():
         brain_entries = []
         for d in brain_dir.iterdir():
@@ -1529,7 +1503,6 @@ def poke_conversation(
     except ValueError as exc:
         return False, str(exc)
 
-    # Check if this conversation is attached to an active workflow session
     wf_sessions = scan_all_sessions(state_base_dir=state_base_dir, include_sub_workflows=True)
     for s in wf_sessions:
         if s.get("conversation_id") == cid and s.get("state") in ("RUNNING", "STUCK", "INIT", "STOPPED"):
@@ -1553,7 +1526,6 @@ def poke_conversation(
         else "Your previous turn was interrupted or paused. Please continue from where you left off."
     )
 
-    # Resolve working directory from explicit cwd, DB workspace_uris, or current working directory
     effective_cwd = os.getcwd()
     if workspace_dir is not None:
         effective_cwd = str(workspace_dir)
@@ -1721,13 +1693,11 @@ def launch_jetski_for_session(
     )
     log_path = cache_dir / f"jetski_agent_{state_id}.log"
 
-    # Always attach to existing_conv_id if this session already has a conversation
     cmd = [jetski_bin, "--dangerously-skip-permissions", "--output-format", "stream-json"]
     if existing_conv_id:
         cmd.extend(["--conversation", str(existing_conv_id)])
     cmd.extend(["--prompt", prompt])
 
-    # Terminate any previous hung background stream-json process for this session
     prev_proc = _ACTIVE_AGENT_PROCS.pop(state_id, None)
     if prev_proc is not None and prev_proc.poll() is None:
         try:
@@ -1786,7 +1756,6 @@ def launch_jetski_for_session(
                         stripped = line.strip()
                         if not stripped:
                             continue
-                        # Attempt to parse stream-json for conversation_id and readable content
                         try:
                             obj = json.loads(stripped)
                             if isinstance(obj, dict):
@@ -2049,35 +2018,24 @@ class WorkflowUIHandler(JsonRequestHandler):
         })
 
     def handle_api_artifact(self, file_path: Optional[str]):
-        if not file_path:
-            self.send_json({"error": "Missing path parameter"}, status=400)
-            return
-        roots = get_artifact_roots()
-        p = resolve_within_roots(file_path, roots)
-        if p is None:
-            self.send_json({
-                "error": (
-                    f"Artifact path '{file_path}' is outside the directories the viewer can read "
-                    f"({_describe_roots(roots)}). {_WORKSPACE_ROOTS_HINT}"
-                )
-            }, status=403)
-            return
-        try:
-            preview = read_bounded_utf8_preview(
-                p,
-                roots,
-                max_bytes=MAX_ARTIFACT_PREVIEW_BYTES,
+        presenter = understand_prove_presenter
+        status, payload = presenter.present_artifact_http_response(
+            file_path,
+            get_artifact_roots(),
+            max_bytes=MAX_ARTIFACT_PREVIEW_BYTES,
+            outside_hint=_WORKSPACE_ROOTS_HINT,
+        )
+        self.send_json(payload, status=status)
+
+    def handle_api_understand_prove(
+        self, params: Optional[Dict[str, List[str]]] = None
+    ):
+        status, payload = (
+            understand_prove_presenter.present_understand_prove_http_response(
+                params, get_workspace_roots()
             )
-            if preview is None:
-                self.send_json({"error": f"Artifact '{p}' is outside allowed roots."}, status=403)
-                return
-            self.send_json(preview)
-        except FileNotFoundError:
-            self.send_json(
-                {"error": f"Artifact '{p}' does not exist or is not a regular file."}, status=404
-            )
-        except OSError as e:
-            self.send_json({"error": f"Failed to read artifact '{p}': {e}"}, status=500)
+        )
+        self.send_json(payload, status=status)
 
     def handle_api_session_create(self, body: Dict[str, Any]):
         steps = body.get("steps", [])
@@ -2088,7 +2046,6 @@ class WorkflowUIHandler(JsonRequestHandler):
         if not isinstance(steps, list) or len(steps) == 0:
             self.send_json({"error": "Please add at least one step to the workflow."}, status=400)
             return
-        # The session's repo becomes the agent's working directory.
         if isinstance(args, dict) and args.get("repo"):
             try:
                 args = {**args, "repo": str(resolve_workspace_dir(str(args["repo"])))}
@@ -2261,6 +2218,10 @@ def _register_workflow_ui_routes(router: Router) -> None:
     router.add_get("/api/workflows", lambda h, _r: h.handle_api_workflows())
     router.add_get(
         "/api/artifact", lambda h, r: h.handle_api_artifact(r.query_str("path") or None)
+    )
+    router.add_get(
+        "/api/understand-prove",
+        lambda h, r: h.handle_api_understand_prove(dict(r.query_params)),
     )
 
     router.add_post("/api/session/stop", lambda h, r: h.handle_api_session_stop(dict(r.body)))

@@ -1,17 +1,12 @@
-# Hello World Example Workflow (YAML)
-# An interactive, step-by-step example workflow demonstrating state persistence and agent guidance.
-
 name: hello-world-example
 description: An interactive, step-by-step example workflow demonstrating state persistence and agent guidance.
 
-# Initialization: generates a unique hello file and captures the path
 init:
   hello-file:
     cmd: >-
       python3 -c 'import random; p=f"{cache-dir}/hello-workflow-{random.randint(100000, 999999)}.txt"; open(p, "a").close(); print(p)'
 
 steps:
-  # Step 0: Name Entry
   - step: 0
     title: Write Name
     prompt:
@@ -24,7 +19,6 @@ steps:
       - 'Error: Name not found in {hello-file}. Workflow is now STUCK (retries reached {max_retries}). Please write your name in the file as "Name: <your name>" (make up a funny name if you want)'
     stuck_reason: "Failed to find 'Name: <your name>' in {hello-file} after {retries} retries."
 
-  # Step 1: Joke Entry
   - step: 1
     title: Write Joke
     prompt:
@@ -37,7 +31,6 @@ steps:
       - 'Error: Joke not found in {hello-file}. Workflow is now STUCK (retries reached {max_retries}). Below your name on a new line, Write your best two-sentence joke as "Joke: <your-joke>"'
     stuck_reason: "Failed to find 'Joke: <your-joke>' in {hello-file} after {retries} retries."
 
-  # Step 2: Completion
   - step: 2
     title: Completion
     prompt:

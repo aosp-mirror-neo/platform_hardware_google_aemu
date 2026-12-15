@@ -1,6 +1,3 @@
-# Code Review: Control Flow & Nesting Reduction Workflow (YAML)
-# Reviews a commit to simplify control flow, introduce guard clauses, and reduce nesting.
-
 name: review-control-flow
 description: Review a commit to simplify control flow, introduce guard clauses, and reduce nesting.
 

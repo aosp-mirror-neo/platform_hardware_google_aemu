@@ -18,7 +18,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
 )
@@ -89,7 +88,6 @@ class EmulatorLibTest(unittest.TestCase):
         self.assertEqual(emu_d, self.emu_dir)
 
     def test_resolve_emulator_executable_nested(self):
-        # When passed parent dir where emulator is a subdirectory: parent/emulator/emulator
         bin_path, emu_d = resolve_emulator_executable(self.temp_dir.name)
         self.assertEqual(bin_path, self.emu_bin)
         self.assertEqual(emu_d, self.emu_dir)

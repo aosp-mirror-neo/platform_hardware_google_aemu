@@ -19,43 +19,50 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
-import json
-import logging
 import os
 from pathlib import Path
-import platform
 import threading
 from typing import Any, TYPE_CHECKING, TypeVar
 
+from core.actor_policy import (
+    ActorKind as ActorKind,
+    ActorPolicy as ActorPolicy,
+    CredentialProbeRoots as CredentialProbeRoots,
+    HostUidClassification as HostUidClassification,
+    PrePushHook as PrePushHook,
+    PrincipalResolution as PrincipalResolution,
+    StateGateMode as StateGateMode,
+    resolve_actor_policy as resolve_actor_policy,
+)
+from core.context_config import (
+    BAZEL_REPO_DIRS as BAZEL_REPO_DIRS,
+    CONFIG_ERROR_CODE_CORRUPT as CONFIG_ERROR_CODE_CORRUPT,
+    DEFAULT_BRANCH_MAIN_NEXT as DEFAULT_BRANCH_MAIN_NEXT,
+    DEFAULT_CODESEARCH_URLS as DEFAULT_CODESEARCH_URLS,
+    ENV_CONFIG_PATH as ENV_CONFIG_PATH,
+    HOST_LINUX_X64 as HOST_LINUX_X64,
+    HOST_MAC_ARM64 as HOST_MAC_ARM64,
+    HOST_MAC_X64 as HOST_MAC_X64,
+    HOST_WINDOWS_X64 as HOST_WINDOWS_X64,
+    detect_host_platform as detect_host_platform,
+    empty_user_config_dict as empty_user_config_dict,
+    load_user_config_dict as load_user_config_dict,
+    normalize_user_config_dict as normalize_user_config_dict,
+    resolve_user_config_path as resolve_user_config_path,
+)
 from core.errors import ExecutionError, UsageError
 from core.events import EventBus
 from core.git import FakeGitService, GitService, ProdGitService
 from core.process import FakeProcessRunner, ProcessRunner, SubprocessRunner
 
 if TYPE_CHECKING:
-    from clients.agent_runtime_service import (
-        AgentRuntimeService,
-        FakeAgentRuntimeService,
-    )
-    from clients.artifact_service import (
-        ArtifactService,
-        FakeArtifactService,
-    )
-    from clients.buganizer_service import (
-        BuganizerService,
-        FakeBuganizerService,
-    )
-    from clients.chat_service import (
-        ChatNotificationService,
-        FakeChatNotificationService,
-    )
-    from clients.f1_sql_client import (
-        F1SqlClient,
-        FakeF1SqlClient,
-    )
+    from clients.agent_runtime_service import AgentRuntimeService, FakeAgentRuntimeService
+    from clients.artifact_service import ArtifactService, FakeArtifactService
+    from clients.buganizer_service import BuganizerService, FakeBuganizerService
+    from clients.chat_service import ChatNotificationService, FakeChatNotificationService
+    from clients.f1_sql_client import FakeF1SqlClient, F1SqlClient
 
-LOGGER = logging.getLogger(__name__)
-
+SERVICE_ACTOR_POLICY = "actor_policy"
 SERVICE_EVENT_BUS = "event_bus"
 SERVICE_PROCESS_RUNNER = "process_runner"
 SERVICE_ARTIFACT = "artifact_service"
@@ -65,64 +72,7 @@ SERVICE_AGENT_RUNTIME = "agent_runtime_service"
 SERVICE_CHAT = "chat_service"
 SERVICE_GIT = "git_service"
 
-HOST_LINUX_X64 = "linux-x64"
-HOST_MAC_ARM64 = "mac-arm64"
-HOST_MAC_X64 = "mac-x64"
-HOST_WINDOWS_X64 = "windows-x64"
-
-DEFAULT_BRANCH_MAIN_NEXT = "emu-main-next"
-DEFAULT_CODESEARCH_URLS: Mapping[str, str] = {
-    "emu-main-next": (
-        "https://source.corp.google.com/h/googleplex-android/platform/"
-        "superproject/emu-main-next/+/emu-main-next:"
-    ),
-    "emu-main-dev": (
-        "https://source.corp.google.com/h/googleplex-android/platform/"
-        "superproject/emu-main-dev/+/emu-main-dev:"
-    ),
-    "git_main": (
-        "https://source.corp.google.com/h/googleplex-android/platform/"
-        "superproject/main/+/main:"
-    ),
-    "trunk-release": (
-        "https://source.corp.google.com/h/googleplex-android/platform/"
-        "superproject/main/+/main:"
-    ),
-}
-
 _ServiceT = TypeVar("_ServiceT")
-
-
-def detect_host_platform(
-    system_name: str | None = None, machine_name: str | None = None
-) -> str:
-    """Detects the canonical host platform identifier (`linux-x64`, `mac-arm64`, etc.)."""
-    sys_lower = (system_name if system_name is not None else platform.system()).lower()
-    mach_lower = (
-        machine_name if machine_name is not None else platform.machine()
-    ).lower()
-    if sys_lower == "darwin":
-        return HOST_MAC_ARM64 if mach_lower in ("arm64", "aarch64") else HOST_MAC_X64
-    if sys_lower == "windows":
-        return HOST_WINDOWS_X64
-    return HOST_LINUX_X64
-
-
-def _load_json_config_file(config_path: Path) -> dict[str, Any]:
-    """Reads `config_path` as UTF-8 JSON, returning an empty dict if missing or invalid."""
-    if not config_path.is_file():
-        return {}
-    try:
-        raw_text = config_path.read_text(encoding="utf-8")
-        parsed = json.loads(raw_text)
-        return parsed if isinstance(parsed, dict) else {}
-    except (OSError, ValueError) as exc:
-        LOGGER.warning(
-            "Could not parse configuration file '%s' (%s); using default settings.",
-            config_path,
-            exc,
-        )
-        return {}
 
 
 @dataclass(frozen=True)
@@ -140,6 +90,7 @@ class AppConfig:
     json_mode: bool = False
     verbose: bool = False
     log_file: Path | None = None
+    enforce_formal_state_gate: bool = False
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "config_file", Path(os.fspath(self.config_file)))
@@ -148,7 +99,10 @@ class AppConfig:
         object.__setattr__(
             self,
             "source_directories",
-            {str(k): str(v) for k, v in (self.source_directories or {}).items()},
+            {
+                str(k): ("" if v is None else str(v))
+                for k, v in (self.source_directories or {}).items()
+            },
         )
         merged_cs = dict(DEFAULT_CODESEARCH_URLS)
         for k, v in (self.codesearch_urls or {}).items():
@@ -165,42 +119,31 @@ class AppConfig:
         config_file: str | os.PathLike[str] | None = None,
         cache_dir: str | os.PathLike[str] | None = None,
         release_dir: str | os.PathLike[str] | None = None,
+        home_dir: str | os.PathLike[str] | None = None,
         json_mode: bool = False,
         verbose: bool = False,
         log_file: str | os.PathLike[str] | None = None,
+        enforce_formal_state_gate: bool = False,
     ) -> AppConfig:
-        """Loads AppConfig from standard user paths and `~/.android/emu-dev-cli.json`."""
-        home = Path.home()
-        resolved_config = (
-            Path(os.fspath(config_file))
-            if config_file is not None
-            else home / ".android" / "emu-dev-cli.json"
-        )
-        resolved_cache = (
-            Path(os.fspath(cache_dir))
-            if cache_dir is not None
-            else home / ".cache" / "emu-dev-cli"
-        )
-        resolved_release = (
-            Path(os.fspath(release_dir))
-            if release_dir is not None
-            else home / ".android" / "emu-dev-cli"
-        )
-        raw_cfg = _load_json_config_file(resolved_config)
+        """Loads AppConfig from standard user paths and config JSON."""
+        home = Path(os.path.expanduser(os.fspath(home_dir))) if home_dir is not None else Path.home()
+        resolved_config = resolve_user_config_path(config_file, home_dir=home_dir)
+        resolved_cache = Path(os.fspath(cache_dir)) if cache_dir is not None else home / ".cache" / "emu-dev-cli"
+        resolved_release = Path(os.fspath(release_dir)) if release_dir is not None else home / ".android" / "emu-dev-cli"
+        raw_cfg = load_user_config_dict(resolved_config, strict=False)
         raw_dirs = raw_cfg.get("source_directories")
-        source_dirs = raw_dirs if isinstance(raw_dirs, Mapping) else {}
         raw_urls = raw_cfg.get("codesearch_urls")
-        cs_urls = raw_urls if isinstance(raw_urls, Mapping) else {}
         return cls(
             config_file=resolved_config,
             cache_dir=resolved_cache,
             release_dir=resolved_release,
             host_platform=detect_host_platform(),
-            source_directories=source_dirs,
-            codesearch_urls=cs_urls,
+            source_directories=raw_dirs if isinstance(raw_dirs, Mapping) else {},
+            codesearch_urls=raw_urls if isinstance(raw_urls, Mapping) else {},
             json_mode=json_mode,
             verbose=verbose,
             log_file=Path(os.fspath(log_file)) if log_file is not None else None,
+            enforce_formal_state_gate=bool(enforce_formal_state_gate),
         )
 
     @classmethod
@@ -212,6 +155,7 @@ class AppConfig:
         host_platform: str = HOST_LINUX_X64,
         json_mode: bool = False,
         verbose: bool = False,
+        enforce_formal_state_gate: bool = False,
     ) -> AppConfig:
         """Creates a hermetic AppConfig rooted inside `root_dir` for unit tests."""
         base = Path(os.fspath(root_dir))
@@ -223,6 +167,7 @@ class AppConfig:
             source_directories=dict(source_directories or {}),
             json_mode=json_mode,
             verbose=verbose,
+            enforce_formal_state_gate=bool(enforce_formal_state_gate),
         )
 
     def get_source_directory(self, branch_name: str) -> str | None:
@@ -319,6 +264,27 @@ class ServiceContainer:
             return default
         return self.resolve(name)
 
+    def clone_with_instance(self, name: str, instance: Any) -> ServiceContainer:
+        """Returns a shallow copy with `name` overridden to `instance`."""
+        cloned = ServiceContainer()
+        with self._lock:
+            cloned._instances = dict(self._instances)
+            cloned._factories = dict(self._factories)
+        cloned.register_instance(name, instance)
+        return cloned
+
+
+def _apply_config_gate_policy(
+    policy: ActorPolicy, config: AppConfig
+) -> ActorPolicy:
+    """Applies `AppConfig.enforce_formal_state_gate` monotonically."""
+    if not config.enforce_formal_state_gate:
+        return policy
+    return policy.with_overrides(
+        enforce_formal_state_gate=True,
+        reason="AppConfig enforce_formal_state_gate",
+    )
+
 
 class ServiceFactory(ABC):
     """Abstract factory for populating a ServiceContainer."""
@@ -328,7 +294,9 @@ class ServiceFactory(ABC):
         """Creates and populates a ServiceContainer for `config`."""
 
 
-def _build_prod_artifact_service(container: ServiceContainer) -> ArtifactService:
+def _build_prod_artifact_service(
+    container: ServiceContainer,
+) -> ArtifactService:
     from clients.artifact_service import ProdArtifactService
 
     return ProdArtifactService(
@@ -368,11 +336,14 @@ def _build_prod_agent_runtime_service(
 
 
 def _build_prod_chat_service(
-    container: ServiceContainer,
+    container: ServiceContainer, actor_policy: ActorPolicy | None = None
 ) -> ChatNotificationService:
     from clients.chat_service import ProdChatNotificationService
 
-    return ProdChatNotificationService(container.resolve(SERVICE_PROCESS_RUNNER))
+    return ProdChatNotificationService(
+        container.resolve(SERVICE_PROCESS_RUNNER),
+        actor_policy=actor_policy,
+    )
 
 
 class ProdServiceFactory(ServiceFactory):
@@ -383,44 +354,46 @@ class ProdServiceFactory(ServiceFactory):
         *,
         extra_factories: Mapping[str, ServiceBuilder] | None = None,
         record_events: bool = False,
+        actor_policy: ActorPolicy | None = None,
+        pre_push_hook: PrePushHook | None = None,
     ) -> None:
         self._extra_factories = dict(extra_factories or {})
         self._record_events = record_events
+        self._actor_policy = actor_policy
+        self._pre_push_hook = pre_push_hook
+
+    @property
+    def actor_policy(self) -> ActorPolicy | None:
+        """Returns the bound `ActorPolicy`, or `None` to resolve from host."""
+        return self._actor_policy
+
+    @property
+    def pre_push_hook(self) -> PrePushHook | None:
+        """Returns the configured `PrePushHook`, if any."""
+        return self._pre_push_hook
+
+    def with_actor_policy(self, next_policy: ActorPolicy) -> ProdServiceFactory:
+        """Returns a copy of this factory bound to `next_policy`."""
+        return ProdServiceFactory(
+            extra_factories=dict(self._extra_factories),
+            record_events=self._record_events,
+            actor_policy=next_policy,
+            pre_push_hook=self._pre_push_hook,
+        )
 
     def create_container(self, config: AppConfig) -> ServiceContainer:
+        raw_policy = self._actor_policy if self._actor_policy is not None else resolve_actor_policy()
+        policy = _apply_config_gate_policy(raw_policy, config)
         container = ServiceContainer()
-        container.register_factory(
-            SERVICE_EVENT_BUS,
-            lambda _c: EventBus(record_history=self._record_events),
-        )
-        container.register_factory(
-            SERVICE_PROCESS_RUNNER,
-            lambda c: SubprocessRunner(event_bus=c.resolve(SERVICE_EVENT_BUS)),
-        )
-        container.register_factory(
-            SERVICE_ARTIFACT,
-            _build_prod_artifact_service,
-        )
-        container.register_factory(
-            SERVICE_F1_SQL,
-            lambda c: _build_prod_f1_sql_client(c, config),
-        )
-        container.register_factory(
-            SERVICE_BUGANIZER,
-            lambda c: _build_prod_buganizer_service(c, config),
-        )
-        container.register_factory(
-            SERVICE_AGENT_RUNTIME,
-            _build_prod_agent_runtime_service,
-        )
-        container.register_factory(
-            SERVICE_CHAT,
-            _build_prod_chat_service,
-        )
-        container.register_factory(
-            SERVICE_GIT,
-            lambda c: ProdGitService(c.resolve(SERVICE_PROCESS_RUNNER)),
-        )
+        container.register_instance(SERVICE_ACTOR_POLICY, policy)
+        container.register_factory(SERVICE_EVENT_BUS, lambda _c: EventBus(record_history=self._record_events))
+        container.register_factory(SERVICE_PROCESS_RUNNER, lambda c: SubprocessRunner(event_bus=c.resolve(SERVICE_EVENT_BUS)))
+        container.register_factory(SERVICE_ARTIFACT, _build_prod_artifact_service)
+        container.register_factory(SERVICE_F1_SQL, lambda c: _build_prod_f1_sql_client(c, config))
+        container.register_factory(SERVICE_BUGANIZER, lambda c: _build_prod_buganizer_service(c, config))
+        container.register_factory(SERVICE_AGENT_RUNTIME, _build_prod_agent_runtime_service)
+        container.register_factory(SERVICE_CHAT, lambda c, p=policy: _build_prod_chat_service(c, p))
+        container.register_factory(SERVICE_GIT, lambda c, p=policy, h=self._pre_push_hook: ProdGitService(c.resolve(SERVICE_PROCESS_RUNNER), actor_policy=p, pre_push_hook=h))
         for name, factory in self._extra_factories.items():
             container.register_factory(name, factory)
         return container
@@ -439,7 +412,8 @@ class FakeServiceFactory(ServiceFactory):
         buganizer_service: FakeBuganizerService | None = None,
         agent_runtime_service: FakeAgentRuntimeService | None = None,
         chat_service: FakeChatNotificationService | None = None,
-        git_service: FakeGitService | None = None,
+        git_service: GitService | None = None,
+        actor_policy: ActorPolicy | None = None,
         services: Mapping[str, Any] | None = None,
         factories: Mapping[str, ServiceBuilder] | None = None,
     ) -> None:
@@ -465,8 +439,30 @@ class FakeServiceFactory(ServiceFactory):
         self._git_service = git_service or FakeGitService(
             process_runner=self._process_runner
         )
+        self._actor_policy = actor_policy or ActorPolicy.for_testing()
         self._services = dict(services or {})
         self._factories = dict(factories or {})
+
+    @property
+    def actor_policy(self) -> ActorPolicy:
+        """Returns the hermetic testing `ActorPolicy`."""
+        return self._actor_policy
+
+    def with_actor_policy(self, next_policy: ActorPolicy) -> FakeServiceFactory:
+        """Returns a copy sharing fake instances bound to `next_policy`."""
+        return FakeServiceFactory(
+            process_runner=self._process_runner,
+            event_bus=self._event_bus,
+            artifact_service=self._artifact_service,
+            f1_sql_client=self._f1_sql_client,
+            buganizer_service=self._buganizer_service,
+            agent_runtime_service=self._agent_runtime_service,
+            chat_service=self._chat_service,
+            git_service=self._git_service,
+            actor_policy=next_policy,
+            services=dict(self._services),
+            factories=dict(self._factories),
+        )
 
     @property
     def event_bus(self) -> EventBus:
@@ -504,13 +500,14 @@ class FakeServiceFactory(ServiceFactory):
         return self._chat_service
 
     @property
-    def git_service(self) -> FakeGitService:
-        """Returns the hermetic FakeGitService instance."""
+    def git_service(self) -> GitService:
+        """Returns the injected or hermetic FakeGitService instance."""
         return self._git_service
 
     def create_container(self, config: AppConfig) -> ServiceContainer:
-        del config
+        policy = _apply_config_gate_policy(self._actor_policy, config)
         container = ServiceContainer()
+        container.register_instance(SERVICE_ACTOR_POLICY, policy)
         container.register_instance(SERVICE_EVENT_BUS, self._event_bus)
         container.register_instance(SERVICE_PROCESS_RUNNER, self._process_runner)
         container.register_instance(SERVICE_ARTIFACT, self._artifact_service)
@@ -551,13 +548,48 @@ class ExecutionContext:
         services: ServiceContainer | None = None,
         *,
         factory: ServiceFactory | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         self._config = config
+        self._factory: ServiceFactory | None = factory
         if services is not None:
-            self._services = services
+            base_policy = actor_policy or (
+                services.resolve(SERVICE_ACTOR_POLICY)
+                if services.has(SERVICE_ACTOR_POLICY)
+                else resolve_actor_policy()
+            )
+            eff_policy = _apply_config_gate_policy(base_policy, config)
+            if (services.has(SERVICE_ACTOR_POLICY) and
+                    services.resolve(SERVICE_ACTOR_POLICY) != eff_policy):
+                self._services = services.clone_with_instance(
+                    SERVICE_ACTOR_POLICY, eff_policy)
+            else:
+                self._services = services
+                if not services.has(SERVICE_ACTOR_POLICY):
+                    services.register_instance(SERVICE_ACTOR_POLICY, eff_policy)
         else:
             active_factory = factory or ProdServiceFactory()
+            if (actor_policy is not None and
+                    isinstance(active_factory,
+                               (ProdServiceFactory, FakeServiceFactory)) and
+                    active_factory.actor_policy != actor_policy):
+                active_factory = active_factory.with_actor_policy(actor_policy)
+            self._factory = active_factory
             self._services = active_factory.create_container(config)
+            base_policy = (
+                self._services.resolve(SERVICE_ACTOR_POLICY)
+                if self._services.has(SERVICE_ACTOR_POLICY)
+                else (actor_policy or resolve_actor_policy())
+            )
+            eff_policy = _apply_config_gate_policy(base_policy, config)
+            if (self._services.has(SERVICE_ACTOR_POLICY) and
+                    self._services.resolve(SERVICE_ACTOR_POLICY) != eff_policy):
+                self._services = self._services.clone_with_instance(
+                    SERVICE_ACTOR_POLICY, eff_policy)
+            elif not self._services.has(SERVICE_ACTOR_POLICY):
+                self._services.register_instance(
+                    SERVICE_ACTOR_POLICY, eff_policy)
+        self._actor_policy: ActorPolicy = eff_policy
 
     @classmethod
     def create_default(
@@ -566,15 +598,28 @@ class ExecutionContext:
         json_mode: bool = False,
         verbose: bool = False,
         log_file: str | os.PathLike[str] | None = None,
+        enforce_formal_state_gate: bool = False,
+        actor_policy: ActorPolicy | None = None,
+        pre_push_hook: PrePushHook | None = None,
         factory: ServiceFactory | None = None,
     ) -> ExecutionContext:
         """Constructs a production ExecutionContext from user environment settings."""
+        if factory is not None and pre_push_hook is not None:
+            raise UsageError(
+                "Cannot combine custom 'factory' with 'pre_push_hook' in "
+                "ExecutionContext.create_default().",
+                remediation="Bind 'pre_push_hook' directly on ProdServiceFactory.",
+            )
         config = AppConfig.from_environment(
             json_mode=json_mode,
             verbose=verbose,
             log_file=log_file,
+            enforce_formal_state_gate=enforce_formal_state_gate,
         )
-        return cls(config=config, factory=factory or ProdServiceFactory())
+        active_factory = factory or ProdServiceFactory(
+            actor_policy=actor_policy, pre_push_hook=pre_push_hook
+        )
+        return cls(config=config, factory=active_factory, actor_policy=actor_policy)
 
     @classmethod
     def for_testing(
@@ -585,6 +630,8 @@ class ExecutionContext:
         host_platform: str = HOST_LINUX_X64,
         json_mode: bool = False,
         verbose: bool = False,
+        enforce_formal_state_gate: bool = False,
+        actor_policy: ActorPolicy | None = None,
         factory: FakeServiceFactory | None = None,
         services: Mapping[str, Any] | None = None,
     ) -> ExecutionContext:
@@ -595,14 +642,34 @@ class ExecutionContext:
             host_platform=host_platform,
             json_mode=json_mode,
             verbose=verbose,
+            enforce_formal_state_gate=enforce_formal_state_gate,
         )
-        fake_factory = factory or FakeServiceFactory(services=services)
-        return cls(config=config, factory=fake_factory)
+        base_policy = (
+            actor_policy
+            if actor_policy is not None
+            else (factory.actor_policy if factory is not None else ActorPolicy.for_testing())
+        )
+        fake_factory = (
+            factory.with_actor_policy(base_policy)
+            if factory is not None and actor_policy is not None
+            else (factory or FakeServiceFactory(actor_policy=base_policy, services=services))
+        )
+        return cls(config=config, factory=fake_factory, actor_policy=base_policy)
 
     @property
     def config(self) -> AppConfig:
         """Returns the immutable AppConfig."""
         return self._config
+
+    @property
+    def actor_policy(self) -> ActorPolicy:
+        """Returns the effective immutable `ActorPolicy`."""
+        return self._actor_policy
+
+    @property
+    def factory(self) -> ServiceFactory | None:
+        """Returns the `ServiceFactory` used to construct this context, if any."""
+        return self._factory
 
     @property
     def services(self) -> ServiceContainer:
@@ -709,16 +776,55 @@ class ExecutionContext:
         json_mode: bool | None = None,
         verbose: bool | None = None,
         log_file: str | os.PathLike[str] | None = None,
+        enforce_formal_state_gate: bool | None = None,
     ) -> ExecutionContext:
-        """Returns a new ExecutionContext with updated CLI flags sharing the ServiceContainer."""
+        """Returns a new ExecutionContext with updated flags, forwarding `factory`.
+
+        Note: narrowing `ADVISORY -> ENFORCE` on a `ProdServiceFactory`-backed
+        context rebuilds the underlying `ServiceContainer` so lazy `git_service`
+        and `chat_service` receive the strict policy (previous `EventBus`
+        subscribers attached before `with_flags()` are not copied).
+        """
+        next_policy = self._actor_policy
+        if enforce_formal_state_gate is False and (
+            self._config.enforce_formal_state_gate
+            or self._actor_policy.is_enforce
+        ):
+            raise UsageError(
+                "Cannot relax enforce_formal_state_gate from ENFORCE to ADVISORY.",
+                remediation="The formal state gate cannot be disabled once enforced.",
+            )
+        next_enforce = (
+            self._config.enforce_formal_state_gate
+            if enforce_formal_state_gate is None
+            else (self._config.enforce_formal_state_gate or bool(enforce_formal_state_gate))
+        )
+        if enforce_formal_state_gate is True:
+            next_policy = self._actor_policy.with_overrides(
+                enforce_formal_state_gate=True,
+                reason="CLI --enforce-formal-state-gate flag",
+            )
         updated_config = replace(
             self._config,
             json_mode=self._config.json_mode if json_mode is None else bool(json_mode),
             verbose=self._config.verbose if verbose is None else bool(verbose),
-            log_file=(
-                self._config.log_file
-                if log_file is None
-                else Path(os.fspath(log_file))
-            ),
+            log_file=self._config.log_file if log_file is None else Path(os.fspath(log_file)),
+            enforce_formal_state_gate=next_enforce,
         )
-        return ExecutionContext(config=updated_config, services=self._services)
+        if next_policy != self._actor_policy and isinstance(self._factory, ProdServiceFactory):
+            next_factory = self._factory.with_actor_policy(next_policy)
+            return ExecutionContext(config=updated_config, factory=next_factory, actor_policy=next_policy)
+        if next_policy != self._actor_policy and isinstance(self._factory, FakeServiceFactory):
+            next_factory = self._factory.with_actor_policy(next_policy)
+            return ExecutionContext(
+                config=updated_config,
+                services=next_factory.create_container(updated_config),
+                factory=next_factory,
+                actor_policy=next_policy,
+            )
+        return ExecutionContext(
+            config=updated_config,
+            services=self._services,
+            factory=self._factory,
+            actor_policy=next_policy,
+        )

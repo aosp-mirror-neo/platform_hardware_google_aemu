@@ -17,6 +17,14 @@ load("@rules_python//python:defs.bzl", "py_binary")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(
+    [
+        "BUILD.bazel",
+        "build_apk.py",
+    ],
+    visibility = ["//tools/emu-dev-cli:__pkg__"],
+)
+
 java_library(
     name = "perf_probe_lib",
     srcs = glob(["src/**/*.java"]),

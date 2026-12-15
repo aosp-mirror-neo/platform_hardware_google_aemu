@@ -1,6 +1,3 @@
-# Fix Bug Workflow (YAML)
-# Guides the agent to implement a fix for a bug and verify the issue is resolved.
-
 name: fix-bug
 description: Implement a fix for the bug and verify that the issue is resolved.
 

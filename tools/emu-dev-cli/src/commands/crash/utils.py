@@ -32,14 +32,13 @@ import tempfile
 from pathlib import Path
 from typing import Any, Optional
 
+from clients.oauth import OAuthTokenManager
 from core.errors import ExecutionError
-from lib.oauth import OAuthTokenManager
 from lib.security import is_path_secure_user_owned
 from lib.stacktrace import StackTraceParser, extract_top_fault_frame
 
 logger = logging.getLogger(__name__)
 
-# Resolves the OAuth2 token from the --token value (None when the flag is absent).
 TokenProvider = Callable[[Optional[str]], Optional[str]]
 
 CRASHADVISOR_CACHE_DIR_NAME = "crashadvisor"

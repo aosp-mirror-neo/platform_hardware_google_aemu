@@ -4,14 +4,12 @@ description: "Android Emulator Flake Reproduction & Remediation Subagent: inspec
 mainAgent: false
 subagent: true
 tools:
-  - view_file
-  - write_to_file
-  - replace_file_content
-  - multi_replace_file_content
+  - read_file
+  - write_file
+  - edit_file
   - run_command
-  - grep_search
-  - find_by_name
-  - list_dir
+  - manage_task
+  - send_message
 ---
 
 # Android Emulator Flake Hunter Subagent (`aemu-flake-hunter`)

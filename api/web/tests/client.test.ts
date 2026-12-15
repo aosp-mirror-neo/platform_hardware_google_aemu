@@ -70,5 +70,6 @@ describe('DeviceClient & Subsystem Clients (TDD)', () => {
     expect(client.capabilities).toBeDefined();
     expect(client.location).toBeDefined();
     expect(client.vm).toBeDefined();
+    expect(client.vehicle).toBeDefined();
   });
 });

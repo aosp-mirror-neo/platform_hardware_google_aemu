@@ -214,7 +214,6 @@ def run_system_image_fetch(
     resolved_build_id = build_id
     last_err = ""
 
-    # Strategy 1: CLI fetch_artifact if available
     if fetch_tool:
         for t_name in candidate_targets:
             for pattern in artifact_patterns:
@@ -236,7 +235,6 @@ def run_system_image_fetch(
             if successful_target:
                 break
 
-    # Strategy 2: Direct Android Build v4 REST API fallback
     if not successful_target and not fetch_tool:
         try:
             service = artifact_service or ProdArtifactService(
@@ -281,7 +279,6 @@ def run_system_image_fetch(
         if m:
             resolved_build_id = m.group(1)
 
-    # Rename temporary directory to include actual numeric build_id if output_dir was not explicitly provided
     if not custom_output_dir and resolved_build_id:
         final_dir = f"/tmp/system-image-{arch}-{resolved_build_id}"
         if dest_dir != final_dir:

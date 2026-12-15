@@ -101,6 +101,8 @@ Other MCP clients work the same way: run `emu-dev-cli` with the arguments
 | `crash_reproduce`         | `crash reproduce` (plan only)  | No                                     |
 | `perf_compare`            | `perf compare`                 | Starts emulators for live builds       |
 | `tidy_check`              | `tidy check`                   | No (runs a Bazel build for a target)   |
+| `monitor_snapshot`        | `monitor snapshot`             | No                                     |
+| `monitor_record`          | `monitor record`               | No                                     |
 
 `tools/list` reports each tool's schema, and `readOnlyHint` /
 `destructiveHint` annotations let the client ask before running the tools that
@@ -183,9 +185,14 @@ change state.
   workspace is trusted and that the server is enabled under **MCP Servers**.
 - **A Gerrit, Buganizer, or F1 tool returns an auth error:** run `gcert` in the
   environment the agent starts the server from, then call the tool again.
-- **A call takes minutes:** `tidy_check` with a target and `perf_compare` with
-  live builds are slow by nature, and later calls wait for them. Cancel the call
-  from the client if needed.
+- **A call takes minutes:** `tidy_check` with a target, `perf_compare` with
+  live builds, and `monitor_record` with a long `duration` run to completion
+  before queued calls proceed (cancellation drops the result rather than
+  stopping the subprocess). Cancel or pick short `duration` values as needed.
+- **`monitor_snapshot` or `monitor_record` reports `adb_not_found`:** `adb_path`
+  is hidden in MCP mode so read-only callers cannot execute arbitrary binaries;
+  ensure `adb` is on the server's `PATH` or under `ANDROID_HOME` /
+  `ANDROID_SDK_ROOT` when scoping with `device`.
 
 ### Running the tests
 

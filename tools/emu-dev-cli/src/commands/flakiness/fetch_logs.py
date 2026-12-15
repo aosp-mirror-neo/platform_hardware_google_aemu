@@ -120,7 +120,6 @@ class FlakinessFetchLogsCommand(Command[argparse.Namespace, dict[str, Any]]):
             invocation_id,
             artifact_type,
         )
-        # Without --out-dir the fetcher uses the documented per-user sandbox.
         fetcher = self._artifact_fetcher or fetch_invocation_artifacts
         result = fetcher(
             invocation_id=invocation_id,

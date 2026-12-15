@@ -89,7 +89,6 @@ class AgentRuntimeServiceTest(unittest.TestCase):
         )
         self.assertTrue(svc.is_agent_session_active())
 
-        # First attempt fails transiently, second attempt succeeds
         uuid_str = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         runner.queue_response(returncode=1, stderr="LS busy")
         runner.queue_response(
@@ -115,7 +114,6 @@ class AgentRuntimeServiceTest(unittest.TestCase):
         self.assertIn("--agent=Duckie", runner.calls[0].args)
         self.assertIn("--profile=emu_main_next_engineer", runner.calls[0].args)
 
-        # send_message + get_conversation_metadata
         runner.queue_response(returncode=0, stdout="Message sent")
         msg_res = svc.send_message(
             uuid_str, "Please check patchset 2_🚀", title="Update"
@@ -152,7 +150,6 @@ class AgentRuntimeServiceTest(unittest.TestCase):
             res.conversation_id, "11111111-2222-3333-4444-555555555555"
         )
 
-        # Tier escalation in active session: flash fails -> escalates to pro
         active_svc = ProdAgentRuntimeService(
             runner,
             agentapi_bin="/usr/bin/agentapi",

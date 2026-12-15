@@ -26,21 +26,19 @@ from types import ModuleType
 import unittest
 
 from commands.harness.diagnostics import diagnose_command_failure
-from commands.harness.goldfish_libs import (
+from commands.harness.mcp_server import search_reusable_libs
+from commands.harness.plugin_installer import install_harness_plugin
+from commands.harness.review_swarm import REVIEW_SWARM_SPECIALISTS
+from lib.goldfish_libs_catalog import (
     GOLDFISH_HEADER_TO_TARGET,
     REUSABLE_LIBS_CATALOG,
     target_for_include,
 )
-from commands.harness.mcp_server import search_reusable_libs
-from commands.harness.plugin_installer import install_harness_plugin
-from commands.harness.review_swarm import REVIEW_SWARM_SPECIALISTS
 
 PLUGIN_DIR = Path(__file__).resolve().parents[1] / "harness" / "plugin"
 SIDECAR_RELATIVE_DIR = Path("sidecars") / "aemu_harness_ui"
 RULES_DIR = PLUGIN_DIR / "rules"
-# Package labels without a default target. Agents must never be told to depend on them.
 NONEXISTENT_LABELS = frozenset({"//emulator/libs/http", "//emulator/libs/async"})
-# Headers the harness may recommend: catalog headers and exact entries of the table.
 KNOWN_HEADERS = frozenset(
     {entry["header"] for entry in REUSABLE_LIBS_CATALOG}
     | {prefix for prefix, _ in GOLDFISH_HEADER_TO_TARGET if prefix.endswith(".h")}
@@ -122,13 +120,11 @@ class ReusableLibsCatalogTest(unittest.TestCase):
         self.assertEqual(sidecar.SIDE_CAR_LIBS_CATALOG, REUSABLE_LIBS_CATALOG)
 
     def test_sidecar_without_a_rendered_catalog_falls_back_to_empty(self) -> None:
-        # The bundled file is only a placeholder, so no hand-maintained copy can drift.
         self.assertEqual(_load_sidecar(PLUGIN_DIR / SIDECAR_RELATIVE_DIR).SIDE_CAR_LIBS_CATALOG, [])
 
         with tempfile.TemporaryDirectory() as tmp:
             sidecar_dir = Path(tmp)
             shutil.copy2(PLUGIN_DIR / SIDECAR_RELATIVE_DIR / "server.py", sidecar_dir)
-            # `harness install` puts a copy of the CLI's request checks next to the sidecar.
             shutil.copy2(
                 PLUGIN_DIR.parents[1] / "src" / "core" / "web" / "security.py",
                 sidecar_dir / "web_security.py",

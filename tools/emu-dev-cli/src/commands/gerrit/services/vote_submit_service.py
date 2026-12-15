@@ -20,7 +20,6 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
 import logging
-import os
 from pathlib import Path
 import re
 import shutil
@@ -38,6 +37,7 @@ from clients.chat_service import (
     execute_gchat_send_dm_command,
     normalize_chat_dm_recipient,
     parse_gchat_dm_output,
+    resolve_default_chat_sender_email,
     resolve_gchat_cli_binary,
 )
 from commands.gerrit.services.diff_parser import (
@@ -54,13 +54,19 @@ from commands.harness.review_swarm_status import (
     GERRIT_REVIEW_PAYLOAD_FILENAME,
     resolve_swarm_dir_for_cl,
 )
-from core.errors import EmuCliError, SubprocessError, UsageError
+from core.actor_policy import ActorPolicy
+from core.errors import AuthError, EmuCliError, FormalGateError, SubprocessError, UsageError
 from core.process import ProcessResult, SubprocessRunner
 from lib.gerrit_api import (
     DEFAULT_GERRIT_HOST,
     GERRIT_CLI_TIMEOUT_SEC,
     parse_cl_identifier,
     strip_xssi_prefix,
+)
+from lib.gerrit_policy import (
+    require_change_edit_policy,
+    require_gerrit_remote_mutation,
+    require_gerrit_review_action,
 )
 
 OWNER_NOTIFY_HANDLING = "OWNER"
@@ -174,6 +180,7 @@ class GerritVoteSubmitService(GerritServiceBase):
         *,
         context: Any | None = None,
         queue_service: GerritQueueService | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         super().__init__(
             host=host,
@@ -181,8 +188,15 @@ class GerritVoteSubmitService(GerritServiceBase):
             default_query=default_query,
             sidecar_updater=sidecar_updater,
             context=context,
+            actor_policy=actor_policy,
         )
         self._queue_service = queue_service
+
+    def _require_policy(self, action: str, *, change_edit: bool = False, review: bool = False) -> ActorPolicy:
+        fn = require_change_edit_policy if change_edit else (
+            require_gerrit_review_action if review else require_gerrit_remote_mutation
+        )
+        return fn(action, actor_policy=self._actor_policy())
 
     def _get_queue_service(self) -> GerritQueueService:
         if self._queue_service is None:
@@ -216,9 +230,8 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Triggers or schedules a rerun of TreeHugger presubmit checks for `(cl_number, patchset)`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False, strict=True)
-        resolved_ps, resolved_proj = self._resolve_change_patchset_and_project(
-            cl_id, patchset, ""
-        )
+        self._require_policy(f"rerun presubmit checks for ag/{cl_id}")
+        resolved_ps, resolved_proj = self._resolve_change_patchset_and_project(cl_id, patchset, "")
         norm_targets = [str(t).strip() for t in (targets or []) if str(t).strip()]
 
         cache_key = (cl_id, resolved_ps)
@@ -423,6 +436,7 @@ class GerritVoteSubmitService(GerritServiceBase):
         extra_labels: dict[str, int] | None = None,
     ) -> dict[str, Any]:
         """Casts labels across one or more CLs using `gob-curl` with mandatory `notify: OWNER`."""
+        self._require_policy("cast Gerrit batch vote")
         gob_curl = shutil.which("gob-curl")
         if not gob_curl:
             raise RuntimeError(
@@ -585,11 +599,8 @@ class GerritVoteSubmitService(GerritServiceBase):
         self, cl_numbers: list[str | int] | ReviewBatchConfig
     ) -> dict[str, Any]:
         """Submits one or more submittable CLs/topics via `gob-curl` with mandatory `notify: OWNER`."""
-        raw_cls = (
-            cl_numbers.cl_numbers
-            if isinstance(cl_numbers, ReviewBatchConfig)
-            else cl_numbers
-        )
+        self._require_policy("submit Gerrit changes")
+        raw_cls = cl_numbers.cl_numbers if isinstance(cl_numbers, ReviewBatchConfig) else cl_numbers
         if not raw_cls:
             raise ValueError(
                 "Cannot submit Gerrit change: no CL numbers specified (provide `cl` or non-empty `cls`)."
@@ -644,8 +655,10 @@ class GerritVoteSubmitService(GerritServiceBase):
 
     def assign_second_human_reviewer(self, cl_number: str | int, reviewer_email: str) -> dict[str, Any]:
         """Adds a 2nd human reviewer to an agent CL with `notify: OWNER`."""
+        cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"assign second human reviewer on ag/{cl_id}", review=True)
         return self.modify_reviewer(
-            cl_number=cl_number,
+            cl_number=cl_id,
             action="add",
             account=reviewer_email,
             state="REVIEWER",
@@ -770,6 +783,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Adds, moves (`REVIEWER` <-> `CC`), or removes a reviewer/CC on `cl_number` with `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"modify reviewer on ag/{cl_id}", review=True)
         norm_action = (action or "add").strip().lower()
         raw_acct = str(account or "").strip()
         if not raw_acct:
@@ -805,6 +819,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Adds or removes a user from the attention set on `cl_number` with `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"modify attention set on ag/{cl_id}", review=True)
         norm_action = (action or "remove").strip().lower()
         raw_user = str(user or "").strip()
         if not raw_user:
@@ -874,6 +889,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Stars or unstars `cl_number` on Gerrit for the authenticated user."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"modify star on ag/{cl_id}", review=True)
         method = "PUT" if starred else "DELETE"
         endpoint = f"/a/accounts/self/starred.changes/{cl_id}"
         resp: Any = None
@@ -937,6 +953,7 @@ class GerritVoteSubmitService(GerritServiceBase):
         viewer_email: str | None = None,
     ) -> dict[str, Any]:
         """Batch adds, moves (`REVIEWER` <-> `CC`), or removes a reviewer/CC across multiple CLs with `notify: OWNER`."""
+        self._require_policy("modify reviewers in batch", review=True)
         raw_cls = (
             cl_numbers.cl_numbers
             if isinstance(cl_numbers, ReviewBatchConfig)
@@ -1029,10 +1046,7 @@ class GerritVoteSubmitService(GerritServiceBase):
         auth = (self.auth_email or "").strip().lower()
         if auth and _GOOGLE_CORP_EMAIL_RE.fullmatch(auth) and not is_agent_or_bot_email(auth):
             return auth
-        os_user = (os.environ.get("USER") or "").strip().lower()
-        if os_user and _SIMPLE_LDAP_RE.fullmatch(os_user):
-            return f"{os_user}@google.com"
-        return ""
+        return resolve_default_chat_sender_email()
 
     def send_reviewer_chat_dm(
         self,
@@ -1042,35 +1056,38 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Sends a 1:1 Google Chat direct message to `recipient` via `ChatNotificationService`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"send Google Chat DM for ag/{cl_id}")
         chat_service = ProdChatNotificationService(
             SubprocessRunner(),
             binary_resolver=_resolve_gchat_cli_bin,
             timeout_sec=GCHAT_DM_TIMEOUT_SEC,
+            actor_policy=self._actor_policy(),
         )
         try:
             result = chat_service.send_direct_message(
-                recipient,
-                message,
-                cl_number=cl_id,
-                sender_email=self._resolve_chat_sender_email(),
+                recipient, message, cl_number=cl_id, sender_email=self._resolve_chat_sender_email()
             )
+        except (AuthError, FormalGateError):
+            raise
         except UsageError as exc:
             raise ValueError(_format_cli_error_text(exc)) from exc
         except EmuCliError as exc:
             raise RuntimeError(_format_cli_error_text(exc)) from exc
         return result.to_dict()
 
-
     def post_swarm_review(self, cl_number: str | int) -> dict[str, Any]:
         """Posts saved `gerrit_review_payload.json` comments for `cl_number` with `notify: OWNER`."""
+        cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"post Review Swarm comments for ag/{cl_id}")
         gob_curl = shutil.which("gob-curl")
         if not gob_curl:
             raise RuntimeError(
                 "Cannot post Review Swarm payload: `gob-curl` is not installed on PATH. "
                 "Run `gcert` on a gLinux / Cloudtop machine with `gob-curl` installed."
             )
-        cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
-        swarm_dir = resolve_swarm_dir_for_cl(cl_id)
+        swarm_dir = resolve_swarm_dir_for_cl(
+            cl_id, current_revision=self._get_known_revision(cl_id)[0], required_file=GERRIT_REVIEW_PAYLOAD_FILENAME
+        )
         payload_path = (swarm_dir / GERRIT_REVIEW_PAYLOAD_FILENAME) if swarm_dir else None
         if payload_path is None or not payload_path.is_file():
             raise ValueError(
@@ -1082,12 +1099,7 @@ class GerritVoteSubmitService(GerritServiceBase):
         post_res = self._post_single_vote(gob_curl, cl_id, json.dumps(payload), code_review=0)
         if post_res["ok"]:
             self._invalidate_cl_caches([cl_id])
-        return {
-            "status": "ok" if post_res["ok"] else "error",
-            "cl": cl_id,
-            "error": post_res.get("error", ""),
-        }
-
+        return {"status": "ok" if post_res["ok"] else "error", "cl": cl_id, "error": post_res.get("error", "")}
 
     @staticmethod
     def _extract_posted_comment_meta(
@@ -1152,6 +1164,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Posts an inline file/line/range comment on `cl_number` with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"post inline comment on ag/{cl_id}", review=True)
         cleaned_file = (file_path or "").strip() or "/COMMIT_MSG"
         cleaned_msg = (message or "").strip()
         if not cleaned_msg:
@@ -1220,6 +1233,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Posts an inline reply (`in_reply_to`) on `cl_number` with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"reply to inline comment on ag/{cl_id}", review=True)
         cleaned_comment_id = str(comment_id or "").strip()
         if not cleaned_comment_id:
             raise ValueError(
@@ -1284,6 +1298,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Rebases `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"rebase ag/{cl_id}")
         payload: dict[str, Any] = {
             "notify": OWNER_NOTIFY_HANDLING,
         }
@@ -1342,6 +1357,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Abandons `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"abandon ag/{cl_id}")
         payload: dict[str, Any] = {
             "notify": OWNER_NOTIFY_HANDLING,
         }
@@ -1378,6 +1394,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Restores abandoned `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"restore ag/{cl_id}")
         payload: dict[str, Any] = {
             "notify": OWNER_NOTIFY_HANDLING,
         }
@@ -1415,6 +1432,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Sets or unsets Work in Progress state on `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"set WIP state on ag/{cl_id}")
         payload: dict[str, Any] = {
             "notify": OWNER_NOTIFY_HANDLING,
         }
@@ -1454,6 +1472,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Sets or removes the Topic on `cl_number` via Gerrit REST API."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"set topic on ag/{cl_id}", review=True)
         clean_topic = str(topic or "").strip()
         endpoint = f"/a/changes/{cl_id}/topic"
         resp: Any = None
@@ -1505,6 +1524,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Cherry-picks `cl_number` onto `destination` branch via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"cherry-pick ag/{cl_id}")
         dest_clean = str(destination or "").strip()
         if not dest_clean:
             raise ValueError(f"Cherry-pick destination branch cannot be empty for change ag/{cl_id}.")
@@ -1561,6 +1581,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Reverts merged `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"revert ag/{cl_id}")
         payload: dict[str, Any] = {
             "notify": OWNER_NOTIFY_HANDLING,
         }
@@ -1608,6 +1629,7 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Creates a follow-up change stacked on `cl_number` via Gerrit REST API with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"create follow-up change for ag/{cl_id}")
         branch_clean = str(branch or "").strip()
         if not branch_clean:
             raise ValueError(f"Follow-up destination branch cannot be empty for change ag/{cl_id}.")
@@ -1742,20 +1764,9 @@ class GerritVoteSubmitService(GerritServiceBase):
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
         try:
             edit = self.client.get_change_edit(cl_id)
-            return {
-                "status": "ok",
-                "cl": cl_id,
-                "has_edit": bool(edit is not None),
-                "edit": edit or {},
-            }
+            return {"status": "ok", "cl": cl_id, "has_edit": bool(edit is not None), "edit": edit or {}}
         except Exception as exc:
-            return {
-                "status": "ok",
-                "cl": cl_id,
-                "has_edit": False,
-                "edit": {},
-                "warning": str(exc),
-            }
+            return {"status": "ok", "cl": cl_id, "has_edit": False, "edit": {}, "warning": str(exc)}
 
     def save_change_edit(
         self,
@@ -1767,19 +1778,13 @@ class GerritVoteSubmitService(GerritServiceBase):
     ) -> dict[str, Any]:
         """Saves file modifications to the Gerrit change edit for `cl_number`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"save change edit on ag/{cl_id}", change_edit=True)
         file_clean = str(file_path or "").strip()
         if not file_clean:
             raise ValueError(f"File path cannot be empty for change ag/{cl_id} edit.")
         res = self.client.save_change_edit_file(cl_id, file_clean, content)
         self._invalidate_cl_caches([cl_id])
-        return {
-            "status": "ok",
-            "cl": cl_id,
-            "file_path": file_clean,
-            "bytes": len(content.encode("utf-8")),
-            "action": "save_edit",
-            "response": res,
-        }
+        return {"status": "ok", "cl": cl_id, "file_path": file_clean, "bytes": len(content.encode("utf-8")), "action": "save_edit", "response": res}
 
     def save_commit_message(
         self,
@@ -1789,22 +1794,15 @@ class GerritVoteSubmitService(GerritServiceBase):
         notify: str = OWNER_NOTIFY_HANDLING,
         viewer_email: str | None = None,
     ) -> dict[str, Any]:
-        """Modifies the commit message of the change edit for `cl_number` with mandatory `notify: OWNER`."""
+        """Modifies the commit message of the change edit with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"edit commit message on ag/{cl_id}", change_edit=True)
         msg_clean = str(message or "").strip()
         if not msg_clean:
             raise ValueError(f"Commit message cannot be empty for change ag/{cl_id}.")
         res = self.client.set_commit_message(cl_id, msg_clean, notify=notify or OWNER_NOTIFY_HANDLING)
         self._invalidate_cl_caches([cl_id])
-        return {
-            "status": "ok",
-            "cl": cl_id,
-            "message": msg_clean,
-            "bytes": len(msg_clean.encode("utf-8")),
-            "action": "edit_commit_message",
-            "notify": OWNER_NOTIFY_HANDLING,
-            "response": res,
-        }
+        return {"status": "ok", "cl": cl_id, "message": msg_clean, "bytes": len(msg_clean.encode("utf-8")), "action": "edit_commit_message", "notify": OWNER_NOTIFY_HANDLING, "response": res}
 
     def publish_change_edit(
         self,
@@ -1813,34 +1811,20 @@ class GerritVoteSubmitService(GerritServiceBase):
         notify: str = OWNER_NOTIFY_HANDLING,
         viewer_email: str | None = None,
     ) -> dict[str, Any]:
-        """Publishes the change edit as a new patchset via Gerrit REST API with mandatory `notify: OWNER`."""
+        """Publishes the change edit as a new patchset with mandatory `notify: OWNER`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"publish change edit on ag/{cl_id}", change_edit=True)
         res = self.client.publish_change_edit(cl_id, notify=notify or OWNER_NOTIFY_HANDLING)
         self._invalidate_cl_caches([cl_id])
-        return {
-            "status": "ok",
-            "cl": cl_id,
-            "action": "publish_edit",
-            "notify": OWNER_NOTIFY_HANDLING,
-            "response": res,
-        }
+        return {"status": "ok", "cl": cl_id, "action": "publish_edit", "notify": OWNER_NOTIFY_HANDLING, "response": res}
 
-    def discard_change_edit(
-        self,
-        cl_number: str | int,
-        *,
-        viewer_email: str | None = None,
-    ) -> dict[str, Any]:
+    def discard_change_edit(self, cl_number: str | int, *, viewer_email: str | None = None) -> dict[str, Any]:
         """Discards the active change edit for `cl_number`."""
         cl_id = parse_cl_identifier(str(cl_number), allow_head=False)
+        self._require_policy(f"discard change edit on ag/{cl_id}", change_edit=True)
         res = self.client.discard_change_edit(cl_id)
         self._invalidate_cl_caches([cl_id])
-        return {
-            "status": "ok",
-            "cl": cl_id,
-            "action": "discard_edit",
-            "response": res,
-        }
+        return {"status": "ok", "cl": cl_id, "action": "discard_edit", "response": res}
 
 VoteSubmitService = GerritVoteSubmitService
 

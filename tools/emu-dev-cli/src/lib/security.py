@@ -48,7 +48,6 @@ def is_path_secure_user_owned(
 
         current_uid = os.getuid() if hasattr(os, "getuid") else None
 
-        # Check target node itself - target must NEVER be a symlink
         if os.path.islink(str(raw_p)):
             logger.debug("Security check failed: Path '%s' is a symlink", raw_p)
             return False
@@ -76,23 +75,18 @@ def is_path_secure_user_owned(
             return False
 
         if check_parents:
-            # Walk up the unresolved parent hierarchy
             curr = raw_p.parent
             while curr != curr.parent:
                 pst = os.lstat(str(curr))
 
-                # If parent component is a symlink:
                 if os.path.islink(str(curr)):
-                    # Allow ONLY root-owned system root links (e.g. /var -> private/var on macOS)
                     if current_uid is None or pst.st_uid != 0 or curr.parent != curr.parent.parent:
                         return False
 
-                # If directory is world-writable, it MUST have sticky bit set (e.g. /tmp, /var/tmp)
                 if current_uid is not None and (pst.st_mode & stat.S_IWOTH):
                     if not (pst.st_mode & stat.S_ISVTX):
                         return False
                 elif current_uid is not None and pst.st_uid not in (0, current_uid):
-                    # Parent must be owned by current user or root
                     return False
 
                 curr = curr.parent

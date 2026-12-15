@@ -66,7 +66,7 @@ from commands.harness.ledger import (  # noqa: E402
     get_harness_base_dir,
     sanitize_conversation_id,
 )
-from commands.harness.shell_segments import iter_command_segments  # noqa: E402
+from core.shell_segments import iter_command_segments  # noqa: E402
 from lib.path_utils import atomic_write_text, read_json_dict  # noqa: E402
 
 OSC_TITLE_PREFIX: str = "\033]0;"
@@ -349,6 +349,11 @@ def _write_stream_flushed(stream: Optional[TextIO], sequence: str) -> bool:
 def _state_file_lock(lock_path: Path) -> Iterator[None]:
     """Serializes state updates and `/dev/tty` writes across hooks and tickers."""
     if fcntl is None:
+        try:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            lock_path.touch(exist_ok=True)
+        except OSError:
+            pass
         yield
         return
     fd: Optional[int] = None
@@ -493,7 +498,6 @@ class TerminalTitleUpdater:
         token: str,
     ) -> _TitleTransition:
         if (response or {}).get("decision") == HookDecision.DENY.value:
-            # A denied tool never runs, so do not advertise it in the title.
             return self._thinking_transition(state, now, token, preserve_timer=False)
 
         tool_name = extract_tool_name(payload)
@@ -574,7 +578,6 @@ class TerminalTitleUpdater:
             stop = self._stop_transition(response, state, now, token)
             if stop is not None:
                 return stop
-            # A Stop hook auto-continuation keeps the turn (and the pushed title) alive.
             return self._thinking_transition(state, now, token, preserve_timer=False)
         return None
 
@@ -599,7 +602,7 @@ class TerminalTitleUpdater:
             _write_json_quietly(state_path, transition.state)
 
             owner_pgrp = None if tty_sink is None else _terminal_foreground_pgrp(tty_sink.fileno())
-            sink, tty_sink = tty_sink, None  # _write_sink_unbuffered takes ownership.
+            sink, tty_sink = tty_sink, None
             wrote_to_tty = sink is not None and _write_sink_unbuffered(
                 sink, transition.sequence.encode("utf-8", errors="replace")
             )
@@ -693,11 +696,17 @@ def _spawn_ticker_process(
     if not require_isatty:
         cmd.append("--allow-non-tty-file")
 
-    child_env = dict(env)
+    child_env = {**os.environ, **env}
+    for opt_key in (ENV_NO_COLOR, ENV_NO_TITLE, ENV_NO_TICKER):
+        if opt_key not in env:
+            child_env.pop(opt_key, None)
+    existing_py_path = child_env.get("PYTHONPATH", "")
+    if _SRC_ROOT not in existing_py_path.split(os.pathsep):
+        child_env["PYTHONPATH"] = (
+            f"{_SRC_ROOT}{os.pathsep}{existing_py_path}" if existing_py_path else _SRC_ROOT
+        )
     try:
         if os.name != "nt" and POSIX_SHELL_PATH.is_file():
-            # `sh` backgrounds the ticker and exits at once, so it is reaped here (no
-            # zombie, no ResourceWarning) and the ticker never holds the hook's pipes.
             subprocess.run(
                 [str(POSIX_SHELL_PATH), "-c", '"$@" </dev/null >/dev/null 2>&1 &', "sh", *cmd],
                 env=child_env,
@@ -709,8 +718,6 @@ def _spawn_ticker_process(
                 timeout=TICKER_LAUNCH_TIMEOUT_SEC,
             )
             return
-        # No creation flags: the ticker must inherit the parent's console so that its
-        # CONOUT$ writes reach the user's terminal window.
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", ResourceWarning)
             ticker = subprocess.Popen(
@@ -721,7 +728,7 @@ def _spawn_ticker_process(
                 stderr=subprocess.DEVNULL,
                 close_fds=True,
             )
-            del ticker  # Intentionally detached; drop it while the warning is suppressed.
+            del ticker
     except (OSError, subprocess.SubprocessError):
         pass
 
@@ -751,8 +758,6 @@ def _refresh_ticker_title(
     if sink is None:
         return None
     if owner_pgrp is not None and _terminal_foreground_pgrp(sink.fileno()) != owner_pgrp:
-        # Jetski no longer owns the terminal (it exited or was suspended without a
-        # Stop hook), so stop instead of overwriting the shell's title.
         _close_quietly(sink)
         return None
     sequence = build_osc_title(format_elapsed_title(prefix_text, elapsed))

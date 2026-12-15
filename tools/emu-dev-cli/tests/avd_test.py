@@ -18,7 +18,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
 )
@@ -41,7 +40,6 @@ class AvdLibTest(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.sysimg_dir = os.path.join(self.temp_dir.name, "sysimg")
         os.makedirs(self.sysimg_dir, exist_ok=True)
-        # Create dummy kernel, userdata.img, and source.properties
         with open(os.path.join(self.sysimg_dir, "kernel-ranchu"), "w") as f:
             f.write("mock-kernel")
         with open(os.path.join(self.sysimg_dir, "userdata.img"), "w") as f:
@@ -56,10 +54,8 @@ class AvdLibTest(unittest.TestCase):
         self.temp_dir.cleanup()
 
     def test_find_actual_sysimg_dir(self):
-        # Direct folder containing kernel-ranchu
         self.assertEqual(find_actual_sysimg_dir(self.sysimg_dir), self.sysimg_dir)
 
-        # Nested folder
         nested_root = os.path.join(self.temp_dir.name, "nested_root")
         nested_sub = os.path.join(nested_root, "extracted", "x86_64")
         os.makedirs(nested_sub, exist_ok=True)
@@ -77,7 +73,6 @@ class AvdLibTest(unittest.TestCase):
         self.assertEqual(arch, "x86_64")
         self.assertEqual(abi, "x86_64")
 
-        # Arm64 test
         arm_dir = os.path.join(self.temp_dir.name, "arm_sysimg")
         os.makedirs(arm_dir, exist_ok=True)
         with open(os.path.join(arm_dir, "source.properties"), "w") as f:
@@ -87,11 +82,8 @@ class AvdLibTest(unittest.TestCase):
         self.assertEqual(abi_arm, "arm64-v8a")
 
     def test_get_mesh_node_names(self):
-        # Single with explicit name
         self.assertEqual(get_mesh_node_names("my-phone", 1, explicit_name="custom"), ["custom"])
-        # Single with prefix
         self.assertEqual(get_mesh_node_names("my-phone", 1), ["my-phone"])
-        # Multiple count
         self.assertEqual(get_mesh_node_names("bt-node", 3), ["bt-node-1", "bt-node-2", "bt-node-3"])
 
     def test_get_avd_paths(self):
@@ -132,7 +124,6 @@ class AvdLibTest(unittest.TestCase):
                 force=False,
             )
 
-        # Force overwrite
         res = create_single_avd(
             avd_name="test-phone",
             raw_sysimg_dir=self.sysimg_dir,

@@ -32,6 +32,7 @@ import { TelephonyClient } from './telephony';
 import { ScreenCaptureClient } from './screen_capture';
 import { CameraClient } from './camera';
 import { SystemClient } from './system';
+import { VehicleClient } from './vehicle';
 
 /**
  * Options to initialize DeviceClient.
@@ -92,6 +93,7 @@ export class DeviceClient {
   public readonly screenCapture: ScreenCaptureClient;
   public readonly camera: CameraClient;
   public readonly system: SystemClient;
+  public readonly vehicle: VehicleClient;
 
   constructor(options: DeviceClientOptions) {
     this.transport = new GrpcWebTransport({
@@ -127,6 +129,7 @@ export class DeviceClient {
     this.screenCapture = new ScreenCaptureClient(this.transport);
     this.camera = new CameraClient(this.transport);
     this.system = new SystemClient(this.transport);
+    this.vehicle = new VehicleClient(this.transport);
   }
 
   public static create(options: DeviceClientOptions): DeviceClient {

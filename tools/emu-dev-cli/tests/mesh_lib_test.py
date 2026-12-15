@@ -18,7 +18,6 @@ import tempfile
 import unittest
 from unittest.mock import MagicMock, patch
 
-# Ensure src/ is in sys.path
 SRC_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src"
 )
@@ -121,7 +120,6 @@ class MeshLibTest(unittest.TestCase):
                     self.assertEqual(res["ready_nodes"], 2)
 
     def test_wait_for_mesh_ready_timeout(self):
-        # First call False, always False
         with patch("lib.mesh.check_device_boot_completed", return_value=False):
             res = wait_for_mesh_ready(
                 serials=["emulator-5554"],

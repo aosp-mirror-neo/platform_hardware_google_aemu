@@ -71,9 +71,10 @@ from commands.gerrit.stack.watch_service import (
     OUTCOME_COMPLETE,
     OUTCOME_IN_PROGRESS,
 )
+from core.actor_policy import ActorKind, ActorPolicy, ERROR_CODE_POLICY_DENIED
 from core.context import ExecutionContext
 from core.dispatcher import CliDispatcher, OutputRenderer
-from core.errors import ExecutionError, ExitCode, RetryableError, UsageError
+from core.errors import AuthError, ExecutionError, ExitCode, RetryableError, UsageError
 from core.git import FakeGitService
 from core.process import FakeProcessCall, ProcessResult
 from testlib.gerrit_fakes import (
@@ -91,7 +92,7 @@ from testlib.gerrit_fakes import (
 TOPIC = "emu-dev-cli-gerrit-stack-phase3"
 POLL = 60
 HOST = "https://googleplex-android-review.git.corp.google.com"
-# No Presubmit-Verified requirement, so the presubmit state comes from the labels alone.
+AUTONOMOUS_POLICY = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
 NEEDS_REVIEW = submit_requirements(review_enforcement="UNSATISFIED", code_review="UNSATISFIED")
 APPROVED = submit_requirements(review_enforcement="SATISFIED", code_review="SATISFIED")
 CONFLICT = {"mergeable": False, "conflicts": ["src/测试_🚀_é.py"]}
@@ -185,10 +186,18 @@ class WatchTestCase(unittest.TestCase):
         self.tmp = tmp.name
         self.state_file = os.path.join(self.tmp, "pings.json")
 
-    def _ctx(self, git: FakeGitService | None = None, **services: Any) -> ExecutionContext:
+    def _ctx(
+        self,
+        git: FakeGitService | None = None,
+        *,
+        actor_policy: ActorPolicy | None = None,
+        **services: Any,
+    ) -> ExecutionContext:
         if git is not None:
             services["git_service"] = git
-        return ExecutionContext.for_testing(self.tmp, services=services)
+        return ExecutionContext.for_testing(
+            self.tmp, actor_policy=actor_policy, services=services
+        )
 
     def _args(self, **kwargs: Any) -> StackWatchArgs:
         kwargs.setdefault("state_file", self.state_file)
@@ -204,7 +213,7 @@ class StackWatchPingTest(WatchTestCase):
         tip = _green(952, parent_commit="sha_951_ps1", extra={"topic": TOPIC})
         related = [related_entry(952, parent_commit="sha_951_ps1"), related_entry(951)]
         client = FakeStackGerritClient([base, tip], {951: related, 952: related})
-        ctx = self._ctx()
+        ctx = self._ctx(actor_policy=AUTONOMOUS_POLICY)
 
         result = _watch(client).execute(self._args(cl="952", once=True, ping_reviewers=True), ctx)
 
@@ -231,7 +240,6 @@ class StackWatchPingTest(WatchTestCase):
         self.assertEqual(len(ledger), 6)
         self.assertIn(PingLedger.key(HOST, 951, ERWIN), ledger)
 
-        # A rerun, even on a new patch set, does not ping the same reviewers again.
         client.changes[952] = _green(952, patch_set=2, parent_commit="sha_951_ps1", extra={"topic": TOPIC})
         rerun = _watch(client).execute(self._args(cl="952", once=True, ping_reviewers=True), ctx)
         self.assertTrue(rerun.ok)
@@ -262,7 +270,7 @@ class StackWatchPingTest(WatchTestCase):
             _green(966, extra={**topic, "unresolved_comment_count": 1}),
         ]
         client = FakeStackGerritClient([green, *not_ready], {})
-        ctx = self._ctx()
+        ctx = self._ctx(actor_policy=AUTONOMOUS_POLICY)
 
         result = _watch(client).execute(
             self._args(topic=TOPIC, once=True, rebase=False, ping=("jansene,, joshuaduong@google.com", "jansene")),
@@ -283,12 +291,11 @@ class StackWatchPingTest(WatchTestCase):
             ),
         )
         self.assertEqual(result.data.query, {"mode": "topic", "input": TOPIC, "host": HOST})
-        # ag/965 has a -2, which needs the author, so the stack needs attention.
         self.assertEqual(result.data.outcome, OUTCOME_ATTENTION)
 
     def test_reviewers_who_cannot_get_a_dm_are_skipped_without_attention(self) -> None:
         client = FakeStackGerritClient([_green(967, reviewers=(ERWIN, "partner@android.com"))], {})
-        ctx = self._ctx()
+        ctx = self._ctx(actor_policy=AUTONOMOUS_POLICY)
         result = _watch(client, progress=[]).execute(
             self._args(cl="967", timeout=POLL, poll_interval=POLL, rebase=False, ping_reviewers=True), ctx
         )
@@ -304,7 +311,7 @@ class StackWatchPingTest(WatchTestCase):
         chat = FakeChatNotificationService(
             failure_error=RetryableError("Timed out after 25s while sending Google Chat DM.")
         )
-        ctx = self._ctx(chat_service=chat)
+        ctx = self._ctx(chat_service=chat, actor_policy=AUTONOMOUS_POLICY)
 
         result = _watch(client).execute(self._args(cl="968", once=True, ping=("jansene",)), ctx)
 
@@ -324,7 +331,7 @@ class StackWatchPingTest(WatchTestCase):
         with open(blocker, "w", encoding="utf-8") as handle:
             handle.write("x")
         client = FakeStackGerritClient([_green(969)], {})
-        ctx = self._ctx()
+        ctx = self._ctx(actor_policy=AUTONOMOUS_POLICY)
 
         result = _watch(client).execute(
             self._args(cl="969", once=True, ping=("jansene",), state_file=os.path.join(blocker, "pings.json")),
@@ -341,7 +348,8 @@ class StackWatchPingTest(WatchTestCase):
     def test_default_ledger_lives_in_the_cache_dir(self) -> None:
         client = FakeStackGerritClient([_green(970)], {})
         result = _watch(client).execute(
-            StackWatchArgs(cl="970", once=True, ping=("jansene",), repo="/fake/repo"), self._ctx()
+            StackWatchArgs(cl="970", once=True, ping=("jansene",), repo="/fake/repo"),
+            self._ctx(actor_policy=AUTONOMOUS_POLICY),
         )
         expected = os.path.join(self.tmp, "cache", PING_LEDGER_FILENAME)
         self.assertEqual(result.data.settings["state_file"], expected)
@@ -375,7 +383,8 @@ class StackWatchRebaseTest(WatchTestCase):
         clock = FakeClock()
 
         result = _watch(client, clock, progress=[]).execute(
-            self._args(timeout=2 * POLL, poll_interval=POLL, presubmit=True), self._ctx(git)
+            self._args(timeout=2 * POLL, poll_interval=POLL, presubmit=True),
+            self._ctx(git, actor_policy=AUTONOMOUS_POLICY),
         )
 
         self.assertEqual(result.data.outcome, OUTCOME_TIMEOUT)
@@ -405,7 +414,9 @@ class StackWatchRebaseTest(WatchTestCase):
 
     def test_green_child_that_still_merges_keeps_its_presubmit(self) -> None:
         git, client = _merged_parent_repo(labels={"Presubmit-Verified": 2})
-        result = _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+        result = _watch(client).execute(
+            self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+        )
         event = result.data.events[0]
         self.assertEqual(event.kind, EVENT_REBASE_DEFERRED)
         self.assertIn("ag/972 still merges cleanly and its presubmit is passed", event.message)
@@ -415,7 +426,7 @@ class StackWatchRebaseTest(WatchTestCase):
 
     def test_unmergeable_green_child_is_rebased_and_its_old_patch_set_is_not_pinged(self) -> None:
         git, client = _merged_parent_repo({972: CONFLICT}, labels={"Presubmit-Verified": 2})
-        ctx = self._ctx(git)
+        ctx = self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
         result = _watch(client, progress=[]).execute(
             self._args(timeout=POLL, poll_interval=POLL, ping_reviewers=True), ctx
         )
@@ -427,7 +438,9 @@ class StackWatchRebaseTest(WatchTestCase):
     def test_parent_merged_by_fast_forward_needs_no_rebase(self) -> None:
         git, client = _merged_parent_repo()
         git.refs["aosp/studio-main"] = "sha_971_ps1"
-        result = _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+        result = _watch(client).execute(
+            self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+        )
         self.assertEqual(result.data.events[0].kind, EVENT_UP_TO_DATE)
         self.assertIn("ag/972 is already up to date with aosp/studio-main", result.data.events[0].message)
         self.assertEqual(git.pushed_refs, [])
@@ -440,7 +453,8 @@ class StackWatchRebaseTest(WatchTestCase):
             git.refs["aosp/studio-main"] = "merge_sha"
 
         result = _watch(client, FakeClock(branch_catches_up), progress=[]).execute(
-            self._args(cl="972", timeout=POLL, poll_interval=POLL), self._ctx(git)
+            self._args(cl="972", timeout=POLL, poll_interval=POLL),
+            self._ctx(git, actor_policy=AUTONOMOUS_POLICY),
         )
         kinds = [e.kind for e in result.data.events]
         self.assertEqual(kinds, [EVENT_REBASE_DEFERRED, EVENT_REBASED])
@@ -456,7 +470,9 @@ class StackWatchRebaseTest(WatchTestCase):
             ["git", "fetch", "aosp", "studio-main"],
             ProcessResult(args=("git", "fetch"), returncode=128, stderr="fatal: unable to access remote\n"),
         )
-        result = _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+        result = _watch(client).execute(
+            self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+        )
         self.assertEqual(result.exit_code, int(ExitCode.FAILURE))
         event = result.data.events[0]
         self.assertEqual(event.kind, EVENT_REBASE_FAILED)
@@ -502,7 +518,9 @@ class StackWatchRebaseTest(WatchTestCase):
             with self.subTest(expected=expected):
                 git, client = _merged_parent_repo()
                 setup(git)
-                result = _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+                result = _watch(client).execute(
+                    self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+                )
                 event = result.data.events[0]
                 self.assertEqual(event.kind, EVENT_REBASE_NEEDED)
                 self.assertFalse(event.attention)
@@ -517,7 +535,9 @@ class StackWatchRebaseTest(WatchTestCase):
                                            extra={"topic": TOPIC})
         related = [related_entry(973, parent_commit="sha_972_ps1"), *client.related[972]]
         client.related = {971: related, 972: related, 973: related}
-        result = _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+        result = _watch(client).execute(
+            self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+        )
         self.assertIn("not at the top CL ag/973", result.data.events[0].message)
         self.assertEqual(_pushes(git), [])
 
@@ -526,7 +546,7 @@ class StackWatchRebaseTest(WatchTestCase):
         git.rebase_conflicts.add("sha_972_ps1")
 
         result = _watch(client, progress=[]).execute(
-            self._args(timeout=POLL, poll_interval=POLL), self._ctx(git)
+            self._args(timeout=POLL, poll_interval=POLL), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
         )
 
         rebases = [c for c in git.recorded_commands if c[:3] == ("git", "rebase", "--onto")]
@@ -545,7 +565,7 @@ class StackWatchRebaseTest(WatchTestCase):
         git.push_stderr = " ! [remote rejected] HEAD -> refs/for/studio-main (prohibited by Gerrit)\n"
 
         result = _watch(client, progress=[]).execute(
-            self._args(timeout=POLL, poll_interval=POLL), self._ctx(git)
+            self._args(timeout=POLL, poll_interval=POLL), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
         )
 
         self.assertEqual(len(git.pushed_refs), 2)
@@ -565,7 +585,9 @@ class StackWatchRebaseTest(WatchTestCase):
 
         git.process_runner.register_prefix(["git", "push"], interrupt)
         with self.assertRaises(KeyboardInterrupt):
-            _watch(client).execute(self._args(cl="972", once=True), self._ctx(git))
+            _watch(client).execute(
+                self._args(cl="972", once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+            )
         self.assertEqual(git.refs["feat-stack"], "sha_972_ps1")
         self.assertIn(("git", "rebase", "--abort"), git.recorded_commands)
         self.assertTrue(client.closed)
@@ -578,7 +600,9 @@ class StackWatchRebaseTest(WatchTestCase):
                                            extra={"topic": TOPIC})
         client.related.update({981: other_related, 982: other_related})
 
-        result = _watch(client).execute(self._args(topic=TOPIC, once=True), self._ctx(git))
+        result = _watch(client).execute(
+            self._args(topic=TOPIC, once=True), self._ctx(git, actor_policy=AUTONOMOUS_POLICY)
+        )
 
         self.assertTrue(result.ok)
         kinds = {e.number: e.kind for e in result.data.events}
@@ -613,7 +637,10 @@ class StackWatchLoopTest(WatchTestCase):
 
         clock = FakeClock(presubmit_passes_and_tip_is_amended, everything_merges)
         progress: list[str] = []
-        result = _watch(client, clock, progress).execute(self._args(cl="982", poll_interval=POLL), self._ctx())
+        result = _watch(client, clock, progress).execute(
+            self._args(cl="982", poll_interval=POLL),
+            self._ctx(actor_policy=AUTONOMOUS_POLICY),
+        )
 
         self.assertTrue(result.ok)
         report = result.data
@@ -793,7 +820,7 @@ class StackWatchValidationTest(WatchTestCase):
     """Rejects arguments that cannot work before talking to Gerrit."""
 
     def test_invalid_arguments_raise_usage_errors(self) -> None:
-        ctx = self._ctx()
+        ctx = self._ctx(actor_policy=AUTONOMOUS_POLICY)
         command = StackWatchCommand()
         cases = [
             (self._args(cl="1", topic=TOPIC), "Conflicting stack selectors"),
@@ -806,11 +833,24 @@ class StackWatchValidationTest(WatchTestCase):
                 command.validate(args, ctx)
             self.assertIn(expected, err.exception.message)
 
-        not_repo = self._ctx(FakeGitService(inside_work_tree=False))
+        not_repo = self._ctx(
+            FakeGitService(inside_work_tree=False), actor_policy=AUTONOMOUS_POLICY
+        )
         with self.assertRaises(UsageError) as err:
             command.validate(self._args(cl="1"), not_repo)
         self.assertIn("pass --no-rebase to only monitor", err.exception.remediation)
         self.assertEqual(command.validate(self._args(cl="1", rebase=False), not_repo).cl, "1")
+
+        # Validate blocks rebase=True cleanly before the polling loop for HUMAN/AMBIGUOUS.
+        for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS):
+            restricted = self._ctx(
+                FakeGitService(inside_work_tree=False),
+                actor_policy=ActorPolicy.for_testing(actor_kind=kind),
+            )
+            with self.assertRaises(AuthError) as auth_err:
+                command.validate(self._args(cl="1", rebase=True), restricted)
+            self.assertEqual(auth_err.exception.error_code, ERROR_CODE_POLICY_DENIED)
+            self.assertEqual(command.validate(self._args(cl="1", rebase=False), restricted).cl, "1")
 
 
 class StackWatchRenderTest(unittest.TestCase):
@@ -836,7 +876,13 @@ class StackWatchRenderTest(unittest.TestCase):
 class StackWatchCliTest(WatchTestCase):
     """Parses the real CLI and serves GerritClient's REST calls from FakeProcessRunner."""
 
-    def _dispatch(self, change: dict[str, Any], *flags: str) -> tuple[int, StringIO, StringIO, ExecutionContext]:
+    def _dispatch(
+        self,
+        change: dict[str, Any],
+        *flags: str,
+        actor_policy: ActorPolicy | None = None,
+        rebase: bool = False,
+    ) -> tuple[int, StringIO, StringIO, ExecutionContext]:
         def gerrit_rest(call: FakeProcessCall) -> ProcessResult:
             url = call.args[-1]
             if "/related" in url:
@@ -847,14 +893,17 @@ class StackWatchCliTest(WatchTestCase):
                 body = [change]
             return ProcessResult(args=call.args, returncode=0, stdout=")]}'\n" + json.dumps(body))
 
-        ctx = ExecutionContext.for_testing(self.tmp, json_mode=True)
+        ctx = ExecutionContext.for_testing(
+            self.tmp, json_mode=True, actor_policy=actor_policy
+        )
         gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
         ctx.fake_process_runner.register_prefix([gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"], gerrit_rest)
         parser = argparse.ArgumentParser(prog="emu-dev-cli")
         parser.add_argument("--json", action="store_true")
         register_parser(parser.add_subparsers(dest="subcommand"))
+        rebase_flags = [] if rebase else ["--no-rebase"]
         args = parser.parse_args([
-            "gerrit", "stack", "watch", str(change["_number"]), "--once", "--no-rebase",
+            "gerrit", "stack", "watch", str(change["_number"]), "--once", *rebase_flags,
             "--state-file", self.state_file, "--json", *flags,
         ])
         stdout, stderr = StringIO(), StringIO()
@@ -862,7 +911,9 @@ class StackWatchCliTest(WatchTestCase):
         return exit_code, stdout, stderr, ctx
 
     def test_json_cli_run_once_prints_the_report_on_stdout(self) -> None:
-        exit_code, stdout, stderr, ctx = self._dispatch(_green(993), "--ping", "joshuaduong")
+        exit_code, stdout, stderr, ctx = self._dispatch(
+            _green(993), "--ping", "joshuaduong", actor_policy=AUTONOMOUS_POLICY
+        )
 
         self.assertEqual(exit_code, 0)
         self.assertEqual(stderr.getvalue(), "")
@@ -885,6 +936,38 @@ class StackWatchCliTest(WatchTestCase):
         self.assertEqual(payload["outcome"], OUTCOME_ATTENTION)
         self.assertEqual(payload["exit_code"], 1)
         self.assertIn("Fix the items listed under 'Needs attention'", payload["next_step"])
+
+    def test_actor_policy_blocks_ping_flags_while_allowing_passive_watch(self) -> None:
+        command = StackWatchCommand()
+        for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS):
+            ctx = self._ctx(actor_policy=ActorPolicy.for_testing(actor_kind=kind))
+            for args in (
+                self._args(cl="993", once=True, rebase=False, ping=("joshuaduong",)),
+                self._args(cl="993", once=True, rebase=False, ping_reviewers=True),
+            ):
+                with self.assertRaises(AuthError) as cm:
+                    command.validate(args, ctx)
+                self.assertEqual(cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+
+            exit_code, stdout, _, passive_ctx = self._dispatch(
+                _green(993), actor_policy=ActorPolicy.for_testing(actor_kind=kind)
+            )
+            self.assertEqual(exit_code, 0)
+            self.assertEqual(json.loads(stdout.getvalue())["outcome"], OUTCOME_IN_PROGRESS)
+            self.assertEqual(passive_ctx.fake_chat_service.sent_dms, [])
+
+            # Rebase-enabled watch over CLI fails upfront before talking to Gerrit.
+            rebase_exit, rebase_stdout, rebase_stderr, _ = self._dispatch(
+                _green(993),
+                actor_policy=ActorPolicy.for_testing(actor_kind=kind),
+                rebase=True,
+            )
+            self.assertEqual(rebase_exit, int(ExitCode.AUTH_ERROR))
+            self.assertEqual(rebase_stdout.getvalue(), "")
+            self.assertEqual(
+                json.loads(rebase_stderr.getvalue())["error_code"],
+                ERROR_CODE_POLICY_DENIED,
+            )
 
 
 if __name__ == "__main__":

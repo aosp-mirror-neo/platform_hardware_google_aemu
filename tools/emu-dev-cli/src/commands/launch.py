@@ -88,9 +88,8 @@ def check_display_health(env, emu_args, json_mode=False):
 
     socket_path = f"/tmp/.X11-unix/X{disp_num}" if disp_num is not None else None
     if socket_path and os.path.exists(socket_path):
-        return  # Active display socket exists, good to go!
+        return
 
-    # Active socket not found for current DISPLAY. Scan available /tmp/.X11-unix/X* sockets.
     active_displays = []
     if os.path.isdir("/tmp/.X11-unix"):
         try:
@@ -343,7 +342,6 @@ def run_launch_emulator(args) -> CommandResult[dict[str, Any]]:
             json_mode=json_mode,
         )
 
-    # Detached daemon launch mode
     if args.detached:
         log_file_path = args.log_file
         if not log_file_path:
@@ -374,7 +372,6 @@ def run_launch_emulator(args) -> CommandResult[dict[str, Any]]:
             json_mode=json_mode,
         )
 
-    # Foreground interactive launch mode
     if not json_mode:
         print(f"🚀 Launching Emulator: {emu_bin}")
         print(f"   Using prebuilt directory: {emu_dir}")

@@ -22,6 +22,11 @@ import subprocess
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 from commands.harness.constants import MAX_REPO_SUBPROJECT_SCAN_DEPTH
+from commands.harness.review_gate_schema import COMMIT_MSG_FILE as COMMIT_MSG_FILE
+from lib.formal.receipt_schema import (
+    MAX_SAFE_TARGET_ID_LEN as MAX_SAFE_TARGET_ID_LEN,
+    sanitize_target_id as sanitize_target_id,
+)
 from lib.gerrit_api import (
     COMMIT_CHANGE_ID_RE,
     DEFAULT_GERRIT_HOST,
@@ -33,9 +38,7 @@ from lib.gerrit_api import (
 )
 from lib.path_utils import atomic_write_text, run_git_readonly
 
-COMMIT_MSG_FILE: str = "/COMMIT_MSG"
 GIT_SUBPROCESS_TIMEOUT_SEC: float = 30.0
-MAX_SAFE_TARGET_ID_LEN: int = 24
 REPO_SUBPROJECT_SCAN_WORKERS: int = 16
 SUBPROJECT_PRIORITY_AHEAD_OR_BRANCH: int = 2
 SUBPROJECT_PRIORITY_NO_UPSTREAM: int = 1
@@ -49,10 +52,18 @@ BUG_ID_FOOTER_RE: re.Pattern[str] = re.compile(
 )
 
 
-def sanitize_target_id(target_id: str) -> str:
-    """Normalizes a target commit SHA or CL ID into a filesystem-safe directory slug."""
-    cleaned = "".join(c for c in (target_id or "") if c.isalnum() or c in ("-", "_"))
-    return cleaned[:MAX_SAFE_TARGET_ID_LEN] or "head"
+def build_swarm_target_dir_name(
+    target_id: str,
+    *,
+    target_type: Any = "",
+    current_revision: Any = "",
+) -> str:
+    """Builds the cache directory slug (`<id>` or `<id>_<rev>`) for a target."""
+    safe_target = sanitize_target_id(str(target_id or "HEAD"))
+    rev_id = str(current_revision or "").strip()
+    if str(target_type or "") == "gerrit_cl" and rev_id:
+        return f"{safe_target}_{sanitize_target_id(rev_id)}"
+    return safe_target
 
 
 def _run_git(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -199,9 +210,26 @@ def _probe_git_toplevel(candidate: Path) -> Optional[Path]:
     if not candidate.is_dir():
         return None
     check = _run_git(["rev-parse", "--show-toplevel"], candidate)
-    if check.returncode == 0 and check.stdout.strip():
-        return Path(check.stdout.strip()).resolve()
+    toplevel = check.stdout.rstrip("\r\n")
+    if check.returncode == 0 and toplevel.strip():
+        return Path(toplevel).resolve()
     return None
+
+
+def _probe_bare_or_gitdir(candidate: Path) -> Optional[Path]:
+    """Returns `candidate` if it is a bare repository or standalone gitdir."""
+    if not candidate.is_dir() or (candidate / ".git").exists():
+        return None
+    cand_res = candidate.resolve()
+    # Explicit `--git-dir` bypasses `safe.bareRepository = explicit`.
+    args = ["--git-dir", str(cand_res), "rev-parse"]
+    check = _run_git(args + ["--is-bare-repository", "--git-dir"], cand_res)
+    lines = [ln.strip() for ln in check.stdout.splitlines() if ln.strip()]
+    if check.returncode != 0 or len(lines) < 2:
+        return None
+    raw_gd = Path(lines[1])
+    gd_res = (raw_gd if raw_gd.is_absolute() else cand_res / raw_gd).resolve()
+    return gd_res if lines[0].lower() == "true" or gd_res == cand_res else None
 
 
 def _list_repo_subprojects(repo_root: Path) -> List[Path]:
@@ -303,6 +331,9 @@ def resolve_git_repo_dir(
     direct_git = _probe_git_toplevel(start_dir)
     if direct_git is not None:
         return direct_git
+    bare_or_gitdir = _probe_bare_or_gitdir(start_dir)
+    if bare_or_gitdir is not None:
+        return bare_or_gitdir
 
     ws_root = find_repo_workspace_root(start_dir)
     if ws_root is not None:
@@ -354,6 +385,8 @@ def fetch_git_commit_target(
 ) -> Dict[str, Any]:
     """Extracts commit message, touched files, and unified diff from a local git commit."""
     resolved_dir = resolve_git_repo_dir(repo_dir=repo_dir, branch_hint=branch_hint)
+    is_bare = _probe_bare_or_gitdir(resolved_dir) is not None
+    git_prefix: List[str] = ["--git-dir", str(resolved_dir)] if is_bare else []
     target_ref = branch_hint if (commit_ref == "HEAD" and branch_hint) else commit_ref
     if not target_ref or target_ref.startswith("-"):
         raise ValueError(
@@ -363,18 +396,18 @@ def fetch_git_commit_target(
         )
 
     commit_sha = _run_git_or_raise(
-        ["rev-parse", "--verify", "--end-of-options", f"{target_ref}^{{commit}}"],
+        git_prefix + ["rev-parse", "--verify", "--end-of-options", f"{target_ref}^{{commit}}"],
         resolved_dir, action_desc=f"read git commit '{target_ref}'",
         hint="Verify that the commit ref exists and pass `--repo <git-repo-dir>` pointing to the target Git repository.",
         require_stdout=True,
     ).strip()
     commit_msg = _run_git_or_raise(
-        ["log", "-1", "--format=%B", commit_sha, "--"],
+        git_prefix + ["log", "-1", "--format=%B", commit_sha, "--"],
         resolved_dir, action_desc=f"read commit message for '{commit_sha}'",
         hint="Verify repository integrity and retry.",
     )
     diff_text = _run_git_or_raise(
-        ["-c", "core.quotePath=false", "show", "--format=", "--unified=3", commit_sha, "--"],
+        git_prefix + ["-c", "core.quotePath=false", "show", "--format=", "--unified=3", commit_sha, "--"],
         resolved_dir, action_desc=f"extract unified diff for git commit '{commit_sha}'",
         hint="Verify repository integrity and commit ref before re-running review-swarm.",
     )

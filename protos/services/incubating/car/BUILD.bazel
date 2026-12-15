@@ -103,3 +103,62 @@ ts_proto_library(
     name = "vehicle_service_ts_proto",
     proto = ":vehicle_service_proto",
 )
+
+proto_library(
+    name = "sensor_session_proto",
+    srcs = ["sensor_session.proto"],
+    strip_import_prefix = "",
+    deps = ["@protobuf//:timestamp_proto"],
+)
+
+cc_proto_library(
+    name = "sensor_session_cc_proto",
+    deps = [":sensor_session_proto"],
+)
+
+java_proto_library(
+    name = "sensor_session_java_proto",
+    deps = [":sensor_session_proto"],
+)
+
+py_proto_library(
+    name = "sensor_session_py_proto",
+    deps = [":sensor_session_proto"],
+)
+
+ts_proto_library(
+    name = "sensor_session_ts_proto",
+    has_grpc = False,
+    proto = ":sensor_session_proto",
+)
+
+proto_library(
+    name = "vehicle_hal_proto",
+    srcs = ["VehicleHalProto.proto"],
+    strip_import_prefix = "",
+)
+
+cc_proto_library(
+    name = "vehicle_hal_cc_proto",
+    deps = [":vehicle_hal_proto"],
+)
+
+java_proto_library(
+    name = "vehicle_hal_java_proto",
+    deps = [":vehicle_hal_proto"],
+)
+
+py_proto_library(
+    name = "vehicle_hal_py_proto",
+    deps = [":vehicle_hal_proto"],
+)
+
+ts_proto_library(
+    name = "vehicle_hal_ts_proto",
+    has_grpc = False,
+    proto = ":vehicle_hal_proto",
+    ts_proto_opts = [
+        "noDefaultsForOptionals=true",
+        "forceLong=bigint",
+    ],
+)

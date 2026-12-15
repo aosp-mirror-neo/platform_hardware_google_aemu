@@ -114,7 +114,6 @@ class ReviewEnforcementAudit:
     has_non_uploader_max: bool
     blocking_voters: tuple[str, ...]
     pending_reviewers: tuple[str, ...]
-    # Approvers who voted +1 and could raise it to the +2 that Code-Review needs.
     plus_one_approvers: tuple[str, ...] = ()
 
     @property

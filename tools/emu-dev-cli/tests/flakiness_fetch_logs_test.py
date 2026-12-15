@@ -61,7 +61,6 @@ class FlakinessFetchLogsTest(unittest.TestCase):
             self.assertTrue(stdout_log.stat().st_size > 0)
             self.assertTrue(stderr_log.stat().st_size > 0)
 
-            # Verify source metadata
             downloaded = call_data["downloaded_files"]
             self.assertIn("source", downloaded[0])
             self.assertIn("is_synthetic", downloaded[0])

@@ -26,7 +26,6 @@ import java.util.Arrays;
 import java.util.Random;
 import org.json.JSONObject;
 
-/** Explicit guest storage and virtio-blk / QCOW2 I/O scenarios. */
 public final class DiskScenarios {
     private static final int LINUX_POSIX_FADV_DONTNEED = 4;
 
@@ -43,7 +42,6 @@ public final class DiskScenarios {
                             int.class);
             m.invoke(null, fd, 0L, lengthBytes, LINUX_POSIX_FADV_DONTNEED);
         } catch (Throwable ignored) {
-            // Best-effort page cache eviction on guests supporting posix_fadvise
         }
     }
 
@@ -67,11 +65,6 @@ public final class DiskScenarios {
         return sum / (end - start);
     }
 
-    /**
-     * Writes and reads a sequential file in 1 MiB blocks with fsync and POSIX_FADV_DONTNEED
-     * page-cache eviction, bypassing adbd/vsock to measure deterministic guest filesystem ->
-     * virtio-blk -> host QCOW2 sequential DMA throughput.
-     */
     public static JSONObject runSequentialIo(File dir, int sizeMib) throws Exception {
         int clampedMib = Math.max(8, Math.min(sizeMib, 512));
         int numWindows = Math.min(8, clampedMib);
@@ -86,7 +79,6 @@ public final class DiskScenarios {
         long writeStartNs = SystemClock.elapsedRealtimeNanos();
         try (FileOutputStream fos = new FileOutputStream(target)) {
             FileDescriptor fd = fos.getFD();
-            // Untimed 2 MiB warmup write + sync to fault buffer pages and journal state
             fos.write(block);
             fos.write(block);
             fos.flush();
@@ -151,14 +143,10 @@ public final class DiskScenarios {
         return res;
     }
 
-    /**
-     * Performs random 4 KiB pwrite + fsync operations on a pre-allocated file to stress
-     * virtio-blk ioeventfd kicks, barrier flushes, and host QCOW2 L2 table updates.
-     */
     public static JSONObject runRandom4kFsync(File dir, int iterations) throws Exception {
         int ops = Math.max(20, Math.min(iterations, 2000));
         int warmupOps = Math.min(16, ops / 5);
-        int filePages = 2048; // 8 MiB span (2048 * 4 KiB pages)
+        int filePages = 2048;
         File target = new File(dir, "perf_probe_rand4k.bin");
         byte[] page = new byte[4096];
         Random rng = new Random(1337L);
@@ -173,7 +161,6 @@ public final class DiskScenarios {
             FileDescriptor fd = raf.getFD();
             Os.fsync(fd);
 
-            // Untimed warmup fsyncs to stabilize QCOW2 L2 cache & filesystem journal
             for (int w = 0; w < warmupOps; w++) {
                 long offset = (long) rng.nextInt(filePages) * 4096L;
                 Os.pwrite(fd, page, 0, 4096, offset);

@@ -33,7 +33,10 @@ from commands.gerrit.services.context import (
     CONTEXT_SHARED_ATTRS,
     GerritWorkspaceContext,
 )
+from commands.gerrit.services.ui_assets import compute_gerrit_ui_assets_version
 from commands.gerrit.sidecar_updater import GerritSidecarUpdater
+from core.actor_policy import ActorPolicy
+from core.errors import AuthError, FormalGateError
 from core.web.assets import StaticAssetResolver
 from lib.gerrit_api import (
     DEFAULT_GERRIT_HOST,
@@ -41,6 +44,7 @@ from lib.gerrit_api import (
     decode_gerrit_patch,
     unquote_git_diff_path,
 )
+from lib.gerrit_policy import require_gerrit_review_action, resolve_effective_actor_policy
 
 LOW_RISK_MAX_LINES = 60
 HIGH_RISK_MIN_LINES = 250
@@ -77,11 +81,7 @@ COMMIT_TYPE_SPECS: dict[str, dict[str, str]] = {
 CODE_SEARCH_BASE_HOST = "https://source.corp.google.com/h"
 DEFAULT_CODE_SEARCH_GOB_HOST = "googleplex-android"
 AEMU_MAP_BASE_URL = "http://go/aemu-map"
-GERRIT_MAGIC_FILES: frozenset[str] = frozenset({
-    "/COMMIT_MSG",
-    "/MERGE_LIST",
-    "/PATCHSET_LEVEL",
-})
+GERRIT_MAGIC_FILES: frozenset[str] = frozenset({"/COMMIT_MSG", "/MERGE_LIST", "/PATCHSET_LEVEL"})
 
 
 def _extract_gob_host_name(gerrit_host: str) -> str:
@@ -241,7 +241,9 @@ def format_repo_display_path(project: str) -> str:
     return clean
 
 
-def _candidate_gerrit_ui_template_paths(template_name: str = "gerrit_ui.html") -> list[Path]:
+def _candidate_gerrit_ui_template_paths(
+    template_name: str = "gerrit_ui_polygerrit.html",
+) -> list[Path]:
     """Builds ordered candidate paths for `templates/<template_name>`."""
     here = Path(__file__).resolve()
     candidates: list[Path] = []
@@ -282,32 +284,21 @@ def _candidate_gerrit_ui_template_paths(template_name: str = "gerrit_ui.html") -
     return candidates
 
 
-def get_gerrit_ui_template_path(variant: str = "classic") -> Path:
-    """Resolves the HTML template path for `emu-dev-cli gerrit ui` (`classic` or `polygerrit`)."""
-    norm_variant = str(variant or "classic").strip().lower()
-    template_name = (
-        "gerrit_ui_polygerrit.html" if norm_variant == "polygerrit" else "gerrit_ui.html"
-    )
-    resolved = StaticAssetResolver(
-        _candidate_gerrit_ui_template_paths(template_name)
+def get_gerrit_ui_template_path(variant: str = "polygerrit") -> Path:
+    """Resolves the PolyGerrit HTML template path for `emu-dev-cli gerrit ui`."""
+    del variant
+    return StaticAssetResolver(
+        _candidate_gerrit_ui_template_paths("gerrit_ui_polygerrit.html")
     ).resolve_first_existing()
-    if norm_variant == "polygerrit" and not resolved.is_file():
-        return get_gerrit_ui_template_path("classic")
-    return resolved
 
 
 def get_gerrit_ui_template_version() -> str:
-    """Returns a short SHA-256 content hash of the UI templates for automatic UI reload detection."""
+    """Returns a short SHA-256 content hash of the UI template and assets for reload detection."""
     try:
-        hasher = hashlib.sha256()
-        for variant in ("classic", "polygerrit"):
-            tpl_path = get_gerrit_ui_template_path(variant)
-            if tpl_path.is_file():
-                hasher.update(tpl_path.read_bytes())
-        return hasher.hexdigest()[:12]
+        tpl_path = get_gerrit_ui_template_path()
+        return compute_gerrit_ui_assets_version(tpl_path)
     except OSError:
         return "0"
-
 
 
 def classify_commit_type(change: dict[str, Any], has_bugs: bool = False) -> dict[str, str]:
@@ -400,7 +391,6 @@ def classify_commit_type(change: dict[str, Any], has_bugs: bool = False) -> dict
     return dict(COMMIT_TYPE_SPECS["feature"])
 
 
-
 def classify_risk_and_load(change: dict[str, Any]) -> dict[str, Any]:
     """Classifies a CL into Low, Medium, or High cognitive load / risk."""
     subject = (change.get("subject") or "").strip()
@@ -473,7 +463,6 @@ def classify_risk_and_load(change: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-
 def _extract_diff_git_path(diff_line: str) -> str:
     """Extracts the destination relative file path from a `diff --git` header line."""
     if ' "b/' in diff_line:
@@ -525,7 +514,6 @@ def extract_commit_message_from_patch(raw_diff: str) -> str:
     if subject_line and body_text:
         return f"{subject_line}\n\n{body_text}"
     return subject_line or body_text
-
 
 
 IMAGE_MIME_TYPES_BY_EXT: dict[str, str] = {
@@ -873,8 +861,6 @@ def extract_enclosing_function_from_diff_lines(
     return ""
 
 
-
-
 class GerritServiceBase:
     """Shared state and cache primitives across Gerrit UI domain services."""
 
@@ -888,7 +874,9 @@ class GerritServiceBase:
         sidecar_updater: GerritSidecarUpdater | None = None,
         *,
         context: GerritWorkspaceContext | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
+        self._explicit_actor_policy = actor_policy
         if context is not None:
             object.__setattr__(self, "context", context)
             return
@@ -898,7 +886,8 @@ class GerritServiceBase:
             default_viewer="",
             default_query=default_query,
             sidecar_updater=sidecar_updater,
-            client=GerritClient(host=host.rstrip("/")),
+            client=GerritClient(host=host.rstrip("/"), actor_policy=actor_policy),
+            actor_policy=actor_policy,
         )
         object.__setattr__(self, "context", ctx)
         ctx._bug_cache = (
@@ -952,6 +941,10 @@ class GerritServiceBase:
         """Returns `(current_revision, patch_set)` if previously seen in a queue response."""
         return self.context.get_known_revision(cl_id)
 
+    def _actor_policy(self) -> ActorPolicy:
+        """Returns effective `ActorPolicy`, monotonically narrowed when both context and override exist."""
+        return resolve_effective_actor_policy(self._explicit_actor_policy, ctx=self.context)
+
 
 class GerritDiffService(GerritServiceBase):
     """Domain service for continuous multi-commit diff parsing, pure-rebase checks, and caching."""
@@ -965,6 +958,7 @@ class GerritDiffService(GerritServiceBase):
         *,
         context: GerritWorkspaceContext | None = None,
         inline_qa_service: Any | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         super().__init__(
             host=host,
@@ -972,6 +966,7 @@ class GerritDiffService(GerritServiceBase):
             default_query=default_query,
             sidecar_updater=sidecar_updater,
             context=context,
+            actor_policy=actor_policy,
         )
         self._inline_qa_service = inline_qa_service
 
@@ -1200,7 +1195,6 @@ class GerritDiffService(GerritServiceBase):
             self._full_diff_bundle_cache[cache_key] = (time.monotonic(), bundle)
         return bundle
 
-
     def fetch_multi_commit_diffs(self, cl_numbers: list[str | int]) -> list[dict[str, Any]]:
         """Fetches diff bundles concurrently for a list of CLs in a stack or queue."""
         cleaned = [str(x).strip() for x in cl_numbers if str(x).strip()]
@@ -1353,11 +1347,13 @@ class GerritDiffService(GerritServiceBase):
     ) -> bool:
         """Sets reviewed status for a file on Gerrit and updates the local cache."""
         cl_id = str(cl_number).strip()
+        policy = self._actor_policy()
+        require_gerrit_review_action(f"set file reviewed state on ag/{cl_id}", actor_policy=policy)
         known_rev, known_ps = self._get_known_revision(cl_id)
         target_ps_str = str(patch_set).strip() if patch_set is not None else ""
         target_rev = target_ps_str if target_ps_str and target_ps_str != "current" else (known_rev or "current")
         success = self.client.set_revision_file_reviewed(
-            cl_id, file_path, reviewed=reviewed, revision=target_rev
+            cl_id, file_path, reviewed=reviewed, revision=target_rev, actor_policy=policy
         )
         if not success:
             return False
@@ -1391,17 +1387,11 @@ class GerritDiffService(GerritServiceBase):
         patch_set: str | int | None = None,
     ) -> dict[str, Any]:
         """Sets reviewed status for multiple files on Gerrit concurrently."""
+        require_gerrit_review_action(f"set batch file reviewed state on ag/{str(cl_number).strip()}", actor_policy=self._actor_policy())
         results: dict[str, bool] = {}
         cleaned_paths = [str(p).strip() for p in file_paths if str(p).strip()]
         if not cleaned_paths:
-            return {
-                "status": "ok",
-                "cl": cl_number,
-                "patch_set": patch_set,
-                "reviewed": reviewed,
-                "count": 0,
-                "results": results,
-            }
+            return {"status": "ok", "cl": cl_number, "patch_set": patch_set, "reviewed": reviewed, "count": 0, "results": results}
         with ThreadPoolExecutor(max_workers=min(len(cleaned_paths), DIFF_FETCH_WORKERS)) as pool:
             future_to_file = {
                 pool.submit(self.set_file_reviewed, cl_number, f, reviewed, patch_set): f
@@ -1410,16 +1400,11 @@ class GerritDiffService(GerritServiceBase):
             for fut, f in future_to_file.items():
                 try:
                     results[f] = fut.result()
+                except (AuthError, FormalGateError):
+                    raise
                 except Exception:
                     results[f] = False
-        return {
-            "status": "ok",
-            "cl": cl_number,
-            "patch_set": patch_set,
-            "reviewed": reviewed,
-            "count": len(results),
-            "results": results,
-        }
+        return {"status": "ok", "cl": cl_number, "patch_set": patch_set, "reviewed": reviewed, "count": len(results), "results": results}
 
 
 DiffService = GerritDiffService

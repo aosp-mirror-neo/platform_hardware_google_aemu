@@ -156,7 +156,6 @@ class WorkflowUITest(unittest.TestCase):
         self.assertEqual(sessions[1]["key_args"].get("bug-number"), "123456")
 
     def test_scan_all_sessions_sub_workflow_filtering(self):
-        # Parent workflow
         self._create_mock_session(
             workflow_name="parent-pipe",
             state_id="parent1",
@@ -168,7 +167,6 @@ class WorkflowUITest(unittest.TestCase):
                 ],
             },
         )
-        # Child sub-workflow
         self._create_mock_session(
             workflow_name="child-wf",
             state_id="child1",
@@ -178,13 +176,11 @@ class WorkflowUITest(unittest.TestCase):
             },
         )
 
-        # By default, child sub-workflows are excluded from the root session list
         top_level = scan_all_sessions(state_base_dir=self.state_dir, include_sub_workflows=False)
         self.assertEqual(len(top_level), 1)
         self.assertEqual(top_level[0]["state_id"], "parent1")
         self.assertEqual(top_level[0]["workflow_name"], "parent-pipe")
 
-        # When include_sub_workflows=True, both are returned
         all_sessions = scan_all_sessions(state_base_dir=self.state_dir, include_sub_workflows=True)
         self.assertEqual(len(all_sessions), 2)
 
@@ -270,7 +266,6 @@ class WorkflowUITest(unittest.TestCase):
         child_file = Path(self.temp_dir) / "child_joke.txt"
         child_file.write_text("Funny joke", encoding="utf-8")
 
-        # Create parent session
         self._create_mock_session(
             workflow_name="test-pipeline",
             state_id="parent_sess_100",
@@ -287,7 +282,6 @@ class WorkflowUITest(unittest.TestCase):
             },
         )
 
-        # Create child session
         self._create_mock_session(
             workflow_name="child-step-wf",
             state_id="child_sess_200",
@@ -299,7 +293,6 @@ class WorkflowUITest(unittest.TestCase):
             },
         )
 
-        # 1. Detail of child session should resolve parent
         child_detail = get_session_detail("child-step-wf", "child_sess_200", state_base_dir=self.state_dir)
         self.assertIsNotNone(child_detail)
         self.assertIsNotNone(child_detail.get("parent"))
@@ -308,7 +301,6 @@ class WorkflowUITest(unittest.TestCase):
         self.assertEqual(len(child_detail["artifacts"]), 1)
         self.assertEqual(child_detail["artifacts"][0]["filename"], "child_joke.txt")
 
-        # 2. Detail of parent session should aggregate child artifacts
         parent_detail = get_session_detail("test-pipeline", "parent_sess_100", state_base_dir=self.state_dir)
         self.assertIsNotNone(parent_detail)
         self.assertIsNone(parent_detail.get("parent"))
@@ -341,7 +333,6 @@ class WorkflowUITest(unittest.TestCase):
         self.assertTrue(res)
         self.assertFalse(f.is_file())
 
-        # Second call returns False because already deleted
         res2 = delete_session("test-wf", "del123", state_base_dir=self.state_dir)
         self.assertFalse(res2)
 
@@ -351,19 +342,15 @@ class WorkflowUITest(unittest.TestCase):
         self._create_mock_session("wf", "run1", state="RUNNING")
         self._create_mock_session("wf", "stop1", state="STOPPED")
 
-        # 1. Clear done
         res_done = clear_sessions("done", state_base_dir=self.state_dir)
         self.assertEqual(res_done["deleted"], 2)
 
-        # 2. Stop running
         res_stop = clear_sessions("stop_all_active", state_base_dir=self.state_dir)
         self.assertEqual(res_stop["updated"], 1)
 
-        # 3. Clear obsolete (stop1 + run1 which is now stopped)
         res_obs = clear_sessions("obsolete", state_base_dir=self.state_dir)
         self.assertEqual(res_obs["deleted"], 2)
 
-        # Nothing left
         sessions = scan_all_sessions(state_base_dir=self.state_dir)
         self.assertEqual(len(sessions), 0)
 
@@ -407,14 +394,12 @@ class WorkflowUITest(unittest.TestCase):
         json_auth = {"Content-Type": "application/json", **auth}
 
         try:
-            # 1. GET /api/sessions
             with urllib.request.urlopen(urllib.request.Request(f"{base_url}/api/sessions", headers=auth)) as resp:
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode("utf-8"))
                 self.assertIn("sessions", data)
                 self.assertEqual(data["count"], 1)
 
-            # 2. POST /api/session/stop
             req = urllib.request.Request(
                 f"{base_url}/api/session/stop",
                 data=json.dumps({"workflow": "hello-world-example", "id": "http_sess"}).encode("utf-8"),
@@ -426,14 +411,12 @@ class WorkflowUITest(unittest.TestCase):
                 stop_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(stop_res["status"], "success")
 
-            # Verify session is now STOPPED
             detail_url = f"{base_url}/api/session?workflow=hello-world-example&id=http_sess"
             with urllib.request.urlopen(urllib.request.Request(detail_url, headers=auth)) as resp:
                 self.assertEqual(resp.status, 200)
                 detail = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(detail["state"], "STOPPED")
 
-            # 3. POST /api/session/delete
             req_del = urllib.request.Request(
                 f"{base_url}/api/session/delete",
                 data=json.dumps({"workflow": "hello-world-example", "id": "http_sess"}).encode("utf-8"),
@@ -445,7 +428,6 @@ class WorkflowUITest(unittest.TestCase):
                 del_res = json.loads(resp.read().decode("utf-8"))
                 self.assertEqual(del_res["status"], "success")
 
-            # 4. POST /api/sessions/clear
             self._create_mock_session("hello-world-example", "bulk_done", state="DONE")
             req_clear = urllib.request.Request(
                 f"{base_url}/api/sessions/clear",
@@ -523,7 +505,6 @@ class WorkflowUITest(unittest.TestCase):
                 "Run emulator with -gpu host and trigger snapshot save.",
             )
 
-            # Advance step 0 (reproduce-bug pass-through verifier succeeds -> advances to step 1: human_verify barrier)
             spec_path = detail["metadata"]["_workflow_spec_path"]
             old_stdout = sys.stdout
             sys.stdout = io.StringIO()
@@ -537,7 +518,6 @@ class WorkflowUITest(unittest.TestCase):
             self.assertEqual(detail_waiting["step"], 1)
             self.assertEqual(detail_waiting["steps"][1]["status"], "waiting_human")
 
-            # Approve the human barrier -> advances to step 2 (fix-bug)
             old_stdout = sys.stdout
             sys.stdout = io.StringIO()
             try:
@@ -666,8 +646,6 @@ class WorkflowUITest(unittest.TestCase):
             self.assertEqual(direct["steps"][1]["thinking"], "Let's run the reproduction test first.")
             self.assertEqual(direct["steps"][1]["tool_calls"][0]["name"], "run_command")
 
-            # 1. When no background process is alive and transcript ends at GENERIC tool output,
-            #    resolve_live_agent_status detects INTERRUPTED and updates the state file.
             by_sess = get_session_transcript(
                 workflow_name="custom-workflow",
                 state_id="conv_sess",
@@ -678,7 +656,6 @@ class WorkflowUITest(unittest.TestCase):
             self.assertIn("interrupted mid-turn", by_sess["agent_status_reason"])
             self.assertEqual(by_sess["total_steps"], 3)
 
-            # 2. When background agent is actively running, agent_status is RUNNING
             server_module._STARTING_AGENTS.add("conv_sess")
             try:
                 by_sess_running = get_session_transcript(
@@ -759,7 +736,6 @@ class WorkflowUITest(unittest.TestCase):
         fake_brain = fake_jetski_root / "brain"
         fake_brain.mkdir(parents=True, exist_ok=True)
 
-        # Create mock conversation_summaries.db
         db_path = fake_jetski_root / "conversation_summaries.db"
         conn = sqlite3.connect(str(db_path))
         conn.execute(
@@ -779,7 +755,6 @@ class WorkflowUITest(unittest.TestCase):
             )
             """
         )
-        # 1. Running conversation
         cid_running = "11111111-1111-1111-1111-111111111111"
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -797,7 +772,6 @@ class WorkflowUITest(unittest.TestCase):
                 0,
             ),
         )
-        # 2. Waiting for input conversation (turn finished with PLANNER_RESPONSE DONE and no tool calls)
         cid_waiting = "22222222-2222-2222-2222-222222222222"
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -815,7 +789,6 @@ class WorkflowUITest(unittest.TestCase):
                 0,
             ),
         )
-        # 3. Interrupted conversation (idle in DB, but transcript stopped mid-turn after GENERIC tool output)
         cid_interrupted = "33333333-3333-3333-3333-333333333333"
         conn.execute(
             "INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -836,7 +809,6 @@ class WorkflowUITest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-        # Write transcripts for cid_waiting and cid_interrupted
         w_logs = fake_brain / cid_waiting / ".system_generated" / "logs"
         w_logs.mkdir(parents=True, exist_ok=True)
         (w_logs / "transcript.jsonl").write_text(
@@ -877,7 +849,6 @@ class WorkflowUITest(unittest.TestCase):
             self.assertEqual(by_id[cid_waiting]["status"], "WAITING_INPUT")
             self.assertEqual(by_id[cid_interrupted]["status"], "INTERRUPTED")
 
-            # Test poke_conversation on standalone conversation
             captured_cmds = []
             poke_event = threading.Event()
 
@@ -923,8 +894,17 @@ class WorkflowUISecurityTest(unittest.TestCase):
         self.state_dir = self.temp_dir / "state"
         self.cache_dir = self.temp_dir / "cache"
         self.workspace = self.temp_dir / "workspace"
+        self.formal_dir = self.temp_dir / "formal"
+        self.harness_dir = self.temp_dir / "harness"
         self.outside = self.temp_dir / "outside"
-        for directory in (self.state_dir, self.cache_dir, self.workspace, self.outside):
+        for directory in (
+            self.state_dir,
+            self.cache_dir,
+            self.workspace,
+            self.formal_dir,
+            self.harness_dir,
+            self.outside,
+        ):
             directory.mkdir()
         self.secret = self.outside / "secret.txt"
         self.secret.write_text("top secret", encoding="utf-8")
@@ -937,7 +917,14 @@ class WorkflowUISecurityTest(unittest.TestCase):
             patcher = mock.patch.object(server_module, name, value)
             patcher.start()
             self.addCleanup(patcher.stop)
-        env_patcher = mock.patch.dict(os.environ, {"JETSKI_BRAIN_DIR": str(self.temp_dir / "brain")})
+        env_patcher = mock.patch.dict(
+            os.environ,
+            {
+                "JETSKI_BRAIN_DIR": str(self.temp_dir / "brain"),
+                "EMU_DEV_CLI_FORMAL_DIR": str(self.formal_dir),
+                "EMU_DEV_CLI_HARNESS_DIR": str(self.harness_dir),
+            },
+        )
         env_patcher.start()
         self.addCleanup(env_patcher.stop)
 
@@ -1127,9 +1114,141 @@ class WorkflowUISecurityTest(unittest.TestCase):
     def test_artifact_rejection_names_the_allowed_roots(self):
         status, _, data = self.artifact(self.secret)
         self.assertEqual(status, 403)
-        for root in (self.state_dir, self.cache_dir, self.workspace):
+        for root in (self.state_dir, self.cache_dir, self.formal_dir, self.harness_dir, self.workspace):
             self.assertIn(str(root), data["error"])
         self.assertIn("source-directory set", data["error"])
+
+    def test_artifact_sandboxed_previews_and_truncation_default_mode(self):
+        svg_file = self.formal_dir / "run1" / "state_graph.svg"
+        svg_file.parent.mkdir(parents=True)
+        svg_file.write_text(
+            '<svg xmlns="http://www.w3.org/2000/svg"><text>∀x → y</text></svg>',
+            encoding="utf-8",
+        )
+        status, headers, data = self.artifact(svg_file)
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertFalse(data["truncated"])
+        self.assertEqual(data["preview_kind"], "svg")
+        self.assertTrue(data["renderable"])
+        self.assertEqual(data["default_mode"], "rendered")
+        self.assertIn("data:image/svg+xml;base64,", data["sandboxed_srcdoc"])
+
+        # Oversized SVG falls back to default_mode == "raw" with truncation notice card.
+        big_svg = self.formal_dir / "run1" / "huge.svg"
+        big_svg.write_text(
+            "<svg>" + ("a" * (self.server_module.MAX_ARTIFACT_PREVIEW_BYTES + 64)) + "</svg>",
+            encoding="utf-8",
+        )
+        st_big, _, d_big = self.artifact(big_svg)
+        self.assertEqual(st_big, 200)
+        self.assertTrue(d_big["truncated"])
+        self.assertEqual(d_big["default_mode"], "raw")
+        self.assertIn("SVG preview truncated", d_big["sandboxed_srcdoc"])
+
+        # Markdown with sibling SVG image inlines confined asset as data: URI.
+        md_file = self.formal_dir / "run1" / "report.md"
+        md_file.write_text("# Proof\n\n![g](./state_graph.svg)\n", encoding="utf-8")
+        st_md, hdr_md, d_md = self.artifact(md_file)
+        self.assertEqual(st_md, 200)
+        self.assertEqual(hdr_md.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(d_md["preview_kind"], "markdown")
+        self.assertEqual(d_md["default_mode"], "rendered")
+        self.assertEqual(d_md["inlined_assets"]["count"], 1)
+        self.assertIn("data:image/svg+xml;base64,", d_md["sandboxed_srcdoc"])
+
+        # HTML under harness cache strips <script> and <meta http-equiv="refresh">.
+        html_file = self.harness_dir / "review-swarm" / "cl1" / "chart.html"
+        html_file.parent.mkdir(parents=True)
+        html_file.write_text(
+            '<html><head><meta http-equiv="refresh" content="0;url=https://evil.example">'
+            "</head><body><script>alert(1)</script><p>Safe</p></body></html>",
+            encoding="utf-8",
+        )
+        st_h, _, d_h = self.artifact(html_file)
+        self.assertEqual(st_h, 200)
+        self.assertEqual(d_h["preview_kind"], "html")
+        self.assertEqual(d_h["default_mode"], "rendered")
+        self.assertNotIn("<script>", d_h["sandboxed_srcdoc"].lower())
+        self.assertNotIn("evil.example", d_h["sandboxed_srcdoc"])
+        self.assertIn("Safe", d_h["sandboxed_srcdoc"])
+
+        # Symlink escape from formal root is blocked with 403.
+        escape_link = self.formal_dir / "bad_link.svg"
+        try:
+            escape_link.symlink_to(self.secret)
+        except (OSError, NotImplementedError):
+            pass
+        else:
+            st_esc, _, _ = self.artifact(escape_link)
+            self.assertEqual(st_esc, 403)
+
+    def test_understand_prove_endpoint_auth_and_repo_containment(self):
+        self.assertEqual(self.request("/api/understand-prove", token="bad")[0], 401)
+        status, headers, empty_data = self.request("/api/understand-prove")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers.get("X-Content-Type-Options"), "nosniff")
+        self.assertEqual(empty_data["status"], "empty")
+
+        receipt_dir = self.harness_dir / "review-swarm" / "sha_abc"
+        receipt_dir.mkdir(parents=True)
+        (receipt_dir / "formal_proof_receipt.json").write_text(
+            json.dumps({"verified_mode": "state_transition_proof", "engine": "tlc"}),
+            encoding="utf-8",
+        )
+        receipt_dir_2 = self.harness_dir / "review-swarm" / "sha_other"
+        receipt_dir_2.mkdir(parents=True)
+        (receipt_dir_2 / "formal_proof_receipt.json").write_text(
+            json.dumps({"verified_mode": "equivalence_proof", "engine": "z3"}),
+            encoding="utf-8",
+        )
+        st_ok, _, populated = self.request("/api/understand-prove?digests=1")
+        self.assertEqual(st_ok, 200)
+        self.assertEqual(populated["status"], "stale")
+        self.assertEqual(populated["summary"]["receipt_count"], 2)
+        self.assertEqual(populated["summary"]["matching_head_count"], 0)
+
+        # Filters by ?target= query param.
+        st_filt, _, filtered = self.request("/api/understand-prove?target=sha_abc")
+        self.assertEqual(st_filt, 200)
+        self.assertEqual(filtered["summary"]["receipt_count"], 1)
+        self.assertEqual(filtered["receipts"][0]["target_id"], "sha_abc")
+
+        # Accepts valid ?repo= inside allowed workspace roots.
+        st_ws, _, ws_data = self.request(
+            "/api/understand-prove?repo=" + urllib.parse.quote(str(self.workspace), safe="")
+        )
+        self.assertEqual(st_ws, 200)
+        self.assertIn("git_context", ws_data)
+
+        # Rejects ?repo= pointing outside allowed workspace roots.
+        st_bad_repo, _, err_data = self.request(
+            "/api/understand-prove?repo=" + urllib.parse.quote(str(self.outside), safe="")
+        )
+        self.assertEqual(st_bad_repo, 403)
+        self.assertIn("outside allowed workspaces", err_data["error"])
+
+    def test_understand_prove_endpoint_rejects_repo_symlink_escape(self):
+        escape_repo = self.workspace / "escape_repo_link"
+        try:
+            escape_repo.symlink_to(self.outside)
+        except (OSError, NotImplementedError) as exc:
+            self.skipTest(f"symlinks unsupported: {exc}")
+        st_esc, _, err_data = self.request(
+            "/api/understand-prove?repo=" + urllib.parse.quote(str(escape_repo), safe="")
+        )
+        self.assertEqual(st_esc, 403)
+        self.assertIn("outside allowed workspaces", err_data["error"])
+
+    def test_index_html_artifact_modal_uses_sandboxed_iframe_and_toggle(self):
+        html = self.server_module.get_ui_html_path().read_text(encoding="utf-8")
+        self.assertIn('id="modalPreviewFrame" sandbox=""', html)
+        self.assertIn('id="btnModalRendered"', html)
+        self.assertIn('id="btnModalRaw"', html)
+        self.assertIn('id="modalTruncBanner"', html)
+        self.assertIn("data.renderable", html)
+        self.assertIn("navigator.clipboard.writeText(currentModalRawContent)", html)
+        self.assertNotIn("URL.createObjectURL", html)
 
     def test_session_create_confines_repo_to_workspace(self):
         steps = [{"type": "custom_step", "custom_instructions": "Say hello 测试_🚀_é"}]

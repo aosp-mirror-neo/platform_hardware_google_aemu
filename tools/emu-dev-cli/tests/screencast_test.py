@@ -226,7 +226,6 @@ class ScreencastLibTest(unittest.TestCase):
 
         client_sock, server_sock = socket.socketpair()
         try:
-            # Oversized handshake length must be rejected without allocating huge buffer.
             server_sock.sendall(struct.pack("<I", 10_000_000))
             err = corp_sso._soecks_handshake(client_sock, "screencast.googleplex.com")
             self.assertIsNotNone(err)
@@ -238,7 +237,6 @@ class ScreencastLibTest(unittest.TestCase):
 
         client_sock, server_sock = socket.socketpair()
         try:
-            # Empty HTTP header block (\r\n\r\n...) must not raise IndexError.
             server_sock.sendall(b"\r\n\r\nbody")
             server_sock.shutdown(socket.SHUT_WR)
             ok, _body, diag = corp_sso._exchange_raw_http_post(

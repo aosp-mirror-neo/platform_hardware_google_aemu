@@ -63,10 +63,9 @@ from core.context import ExecutionContext
 from core.errors import EmuCliError, ExecutionError, ExitCode, UsageError
 from core.poller import poll_until
 from lib.gerrit_api import DEFAULT_GERRIT_HOST
+from lib.gerrit_policy import require_gerrit_remote_mutation
 
-# Each poll sends a few Gerrit requests per CL, and presubmits take tens of minutes.
 MIN_WATCH_POLL_INTERVAL_SEC = 10
-# One flaky Gerrit request should not end a long watch; a persistent outage should.
 MAX_CONSECUTIVE_POLL_FAILURES = 3
 PING_LEDGER_FILENAME = "gerrit_stack_watch_pings.json"
 MAX_RENDERED_EVENTS = 20
@@ -107,7 +106,6 @@ _OUTCOME_NEXT_STEPS: Mapping[str, str] = {
     ),
 }
 
-# Events that describe a lasting state and come back on every poll; they are logged once.
 _REPEATING_EVENTS = frozenset({
     EVENT_REBASE_NEEDED,
     EVENT_REBASE_DEFERRED,
@@ -198,7 +196,6 @@ class _WatchLoop:
         self.polls = 0
         self.events: list[WatchEvent] = []
         self.last_tick: WatchTick | None = None
-        # (message, next step) once polls have failed MAX_CONSECUTIVE_POLL_FAILURES times.
         self.abort_reason: tuple[str, str] | None = None
 
     def poll(self) -> WatchTick:
@@ -446,28 +443,27 @@ class StackWatchCommand(Command[StackWatchArgs, StackWatchReport]):
         validate_stack_selectors(candidate.cl, candidate.topic, candidate.branch)
         if candidate.poll_interval < MIN_WATCH_POLL_INTERVAL_SEC:
             raise UsageError(
-                f"--poll-interval {candidate.poll_interval} is too short; the minimum is "
-                f"{MIN_WATCH_POLL_INTERVAL_SEC} seconds.",
-                remediation=(
-                    f"Pass --poll-interval {MIN_WATCH_POLL_INTERVAL_SEC} or more "
-                    f"(default: {DEFAULT_WATCH_POLL_INTERVAL_SEC})."
-                ),
+                f"--poll-interval {candidate.poll_interval} is too short; the minimum is {MIN_WATCH_POLL_INTERVAL_SEC} seconds.",
+                remediation=f"Pass --poll-interval {MIN_WATCH_POLL_INTERVAL_SEC} or more (default: {DEFAULT_WATCH_POLL_INTERVAL_SEC}).",
             )
         if candidate.timeout < 0:
             raise UsageError(
                 f"--timeout {candidate.timeout} is negative.",
                 remediation="Pass 0 or more seconds, or use --once to poll a single time.",
             )
-        if candidate.rebase and not ctx.git_service.is_git_repo(cwd=candidate.repo):
-            raise UsageError(
-                f"'{candidate.repo}' is not inside a Git work tree, so the watch cannot "
-                "rebase the stack there.",
-                remediation=(
-                    "Run from your checkout, pass --repo <dir>, or pass --no-rebase "
-                    "to only monitor."
-                ),
+        if candidate.rebase:
+            require_gerrit_remote_mutation(
+                "rebase and push stack CLs (pass --no-rebase to monitor)", ctx=ctx
             )
-        return replace(candidate, ping=_normalize_ping_recipients(candidate.ping))
+            if not ctx.git_service.is_git_repo(cwd=candidate.repo):
+                raise UsageError(
+                    f"'{candidate.repo}' is not inside a Git work tree, so the watch cannot rebase the stack there.",
+                    remediation="Run from your checkout, pass --repo <dir>, or pass --no-rebase to only monitor.",
+                )
+        normalized_ping = _normalize_ping_recipients(candidate.ping)
+        if normalized_ping or candidate.ping_reviewers:
+            require_gerrit_remote_mutation("send stack watch pings (--ping / --ping-reviewers)", ctx=ctx)
+        return replace(candidate, ping=normalized_ping)
 
     def execute(
         self, args: StackWatchArgs | argparse.Namespace, ctx: ExecutionContext

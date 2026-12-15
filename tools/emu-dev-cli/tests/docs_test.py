@@ -98,7 +98,6 @@ class DocsWikiTest(unittest.TestCase):
             valid_pkg.mkdir(parents=True)
             (valid_pkg / "BUILD.bazel").write_text("# valid build\n", encoding="utf-8")
 
-            # 1. Valid ARCHITECTURE.md
             (valid_pkg / "ARCHITECTURE.md").write_text(
                 "# Component: Async\n\n"
                 "**Role:** Core Library\n"
@@ -107,7 +106,6 @@ class DocsWikiTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 2. Stale ARCHITECTURE.md with wrong Location and moved Bazel package
             stale_pkg = goldfish / "emulator" / "plugin" / "adb-vsock" / "host"
             stale_pkg.mkdir(parents=True)
             (stale_pkg / "BUILD.bazel").write_text("# build\n", encoding="utf-8")
@@ -158,7 +156,6 @@ class DocsWikiTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Test both workspace root and standalone repo root (where workspace_root == repo_root)
             report_ws = docs.lint_wiki_documents([str(root)])
             self.assertEqual(report_ws["issues"], [])
 
@@ -199,7 +196,6 @@ class DocsWikiTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # Query using CamelCase symbol + partial extra term
             results = docs.search_wiki_documents(
                 "SensorsServiceImpl NonExistentToken", [str(root)]
             )
@@ -231,7 +227,6 @@ class DocsWikiTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Properly linked & routed AGENTS.md with inline C++ lambda syntax
             grpc_dir = goldfish / "emulator" / "plugin" / "grpc"
             grpc_dir.mkdir(parents=True)
             (grpc_dir / "BUILD.bazel").write_text(
@@ -252,7 +247,6 @@ class DocsWikiTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 2. Unlinked & unrouted AGENTS.md with missing Bazel target & stale Scope
             hal_dir = goldfish / "emulator" / "plugin" / "hal"
             hal_dir.mkdir(parents=True)
             (hal_dir / "BUILD.bazel").write_text(
@@ -276,13 +270,11 @@ class DocsWikiTest(unittest.TestCase):
             for iss in report["issues"]:
                 issues_by_file.setdefault(iss["file"], set()).add(iss["kind"])
 
-            # Valid grpc/AGENTS.md has 0 issues (inline C++ lambda is not a broken link)
             self.assertNotIn(
                 "hardware/generic/goldfish/emulator/plugin/grpc/AGENTS.md",
                 issues_by_file,
             )
 
-            # Invalid hal/AGENTS.md flags stale_location, missing_bazel_target, unlinked_agents_md, unrouted_agents_md
             hal_issues = issues_by_file.get(
                 "hardware/generic/goldfish/emulator/plugin/hal/AGENTS.md", set()
             )
@@ -304,7 +296,6 @@ class DocsWikiTest(unittest.TestCase):
             (clang_tidy / "defs.bzl").write_text(
                 "def clang_tidy_test(name):\n    pass\n", encoding="utf-8"
             )
-            # emu-main-next keeps qemu-next in third_party/qemu, not external/qemu.
             rutabaga = root / "third_party" / "qemu" / "google" / "rutabaga"
             rutabaga.mkdir(parents=True)
             (rutabaga / "BUILD.bazel").write_text(

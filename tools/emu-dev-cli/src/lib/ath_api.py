@@ -226,7 +226,6 @@ def get_bazel_flags_for_target(
     return "test", flags
 
 
-
 def calculate_stress_test_timeout(
     target: str = "emulator_linux_x64",
     iterations: int = 1,
@@ -255,7 +254,6 @@ def calculate_stress_test_timeout(
     per_iteration_seconds = 12.0
     calculated = int(base_seconds + (iterations * per_iteration_seconds * multiplier))
     return max(300, calculated)
-
 
 
 def parse_ath_test_results(
@@ -295,7 +293,7 @@ def get_android_build_token(
     user_token: Optional[str] = None, force_refresh: bool = False
 ) -> str:
     """Acquires OAuth2 token for Android Build API via OAuthTokenManager."""
-    from lib.oauth import OAuthTokenManager
+    from clients.oauth import OAuthTokenManager
 
     manager = OAuthTokenManager(
         scopes=["https://www.googleapis.com/auth/androidbuild.internal"],
@@ -401,7 +399,6 @@ class AthHttpClient:
             raise
 
 
-# Global pooled client instance
 _ath_http_client = AthHttpClient()
 
 
@@ -454,7 +451,6 @@ def fetch_invocation_artifacts(
     files_to_download = type_to_files.get(artifact_type.upper(), ["logcat.txt"])
     downloaded_files: List[Dict[str, Any]] = []
 
-    # First attempt: Check if this is a Bazel Sponge / ResultStore invocation
     from lib.resultstore_api import extract_uuid, query_resultstore_invocation
     uuid = extract_uuid(invocation_id)
     rs_invocation = None
@@ -735,9 +731,6 @@ def query_ath_flaky_tests(
             else (config_name if config_name != "all" else "android_emulator/unit_tests")
         )
 
-        # Partition invocations: if Bazel target summary properties are present, we only need
-        # to fetch workunits (with state=error) for invocations that actually had failures
-        # (plus 1 baseline invocation per suite when min_flake_rate == 0.0).
         suite_run_counts: Dict[str, int] = {}
         invs_to_query: List[Tuple[Dict[str, Any], bool]] = []
         seeded_suites: set = set()
@@ -1054,7 +1047,6 @@ def query_test_history(
                         )
                     ]
 
-                # Query only error workunits to see if clean_target is the one that failed
                 err_units: List[Dict[str, Any]] = []
                 err_page_token = None
                 err_query_failed = False

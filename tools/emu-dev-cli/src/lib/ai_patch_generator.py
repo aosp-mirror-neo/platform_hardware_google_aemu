@@ -137,7 +137,6 @@ def generate_ai_patch_for_test(
             f"Test target '{record.test_identifier}' has 0 failing runs (0.0% failure rate). AI analysis skipped."
         )
 
-    # Step 1: Download diagnostic artifacts
     if not record.latest_invocation_id:
         sys.stderr.write(
             f"\n❌ Error: Cannot run AI root-cause analysis for '{record.test_identifier}'.\n"
@@ -159,11 +158,9 @@ def generate_ai_patch_for_test(
             f"ℹ️ Artifact retrieval notice for {record.latest_invocation_id}: {e}\n"
         )
 
-    # Step 2: Resolve workspace package directory and source file locations via WorkspacePathResolver
     resolver = WorkspacePathResolver("emu-main-next")
     pkg_dir, matched_src_file = resolver.resolve_bazel_target_source_path(record.test_identifier)
 
-    # Step 3: Construct Jetski prompt via TemplateEngine
     log_files_str = "\n".join(
         f"  • {f['file_name']}: file://{f['file_path']} ({f['source']})"
         for f in artifact_res.get("downloaded_files", [])
@@ -206,7 +203,6 @@ def generate_ai_patch_for_test(
     )
     rca_summary_path = sandbox_dir / "rca_summary.md"
 
-    # Step 6: Read generated RCA summary
     if not rca_summary_path.exists():
         raise RuntimeError(f"RCA summary file missing at file://{rca_summary_path}")
 

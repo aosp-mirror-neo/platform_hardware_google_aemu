@@ -24,6 +24,7 @@ from commands.mcp.server import (
     ToolCancelled,
 )
 from commands.mcp.tools import (
+    FORMAL_MCP_TOOLS,
     ToolResult,
     ToolSpec,
     build_tool_catalog,
@@ -33,6 +34,7 @@ from commands.mcp.tools import (
 
 __all__ = [
     "ErrorCode",
+    "FORMAL_MCP_TOOLS",
     "LATEST_PROTOCOL_VERSION",
     "McpCommand",
     "McpServeCommand",

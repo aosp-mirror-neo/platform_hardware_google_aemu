@@ -13,7 +13,13 @@
 // limitations under the License.
 
 import { describe, it, expect, beforeEach } from 'vitest';
-import { CapabilitiesClient, AccessMode } from '../src/core/capabilities';
+import {
+  AccessMode,
+  CapabilitiesClient,
+  Fidelity,
+  VehicleFeature,
+  XrFeature,
+} from '../src/core/capabilities';
 import {
   DeepPartial,
   DeviceCapabilities,
@@ -111,6 +117,70 @@ describe('CapabilitiesClient', () => {
       })
     );
     expect(caps.sensors?.posture).toBeUndefined();
+    expect(caps.vehicle).toBeUndefined();
+    expect(caps.xr).toBeUndefined();
     expect(transport.calls).toHaveLength(1);
+  });
+
+  it('decodes XR XrCapabilities, XrFeature values, and dimming levels', async () => {
+    transport.respondWith(
+      encodeCapabilities({
+        xr: {
+          accessMode: AccessMode.ACCESS_MODE_READ_WRITE,
+          fidelity: Fidelity.FIDELITY_HARDWARE,
+          supportedFeatures: [
+            XrFeature.XR_FEATURE_HAND_INPUT,
+            XrFeature.XR_FEATURE_EYE_INPUT,
+            XrFeature.XR_FEATURE_MOUSE_INPUT,
+            XrFeature.XR_FEATURE_VIEWPORT_NAVIGATION,
+            XrFeature.XR_FEATURE_PASSTHROUGH,
+            XrFeature.XR_FEATURE_VIRTUAL_ENVIRONMENTS,
+          ],
+          dimmingLevels: [0.25, 0.5, 0.75],
+        },
+      })
+    );
+
+    const caps = await client.GetDeviceCapabilities();
+
+    expect(caps.xr).toEqual({
+      accessMode: AccessMode.ACCESS_MODE_READ_WRITE,
+      fidelity: Fidelity.FIDELITY_HARDWARE,
+      supportedFeatures: [
+        XrFeature.XR_FEATURE_HAND_INPUT,
+        XrFeature.XR_FEATURE_EYE_INPUT,
+        XrFeature.XR_FEATURE_MOUSE_INPUT,
+        XrFeature.XR_FEATURE_VIEWPORT_NAVIGATION,
+        XrFeature.XR_FEATURE_PASSTHROUGH,
+        XrFeature.XR_FEATURE_VIRTUAL_ENVIRONMENTS,
+      ],
+      dimmingLevels: [0.25, 0.5, 0.75],
+    });
+  });
+
+  it('decodes automotive VehicleCapabilities and VehicleFeature values', async () => {
+    transport.respondWith(
+      encodeCapabilities({
+        vehicle: {
+          accessMode: AccessMode.ACCESS_MODE_READ_WRITE,
+          fidelity: Fidelity.FIDELITY_HARDWARE,
+          supportedFeatures: [
+            VehicleFeature.VEHICLE_FEATURE_QUICK_CONTROLS,
+            VehicleFeature.VEHICLE_FEATURE_CAR_ROTARY,
+          ],
+        },
+      })
+    );
+
+    const caps = await client.GetDeviceCapabilities();
+
+    expect(caps.vehicle).toEqual({
+      accessMode: AccessMode.ACCESS_MODE_READ_WRITE,
+      fidelity: Fidelity.FIDELITY_HARDWARE,
+      supportedFeatures: [
+        VehicleFeature.VEHICLE_FEATURE_QUICK_CONTROLS,
+        VehicleFeature.VEHICLE_FEATURE_CAR_ROTARY,
+      ],
+    });
   });
 });

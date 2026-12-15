@@ -178,7 +178,6 @@ def _aggregate_telemetry_into_summary(
     if peak_rss_list:
         summary["peak_rss_mib"] = round(max(peak_rss_list), 2)
 
-    # Aggregate 3-way vCPU split (Linux /proc/<pid>/task/<tid>/stat guest_time)
     vcpu_guest = [
         getattr(t, "vcpu_guest_cpu_pct", 0.0)
         for t in valid_t
@@ -202,7 +201,6 @@ def _aggregate_telemetry_into_summary(
             2,
         )
 
-    # Aggregate Linux /sys/kernel/debug/kvm VM-exit counters when present
     kvm_rates = [
         t.kvm_exits.get("exits", 0) / t.wall_duration_s
         for t in valid_t
@@ -219,7 +217,6 @@ def _aggregate_telemetry_into_summary(
                 }
                 break
 
-    # Aggregate universal Guest /proc/interrupts & /proc/vmstat deltas
     irq_accum: Dict[str, List[int]] = {}
     for t in valid_t:
         girqs = getattr(t, "guest_irqs", None) or {}
@@ -240,7 +237,6 @@ def _aggregate_telemetry_into_summary(
         if g_vals:
             summary[summary_key] = int(round(statistics.median(g_vals)))
 
-    # Aggregate per-thread CPU% across iterations
     thread_accum: Dict[str, List[float]] = {}
     for t in valid_t:
         for th_name, th_pct in (t.top_threads_cpu_pct or {}).items():
@@ -255,7 +251,6 @@ def _aggregate_telemetry_into_summary(
         ]
     )
 
-    # Attach perf_stat / top_symbols / perfetto_slices if captured
     for t in reversed(valid_t):
         if t.perf_stat and "perf_stat" not in summary:
             summary["perf_stat"] = t.perf_stat

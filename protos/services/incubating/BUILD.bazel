@@ -24,12 +24,15 @@ ts_proto_group(
     deps = [
         "//protos/services/incubating/avd:avd_service_ts_proto",
         "//protos/services/incubating/car:car_service_ts_proto",
+        "//protos/services/incubating/car:sensor_session_ts_proto",
+        "//protos/services/incubating/car:vehicle_hal_ts_proto",
         "//protos/services/incubating/car:vehicle_service_ts_proto",
         "//protos/services/incubating/modem:modem_service_ts_proto",
         "//protos/services/incubating/recording:screen_recording_service_ts_proto",
         "//protos/services/incubating/sensor:sensor_service_ts_proto",
         "//protos/services/incubating/virtualscene:virtual_scene_service_ts_proto",
         "//protos/services_v2:empty_ts_proto",
+        "//protos/services_v2:timestamp_ts_proto",
         "//protos/services_v2:wrappers_ts_proto",
     ],
 )

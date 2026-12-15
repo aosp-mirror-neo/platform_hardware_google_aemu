@@ -37,8 +37,8 @@ from commands.harness.constants import (
     GIT_COMMIT_SEGMENT_PATTERN,
     HELP_FLAG_PATTERN,
 )
-from commands.harness.shell_segments import find_command_segment
 from commands.harness.upload_guardrails import resolve_command_repo_dir
+from core.shell_segments import find_command_segment
 
 WARNING_HEADER = "[AEMU Harness Concurrency-Test Check]"
 GOLDFISH_REPO_PARTS: Tuple[str, ...] = ("hardware", "generic", "goldfish")
@@ -56,7 +56,6 @@ _COMMENT_LINE_RE = re.compile(r"^\s*(?://|/\*|\*)")
 _NEW_FILE_HEADER_RE = re.compile(r"^\+\+\+ (?:b/)?(.+)$")
 _DEV_NULL = "/dev/null"
 
-# (label, pattern) pairs matched against added, non-comment C/C++ lines.
 CONCURRENCY_SIGNALS: Tuple[Tuple[str, re.Pattern[str]], ...] = (
     (
         "mutex/lock",
@@ -254,8 +253,6 @@ def build_concurrency_test_warning(
     command_without_messages = GIT_COMMIT_MSG_FLAG_PATTERN.sub("", command)
     if HELP_FLAG_PATTERN.search(command_without_messages):
         return None
-    # Like the Semantic Commit guardrail, only a top-level `git commit` counts, so
-    # quoted mentions such as `grep "git commit" docs/` do not trigger the check.
     if not (
         find_command_segment(command, GIT_COMMIT_SEGMENT_PATTERN)
         or GERRIT_UPLOAD_CMD_PATTERN.search(command_without_messages)

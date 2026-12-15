@@ -340,14 +340,14 @@ The `--state` CLI argument is resolved flexibly by the runner:
 `emu-dev-cli` provides built-in declarative workflows for Git source control hygiene and Gerrit review readiness using a safe, two-step file-based draft and application process:
 
 ### `create-commit`
-- **Purpose**: Guides developers and AI agents in drafting a proposed commit message into a cache file, validating it against Gerrit and Semantic Commit conventions (subject line `<type>[optional scope]: <description>` $\le$ 50 chars with capitalized imperative description and no trailing period, blank line separating title from non-empty explanatory body wrapped $\le$ 72 chars), and applying the commit to the repository.
+- **Purpose**: Guides developers and AI agents in drafting a proposed commit message into a cache file, validating it against Gerrit and Semantic Commit conventions (subject line `<type>[optional scope]: <description>` $\le$ 72 chars with $\le$ 50 preferred, capitalized imperative description and no trailing period, blank line separating title from non-empty explanatory body wrapped $\le$ 72 chars), and applying the commit to the repository.
 - **Initialization**: `emu-dev-cli workflow create-commit init` (no arguments; operates on current working directory).
 - **Files Created**:
   - `proposed-msg-file`: Initialized as an empty file at `{cache-dir}/proposed_commit_msg_{state_id}.txt`.
 - **Workflow Steps**:
   1. **Step 0 (`Draft Proposed Commit Message`)**:
      - The agent drafts the proposed commit message directly into `{proposed-msg-file}`.
-     - Verifier checks that forbidden tags (`Tag=`, `CONV=`) are absent, and required `Bug: <number>` / `Bug: N/A` and `Test: <command>` / `TEST: N/A` lines are present.
+     - Verifier checks that forbidden tags (`Tag=`, `CONV=`, `CONVERSATION=`, `AGY=`) are absent, optional `ORIGINAL_AUTHOR=<ldap>` stays above the bottom Git trailer block, and required `Bug: <number>` / `Bug: N/A` and `Test: <command>` / `TEST: N/A` lines are present.
   2. **Step 1 (`Create Commit`)**:
      - The agent creates the commit using the verified commit message.
      - Verifier checks that a new commit exists in Git and that its message matches the verified proposed message (accommodating Gerrit hooks that add `Change-Id`).

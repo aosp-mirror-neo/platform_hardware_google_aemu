@@ -91,7 +91,6 @@ class CompilerOracleReport:
 class CompilerOracle:
     """Invokes Bazel with --keep_going to uncover all broken call sites across the build graph."""
 
-    # Matches compiler diagnostic header: path/to/file.cc:123:45: error: message
     ERROR_PATTERN = re.compile(
         r"(?:^|\n)\s*(?P<file>[^\s:]+\.(?:cc|cpp|c|h|hpp|inc|BUILD|bzl)):(?P<line>\d+):(?P<col>\d+):\s+(?P<kind>error|fatal error):\s+(?P<msg>[^\n]+)"
     )
@@ -151,7 +150,6 @@ class CompilerOracle:
 
             clean_path = normalize_build_path(raw_path)
 
-            # Capture diagnostic body up to the next error match
             start_pos = match.end()
             end_pos = (
                 matches[i + 1].start() if i + 1 < len(matches) else len(compiler_output)
@@ -201,7 +199,6 @@ class CompilerOracle:
                 )
             )
 
-        # 2. Check for Linker errors (e.g. undefined symbol / undefined reference)
         for link_match in self.LINKER_ERROR_PATTERN.finditer(compiler_output):
             linker_msg = link_match.group("msg").strip()
             raw_file = link_match.group("file")
@@ -226,7 +223,6 @@ class CompilerOracle:
                             break
                     if found_src:
                         raw_file = found_src
-            # Avoid duplicate if already captured
             if not any(linker_msg in e.message for e in errors):
                 errors.append(
                     CompilerError(
@@ -239,7 +235,6 @@ class CompilerOracle:
                     )
                 )
 
-        # 3. Fallback: If returncode != 0 and errors is still empty, capture raw stderr excerpt
         if returncode != 0 and not errors:
             failure_lines = [
                 l.strip()

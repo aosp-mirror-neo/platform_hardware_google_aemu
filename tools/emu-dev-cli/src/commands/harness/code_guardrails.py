@@ -34,7 +34,6 @@ from pathlib import Path
 import re
 from typing import Any, Dict, List, Optional, Tuple
 
-from commands import docs
 from commands.harness.constants import (
     ABSEIL_BAZEL_DEP_VERSION_PATTERN,
     ABSL_MUTEX_LOCK_BY_POINTER_PATTERN,
@@ -47,17 +46,15 @@ from commands.harness.constants import (
     RAW_FSTREAM_PATTERN,
     STATUSOR_HUNGARIAN_PATTERN,
 )
+from lib import wiki_doc_lint
+from lib.formal.skip_sleep_guardrails import test_sleep_advisories
 
 CPP_EXTENSIONS = {".c", ".cc", ".cpp", ".cxx", ".h", ".hpp"}
 BAZEL_BUILD_FILENAMES = {"BUILD", "BUILD.bazel"}
 GOLDFISH_DOC_FILENAMES = {"AGENTS.md", "ARCHITECTURE.md", "DESIGN.md"}
 ADVISORY_HEADER = "[AEMU Harness Code Advisory]"
-# Longest code snippet quoted in an advisory before it is truncated.
 MAX_ADVISORY_SNIPPET_CHARS = 100
-# Repos built in `emu-main-dev` against Abseil LTS 20240116, which has no `Mutex&` lock
-# constructors, so the pointer form is the only one that compiles there.
 PRE_REFERENCE_ABSEIL_REPO_MARKERS = ("/external/qemu/", "/hardware/google/aemu/")
-# How many directories above the goldfish root to search for the `abseil-cpp` pin.
 MAX_ABSEIL_PIN_SEARCH_PARENTS = 3
 
 
@@ -150,6 +147,7 @@ def find_goldfish_repo_root(start_dir: Path) -> Optional[Path]:
 
 def _is_goldfish_path(norm_path: str) -> bool:
     """Returns True if the normalized path belongs to the goldfish (emu-main-next) repo."""
+    norm_path = norm_path.replace("\\", "/")
     if "/tools/emulator/" in norm_path or "/tools/vendor/" in norm_path:
         return False
     return (
@@ -161,8 +159,8 @@ def _is_goldfish_path(norm_path: str) -> bool:
 
 def _is_emulator_cpp_repo_path(norm_path: str) -> bool:
     """Returns True if the normalized path is inside goldfish, external/qemu, or aemu."""
+    norm_path = norm_path.replace("\\", "/")
     if "/emulator/libs/file/" in norm_path:
-        # Implementation of the UTF-8 file wrapper library itself is exempt.
         return False
     return (
         _is_goldfish_path(norm_path)
@@ -258,6 +256,7 @@ def _more_suffix(count: int) -> str:
 
 def grpc_utils_advisories(norm_path: str, content: str) -> List[str]:
     """Returns non-blocking `//emulator/libs/grpc_utils` advice for an `emulator/plugin/grpc/` C++ edit."""
+    norm_path = norm_path.replace("\\", "/")
     suffix = Path(norm_path).suffix.lower()
     if suffix not in CPP_EXTENSIONS or not _is_goldfish_grpc_plugin_path(norm_path):
         return []
@@ -322,6 +321,7 @@ def absl_mutex_lock_advisories(norm_path: str, content: str) -> List[str]:
     Skips `external/qemu` and `aemu`, and goldfish checkouts that pin an Abseil older than
     the first LTS with the `Mutex&` constructors, where the reference form does not compile.
     """
+    norm_path = norm_path.replace("\\", "/")
     suffix = Path(norm_path).suffix.lower()
     if (
         suffix not in CPP_EXTENSIONS
@@ -401,7 +401,7 @@ def evaluate_goldfish_doc_drift(
                 existing_text = fpath.read_text(encoding="utf-8")
                 if target_str in existing_text:
                     prospective_text = existing_text.replace(target_str, content)
-            except OSError:
+            except (OSError, UnicodeDecodeError):
                 pass
 
     norm_expected = _extract_goldfish_rel_dir(norm_path)
@@ -410,11 +410,12 @@ def evaluate_goldfish_doc_drift(
         norm_expected,
         ws_expected,
         f"{norm_expected}/{filename}".strip("/"),
-        f"{ws_expected}/{filename}".strip("/"),
+        f"{ws_expected}/{filename}",
     }
+    if not norm_expected:
+        valid_locations.add(".")
 
-    # 1. Check **Location:** and **Scope:** headers
-    loc_match = docs._LOCATION_RE.search(prospective_text)
+    loc_match = wiki_doc_lint.LOCATION_RE.search(prospective_text)
     if loc_match:
         declared = loc_match.group(1).strip()
         if declared.strip("/") not in valid_locations:
@@ -426,10 +427,10 @@ def evaluate_goldfish_doc_drift(
                 f"actual directory `{expected_disp}`.",
             )
 
-    scope_match = docs._SCOPE_RE.search(prospective_text)
+    scope_match = wiki_doc_lint.SCOPE_RE.search(prospective_text)
     if scope_match:
         declared_scope = scope_match.group(1).strip()
-        norm_scope = re.sub(r"/\*+$", "", declared_scope).strip("/")
+        norm_scope = wiki_doc_lint.normalize_scope_header(declared_scope)
         if norm_scope not in valid_locations:
             expected_scope = f"{ws_expected}/**" if norm_expected else "hardware/generic/goldfish/**"
             return (
@@ -444,42 +445,12 @@ def evaluate_goldfish_doc_drift(
 
     repo_root, workspace_root = _locate_goldfish_roots_on_disk(fpath)
 
-    # 2. Check relative Markdown links against disk
-    non_code_text = re.sub(r"```.*?```", "", prospective_text, flags=re.DOTALL)
-    non_code_text = re.sub(
-        r"`[^`\n]*\[[^\]]*\]\([^)]*\)[^`\n]*`", "", non_code_text
-    )
-    for match in docs._MARKDOWN_LINK_RE.finditer(non_code_text):
-        raw_target = match.group(1).strip()
-        if not raw_target or raw_target.startswith(
-            (
-                "http://",
-                "https://",
-                "mailto:",
-                "file://",
-                "conversation://",
-                "#",
-                "b/",
-                "go/",
-                "g3doc/",
-                "crbug/",
-                "cs/",
-                "//cs/",
-            )
+    for raw_target, target_path_str in wiki_doc_lint.iter_relative_markdown_links(
+        prospective_text
+    ):
+        if not wiki_doc_lint.markdown_link_target_exists(
+            target_path_str, fpath, repo_root, workspace_root
         ):
-            continue
-        if "<" in raw_target or ">" in raw_target:
-            continue
-        target_path_str = raw_target.split("#", 1)[0].strip()
-        if not target_path_str:
-            continue
-
-        candidates = [
-            fpath.parent / target_path_str,
-            repo_root / target_path_str.lstrip("/"),
-            workspace_root / target_path_str.lstrip("/"),
-        ]
-        if not any(c.exists() for c in candidates):
             return (
                 False,
                 "Blocked by AEMU Harness Documentation Drift Guardrail: "
@@ -487,17 +458,26 @@ def evaluate_goldfish_doc_drift(
                 "Verify the target file path exists before referencing it.",
             )
 
-    # 3. Check Bazel package labels and target names when inside a goldfish tree
     if (repo_root / "emulator").is_dir() or (fpath.parent / "BUILD.bazel").is_file():
-        for match in docs._BAZEL_LABEL_RE.finditer(prospective_text):
+        seen_labels = set()
+        for match in wiki_doc_lint.BAZEL_LABEL_RE.finditer(prospective_text):
             label = match.group(1)
-            pkg_dir = docs._resolve_bazel_pkg_dir(label, repo_root, workspace_root)
+            if label in seen_labels:
+                continue
+            seen_labels.add(label)
+            if wiki_doc_lint.label_has_parent_traversal(label):
+                return (
+                    False,
+                    "Blocked by AEMU Harness Documentation Drift Guardrail: "
+                    f"Bazel label `{label}` in '{norm_path}' contains forbidden '..' path traversal.",
+                )
+            pkg_dir = wiki_doc_lint.resolve_bazel_pkg_dir(
+                label, repo_root, workspace_root
+            )
             if pkg_dir is None:
                 continue
-            build_file = pkg_dir / "BUILD.bazel"
-            if not build_file.is_file():
-                build_file = pkg_dir / "BUILD"
-            if not build_file.is_file():
+            build_file = wiki_doc_lint.find_build_file(pkg_dir)
+            if build_file is None:
                 return (
                     False,
                     "Blocked by AEMU Harness Documentation Drift Guardrail: "
@@ -505,11 +485,10 @@ def evaluate_goldfish_doc_drift(
                 )
             if ":" in label:
                 target_name = label.split(":", 1)[1].strip()
-                try:
-                    build_text = build_file.read_text(encoding="utf-8")
-                except OSError:
-                    build_text = ""
-                if not docs._bazel_label_target_exists(target_name, build_text, pkg_dir):
+                build_text = wiki_doc_lint.read_text_or_empty(build_file)
+                if not wiki_doc_lint.bazel_label_target_exists(
+                    target_name, build_text, pkg_dir
+                ):
                     return (
                         False,
                         "Blocked by AEMU Harness Documentation Drift Guardrail: "
@@ -518,7 +497,6 @@ def evaluate_goldfish_doc_drift(
                         "the missing target or file.",
                     )
 
-    # 4. Prevent stripping the AGENTS.md cross-link from a co-located ARCHITECTURE.md
     if (
         filename == "ARCHITECTURE.md"
         and (fpath.parent / "AGENTS.md").is_file()
@@ -557,8 +535,7 @@ def evaluate_file_edit_payload(
     return None
 
 
-# Non-blocking checks: each returns zero or more one-line suggestions for an edit.
-ADVISORY_CHECKERS = (grpc_utils_advisories, absl_mutex_lock_advisories)
+ADVISORY_CHECKERS = (grpc_utils_advisories, absl_mutex_lock_advisories, test_sleep_advisories)
 
 
 def build_file_edit_advisory(payload: Dict[str, Any]) -> Optional[str]:

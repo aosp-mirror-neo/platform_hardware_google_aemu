@@ -112,7 +112,6 @@ class ReviewEnforcementAuditTest(unittest.TestCase):
         self.assertEqual(audit.approvers, (JOSHUA,))
         self.assertEqual(audit.approvals, 2)
         self.assertTrue(audit.satisfied)
-        # Without submit requirement data the +2 must come from a non-uploader.
         self.assertFalse(audit.has_non_uploader_max)
         self.assertFalse(audit.code_review_satisfied)
         self.assertEqual(audit.requirement_status, "UNKNOWN")

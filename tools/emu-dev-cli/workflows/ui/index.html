@@ -15,19 +15,19 @@
       --text-main: #f3f4f6;
       --text-muted: #9ca3af;
       --text-dim: #6b7280;
-      
+
       --color-running: #38bdf8;
       --color-running-bg: rgba(56, 189, 248, 0.12);
       --color-running-border: rgba(56, 189, 248, 0.35);
-      
+
       --color-done: #34d399;
       --color-done-bg: rgba(52, 211, 153, 0.12);
       --color-done-border: rgba(52, 211, 153, 0.35);
-      
+
       --color-stuck: #f87171;
       --color-stuck-bg: rgba(248, 113, 113, 0.12);
       --color-stuck-border: rgba(248, 113, 113, 0.35);
-      
+
       --color-init: #a78bfa;
       --color-init-bg: rgba(167, 139, 250, 0.12);
       --color-init-border: rgba(167, 139, 250, 0.35);
@@ -47,7 +47,7 @@
       --accent: #60a5fa;
       --accent-hover: #3b82f6;
       --accent-bg: rgba(96, 165, 250, 0.15);
-      
+
       --font-sans: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
       --font-mono: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, Courier, monospace;
     }
@@ -70,7 +70,6 @@
       flex-direction: column;
     }
 
-    /* App Header */
     header.app-header {
       background-color: var(--bg-surface);
       border-bottom: 1px solid var(--border-subtle);
@@ -205,7 +204,6 @@
       font-size: 11px;
     }
 
-    /* Dropdown */
     .dropdown {
       position: relative;
       display: inline-block;
@@ -254,14 +252,12 @@
       margin: 4px 0;
     }
 
-    /* Main Container */
     .app-main {
       flex: 1;
       display: flex;
       overflow: hidden;
     }
 
-    /* Sidebar */
     .sidebar {
       width: 370px;
       background-color: var(--bg-surface);
@@ -442,7 +438,6 @@
       background-color: rgba(248, 113, 113, 0.15);
     }
 
-    /* Status Badges */
     .status-badge {
       display: inline-flex;
       align-items: center;
@@ -649,7 +644,6 @@
       to { transform: rotate(360deg); }
     }
 
-    /* Right Main Inspector */
     .inspector {
       flex: 1;
       display: flex;
@@ -676,7 +670,6 @@
       stroke: var(--text-dim);
     }
 
-    /* Inspector Header */
     .inspector-header {
       background-color: var(--bg-surface);
       border-bottom: 1px solid var(--border-subtle);
@@ -730,7 +723,6 @@
       gap: 6px;
     }
 
-    /* Alert Banners */
     .alert-banner {
       padding: 12px 16px;
       border-radius: 6px;
@@ -780,7 +772,6 @@
       color: #fbbf24;
     }
 
-    /* Sub-Workflow Parent Breadcrumb Banner */
     .parent-breadcrumb-banner {
       background-color: rgba(167, 139, 250, 0.12);
       border: 1px solid rgba(167, 139, 250, 0.35);
@@ -808,7 +799,6 @@
       white-space: nowrap;
     }
 
-    /* Command Banner */
     .command-banner {
       background-color: var(--bg-base);
       border: 1px solid var(--border-subtle);
@@ -828,7 +818,6 @@
       white-space: nowrap;
     }
 
-    /* Inspector Navigation Tabs */
     .inspector-tabs {
       background-color: var(--bg-surface);
       border-bottom: 1px solid var(--border-subtle);
@@ -862,7 +851,6 @@
       font-weight: 600;
     }
 
-    /* Content Area */
     .inspector-body {
       padding: 24px;
       flex: 1;
@@ -876,7 +864,6 @@
       display: block;
     }
 
-    /* Stepper View */
     .stepper-container {
       display: flex;
       flex-direction: column;
@@ -1073,7 +1060,6 @@
       display: block;
     }
 
-    /* Sub-workflow nested section */
     .sub-wf-container {
       background-color: rgba(30, 41, 59, 0.6);
       border: 1px dashed rgba(167, 139, 250, 0.4);
@@ -1119,7 +1105,6 @@
       font-size: 11px;
     }
 
-    /* Metadata Table */
     .metadata-table {
       width: 100%;
       border-collapse: collapse;
@@ -1150,7 +1135,6 @@
       word-break: break-all;
     }
 
-    /* Artifacts Grid */
     .artifacts-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -1197,7 +1181,6 @@
       margin-top: 4px;
     }
 
-    /* Modal */
     .modal-overlay {
       display: none;
       position: fixed;
@@ -1262,11 +1245,118 @@
       border-top: 1px solid var(--border-subtle);
       display: flex;
       justify-content: flex-end;
+      align-items: center;
       gap: 10px;
       background-color: var(--bg-surface-raised);
     }
 
-    /* Workflow Builder Modal Styles */
+    #artifactModal .modal-container {
+      max-width: min(1040px, 94vw);
+    }
+
+    .modal-header-left {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      min-width: 0;
+      flex: 1;
+    }
+
+    .modal-header-left .modal-title {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .modal-header-actions {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-shrink: 0;
+    }
+
+    .modal-kind-badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 2px 7px;
+      border-radius: 4px;
+      font-size: 10px;
+      font-weight: 700;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background-color: rgba(96, 165, 250, 0.16);
+      color: #93c5fd;
+      border: 1px solid rgba(96, 165, 250, 0.35);
+      flex-shrink: 0;
+    }
+
+    .modal-mode-toggle {
+      display: inline-flex;
+      align-items: center;
+      background-color: var(--bg-base);
+      border: 1px solid var(--border-strong);
+      border-radius: 6px;
+      padding: 2px;
+      gap: 2px;
+    }
+
+    .modal-mode-btn {
+      background: transparent;
+      border: 0;
+      color: var(--text-muted);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 4px 10px;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    .modal-mode-btn:hover {
+      color: var(--text-main);
+    }
+
+    .modal-mode-btn.active {
+      background-color: rgba(59, 130, 246, 0.25);
+      color: #dbeafe;
+    }
+
+    .modal-trunc-banner {
+      display: none;
+      margin-bottom: 10px;
+      padding: 8px 12px;
+      border-radius: 6px;
+      border: 1px solid rgba(251, 191, 36, 0.45);
+      background-color: rgba(251, 191, 36, 0.12);
+      color: #fde68a;
+      font-size: 12px;
+      line-height: 1.4;
+    }
+
+    .modal-preview-frame {
+      display: none;
+      width: 100%;
+      height: 62vh;
+      min-height: 320px;
+      max-height: calc(85vh - 150px);
+      border: 1px solid var(--border-subtle);
+      border-radius: 6px;
+      background-color: #ffffff;
+    }
+
+    .modal-meta-summary {
+      margin-right: auto;
+      font-size: 11px;
+      color: var(--text-dim);
+      font-family: var(--font-mono);
+    }
+
+    @media (max-width: 720px) {
+      .modal-preview-frame {
+        height: 52vh;
+        min-height: 220px;
+      }
+    }
+
     .builder-section {
       margin-bottom: 16px;
     }
@@ -1401,7 +1491,6 @@
       border-color: #34d399;
     }
 
-    /* Live Conversation Transcript Styles */
     .transcript-wrapper {
       display: flex;
       flex-direction: column;
@@ -1546,7 +1635,6 @@
       word-break: break-all;
     }
 
-    /* Toast Notifications */
     .toast-container {
       position: fixed;
       right: 20px;
@@ -1600,10 +1688,8 @@
   </style>
 </head>
 <body>
-  <!-- In-App Toast Notification Container -->
   <div class="toast-container" id="toastContainer"></div>
 
-  <!-- App Header -->
   <header class="app-header">
     <div class="brand">
       <div class="brand-logo">W</div>
@@ -1619,7 +1705,6 @@
         🔔 Enable Alerts
       </button>
 
-      <!-- Cleanup Dropdown -->
       <div class="dropdown" id="cleanupDropdown">
         <button class="btn btn-sm" onclick="toggleDropdown('cleanupDropdownMenu')">
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
@@ -1668,9 +1753,7 @@
     </div>
   </header>
 
-  <!-- App Main -->
   <div class="app-main">
-    <!-- Left Sidebar: Session / Conversation List -->
     <aside class="sidebar">
       <div class="sidebar-header">
         <div class="sidebar-mode-tabs">
@@ -1711,11 +1794,9 @@
         </div>
       </div>
       <div class="session-list" id="sessionList">
-        <!-- Sessions or Conversations rendered dynamically -->
       </div>
     </aside>
 
-    <!-- Right Inspector -->
     <main class="inspector" id="inspector">
       <div class="inspector-empty" id="emptyState">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5">
@@ -1728,9 +1809,7 @@
       </div>
 
       <div id="sessionDetail" style="display: none;">
-        <!-- Header -->
         <div class="inspector-header">
-          <!-- Sub-workflow Parent Breadcrumb -->
           <div class="parent-breadcrumb-banner" id="parentBreadcrumbBanner" style="display: none;">
             <div style="display: flex; align-items: center; gap: 8px;">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" style="color: #a78bfa;">
@@ -1770,7 +1849,6 @@
           </div>
           <div class="inspector-desc" id="wfDesc"></div>
 
-          <!-- Waiting for Human Verification Alert -->
           <div class="alert-banner alert-waiting" id="waitingAlert" style="display: none; flex-direction: column; gap: 10px;">
             <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; width: 100%;">
               <div>
@@ -1790,7 +1868,6 @@
             </div>
           </div>
 
-          <!-- Agent Interrupted / Idle Alert -->
           <div class="alert-banner alert-interrupted" id="agentInterruptedAlert" style="display: none; flex-direction: column; gap: 10px;">
             <div style="display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; width: 100%;">
               <div>
@@ -1806,7 +1883,6 @@
             </div>
           </div>
 
-          <!-- Stuck Alert -->
           <div class="alert-banner alert-stuck" id="stuckAlert" style="display: none;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink: 0;">
               <circle cx="12" cy="12" r="10"></circle>
@@ -1819,7 +1895,6 @@
             </div>
           </div>
 
-          <!-- Stopped Alert -->
           <div class="alert-banner alert-stopped" id="stoppedAlert" style="display: none;">
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink: 0;">
               <circle cx="12" cy="12" r="10"></circle>
@@ -1830,7 +1905,6 @@
             </div>
           </div>
 
-          <!-- Jetski Conversation Banner -->
           <div class="command-banner" id="jetskiBanner" style="display: none; border-color: rgba(96, 165, 250, 0.35); background-color: rgba(37, 99, 235, 0.08);">
             <div style="display: flex; align-items: center; gap: 8px; overflow: hidden;">
               <span style="font-size: 11px; color: var(--accent); text-transform: uppercase; font-weight: 700;">🤖 Jetski Agent:</span>
@@ -1850,7 +1924,6 @@
             </div>
           </div>
 
-          <!-- Continuation Command -->
           <div class="command-banner" id="continuationBanner">
             <div style="display: flex; align-items: center; gap: 8px; overflow: hidden;">
               <span style="font-size: 11px; color: var(--text-dim); text-transform: uppercase; font-weight: 600;">Resume:</span>
@@ -1862,7 +1935,6 @@
           </div>
         </div>
 
-        <!-- Navigation Tabs -->
         <div class="inspector-tabs" id="inspectorTabsBar">
           <button class="tab-btn active" id="tabBtnStepper" data-tab="tab-stepper" onclick="switchTab('tab-stepper')">
             Pipeline Stepper
@@ -1878,16 +1950,12 @@
           </button>
         </div>
 
-        <!-- Body -->
         <div class="inspector-body">
-          <!-- Stepper Tab -->
           <div class="tab-content active" id="tab-stepper">
             <div class="stepper-container" id="stepperContainer">
-              <!-- Steps rendered dynamically -->
             </div>
           </div>
 
-          <!-- Live Conversation Tab -->
           <div class="tab-content" id="tab-conversation">
             <div class="transcript-wrapper">
               <div class="transcript-toolbar">
@@ -1917,7 +1985,6 @@
             </div>
           </div>
 
-          <!-- Metadata Tab -->
           <div class="tab-content" id="tab-metadata">
             <table class="metadata-table">
               <thead>
@@ -1927,15 +1994,12 @@
                 </tr>
               </thead>
               <tbody id="metadataTableBody">
-                <!-- Metadata rendered dynamically -->
               </tbody>
             </table>
           </div>
 
-          <!-- Artifacts Tab -->
           <div class="tab-content" id="tab-artifacts">
             <div class="artifacts-grid" id="artifactsGrid">
-              <!-- Artifacts rendered dynamically -->
             </div>
           </div>
         </div>
@@ -1943,7 +2007,6 @@
     </main>
   </div>
 
-  <!-- Start New Workflow Modal -->
   <div class="modal-overlay" id="newWorkflowModal" onclick="closeNewWorkflowModal(event)">
     <div class="modal-container" style="max-width: 720px;" onclick="event.stopPropagation()">
       <div class="modal-header">
@@ -1951,7 +2014,6 @@
         <button class="btn btn-sm" onclick="closeNewWorkflowModal()">Close</button>
       </div>
       <div class="modal-body">
-        <!-- Quick Presets -->
         <div class="builder-section">
           <span class="builder-label">Quick Presets</span>
           <div class="preset-bar">
@@ -1967,7 +2029,6 @@
           </div>
         </div>
 
-        <!-- Shared Context Inputs -->
         <div class="builder-section" style="display: grid; grid-template-columns: 1fr 1fr 1.2fr; gap: 10px;">
           <div>
             <label class="builder-label" for="builderTitle">Session Title (Optional)</label>
@@ -1985,17 +2046,14 @@
           </div>
         </div>
 
-        <!-- Ordered Workflow Steps List -->
         <div class="builder-section">
           <div style="display: flex; align-items: center; justify-content: space-between; margin-bottom: 6px;">
             <span class="builder-label" style="margin-bottom: 0;">Workflow Pipeline (Drag to reorder)</span>
             <span style="font-size: 11px; color: var(--text-dim);" id="builderStepCount">0 steps</span>
           </div>
           <div class="builder-steps-list" id="builderStepsList">
-            <!-- Populated dynamically -->
           </div>
 
-          <!-- Append Step Controls -->
           <div style="display: flex; align-items: center; gap: 8px; margin-top: 8px; flex-wrap: wrap;">
             <select id="builderAddWorkflowSelect" class="builder-select" style="width: auto; min-width: 210px;">
               <option value="reproduce-bug">reproduce-bug (Reproduce Bug)</option>
@@ -2012,7 +2070,6 @@
           </div>
         </div>
 
-        <!-- Launch Option -->
         <div class="builder-section" style="margin-bottom: 0; padding: 10px 12px; border-radius: 6px; background-color: rgba(37, 99, 235, 0.1); border: 1px solid rgba(96, 165, 250, 0.3);">
           <label style="display: flex; align-items: center; gap: 8px; cursor: pointer; user-select: none; font-size: 12px; color: var(--text-main); font-weight: 500;">
             <input type="checkbox" id="builderLaunchJetski" checked style="accent-color: var(--accent);">
@@ -2029,26 +2086,35 @@
     </div>
   </div>
 
-  <!-- Artifact Preview Modal -->
   <div class="modal-overlay" id="artifactModal" onclick="closeArtifactModal(event)">
     <div class="modal-container" onclick="event.stopPropagation()">
       <div class="modal-header">
-        <div class="modal-title" id="modalFilename">artifact.txt</div>
-        <button class="btn btn-sm" onclick="closeArtifactModal()">Close</button>
+        <div class="modal-header-left">
+          <div class="modal-title" id="modalFilename">artifact.txt</div>
+          <span class="modal-kind-badge" id="modalKindBadge" style="display: none;">TEXT</span>
+        </div>
+        <div class="modal-header-actions">
+          <div class="modal-mode-toggle" id="modalModeToggle" role="group" aria-label="Artifact preview mode" style="display: none;">
+            <button type="button" class="modal-mode-btn" id="btnModalRendered" aria-pressed="false" onclick="setArtifactModalMode('rendered')">Rendered</button>
+            <button type="button" class="modal-mode-btn active" id="btnModalRaw" aria-pressed="true" onclick="setArtifactModalMode('raw')">Raw Source</button>
+          </div>
+          <button class="btn btn-sm" onclick="closeArtifactModal()">Close</button>
+        </div>
       </div>
       <div class="modal-body">
+        <div class="modal-trunc-banner" id="modalTruncBanner" role="status"></div>
+        <iframe class="modal-preview-frame" id="modalPreviewFrame" sandbox="" title="Sandboxed artifact preview"></iframe>
         <pre class="modal-code" id="modalContent">Loading...</pre>
       </div>
       <div class="modal-footer">
-        <button class="btn btn-sm" onclick="copyModalContent()">Copy Content</button>
+        <span class="modal-meta-summary" id="modalMetaSummary"></span>
+        <button class="btn btn-sm" id="btnCopyModalContent" onclick="copyModalContent()">Copy Content</button>
         <button class="btn btn-sm btn-primary" onclick="closeArtifactModal()">Done</button>
       </div>
     </div>
   </div>
 
   <script>
-    // Every /api/ call carries the per-launch token from the page URL, which
-    // `emu-dev-cli workflow ui` prints and opens. The server rejects calls without it.
     const UI_TOKEN = new URLSearchParams(window.location.search).get('token') || '';
     let hasShownTokenWarning = false;
 
@@ -2069,7 +2135,7 @@
 
     let allSessions = [];
     let allConversations = [];
-    let sidebarMode = 'workflows'; // 'workflows' | 'conversations'
+    let sidebarMode = 'workflows';
     let activeFilter = 'all';
     let activeConvFilter = 'all';
     let currentSelectedWorkflow = null;
@@ -2088,14 +2154,13 @@
     const knownConversationStates = new Map();
     let hasCompletedInitialConvLoad = false;
 
-    // Persistent set of subscribed conversation IDs and starred items
     const SUBSCRIBED_CONVS_STORAGE_KEY = 'emu_dev_cli_subscribed_convs';
     const AUTO_SUB_RUNNING_STORAGE_KEY = 'emu_dev_cli_auto_sub_running';
     const STARRED_SESSIONS_STORAGE_KEY = 'emu_dev_cli_starred_sessions';
     const STARRED_CONVS_STORAGE_KEY = 'emu_dev_cli_starred_convs';
     const subscribedConversations = new Set();
-    const starredSessions = new Set(); // "${workflow_name}:${state_id}"
-    const starredConversations = new Set(); // "${conversation_id}"
+    const starredSessions = new Set();
+    const starredConversations = new Set();
     let autoSubscribeRunningConvs = false;
     let lastWorkflowAttentionCount = 0;
     let lastConvAttentionCount = 0;
@@ -2363,7 +2428,6 @@
         }
       });
 
-      // Close dropdowns on outside click
       window.addEventListener('click', (e) => {
         if (!e.target.closest('.dropdown')) {
           document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('open'));
@@ -2517,7 +2581,6 @@
       tag = null,
       requireInteraction = false,
     }) {
-      // 1. Always show in-app toast notification popup
       showToastNotification({
         title,
         body,
@@ -2528,7 +2591,6 @@
         durationMs: requireInteraction ? 18000 : 9000,
       });
 
-      // 2. Also fire OS/Browser Web Notification popup if permission is granted
       if ('Notification' in window && Notification.permission === 'granted') {
         try {
           const defaultTag = workflowName && stateId
@@ -3022,7 +3084,6 @@
         badge.innerHTML = '💬 WAITING FOR INPUT';
       }
 
-      // Hide workflow-specific buttons, show conversation controls
       document.getElementById('btnStopCurrent').style.display = 'none';
       document.getElementById('btnDeleteCurrent').style.display = 'none';
       document.getElementById('btnLaunchAgent').style.display = 'none';
@@ -3043,7 +3104,6 @@
       updateCurrentConvSubscribeButton();
       updateCurrentStarButton();
 
-      // Interrupted / Needs Input banner
       const interruptedAlert = document.getElementById('agentInterruptedAlert');
       if (cStatus === 'INTERRUPTED') {
         interruptedAlert.style.display = 'flex';
@@ -3054,7 +3114,6 @@
         interruptedAlert.style.display = 'none';
       }
 
-      // Jetski CLI command banner
       const jetskiBanner = document.getElementById('jetskiBanner');
       jetskiBanner.style.display = 'flex';
       const statusBadge = document.getElementById('jetskiStatusBadge');
@@ -3065,7 +3124,6 @@
       document.getElementById('jetskiConvCmd').textContent = `jetski_cli --conversation ${cid}`;
       document.getElementById('btnWatchLiveConv').style.display = 'none';
 
-      // Show only the Live Conversation tab in standalone conversation mode
       document.getElementById('tabBtnStepper').style.display = 'none';
       document.getElementById('tabBtnMetadata').style.display = 'none';
       document.getElementById('tabBtnArtifacts').style.display = 'none';
@@ -3267,7 +3325,6 @@
       document.getElementById('emptyState').style.display = 'none';
       document.getElementById('sessionDetail').style.display = 'block';
 
-      // Restore workflow tabs if coming from standalone conversation mode
       document.getElementById('tabBtnStepper').style.display = 'inline-flex';
       document.getElementById('tabBtnMetadata').style.display = 'inline-flex';
       document.getElementById('tabBtnArtifacts').style.display = 'inline-flex';
@@ -3289,18 +3346,15 @@
       badge.className = `status-badge ${data.state}`;
       badge.innerHTML = ((data.state === 'RUNNING' && !isInterrupted) ? '<span class="pulse-dot"></span>' : '') + data.state;
 
-      // Stop button visibility
       const stopBtn = document.getElementById('btnStopCurrent');
       const isStoppable = ['RUNNING', 'INIT', 'STUCK', 'WAITING_HUMAN'].includes((data.state || '').toUpperCase());
       stopBtn.style.display = isStoppable ? 'inline-flex' : 'none';
 
-      // Launch/Resume jetski_cli button
       const launchBtn = document.getElementById('btnLaunchAgent');
       const isTerminal = ['DONE', 'STOPPED', 'CANCELLED'].includes((data.state || '').toUpperCase());
       launchBtn.style.display = isTerminal ? 'none' : 'inline-flex';
       launchBtn.textContent = data.conversation_id ? '🤖 Poke / Resume jetski_cli' : '🤖 Run with jetski_cli';
 
-      // Waiting for Human Verification alert
       const waitingAlert = document.getElementById('waitingAlert');
       if (data.state === 'WAITING_HUMAN') {
         waitingAlert.style.display = 'flex';
@@ -3310,7 +3364,6 @@
         waitingAlert.style.display = 'none';
       }
 
-      // Agent Interrupted / Idle alert
       const interruptedAlert = document.getElementById('agentInterruptedAlert');
       const showInterruptedBanner = data.state !== 'DONE' && data.state !== 'WAITING_HUMAN' && (
         isInterrupted || (data.state === 'RUNNING' && data.conversation_id && agStatus === 'IDLE')
@@ -3325,7 +3378,6 @@
         interruptedAlert.style.display = 'none';
       }
 
-      // Stuck alert
       const stuckAlert = document.getElementById('stuckAlert');
       if (data.state === 'STUCK') {
         stuckAlert.style.display = 'flex';
@@ -3334,7 +3386,6 @@
         stuckAlert.style.display = 'none';
       }
 
-      // Stopped alert
       const stoppedAlert = document.getElementById('stoppedAlert');
       if (data.state === 'STOPPED' || data.state === 'CANCELLED') {
         stoppedAlert.style.display = 'flex';
@@ -3343,7 +3394,6 @@
         stoppedAlert.style.display = 'none';
       }
 
-      // Jetski conversation banner
       const jetskiBanner = document.getElementById('jetskiBanner');
       if (data.conversation_id || data.agent_status) {
         jetskiBanner.style.display = 'flex';
@@ -3361,10 +3411,8 @@
         jetskiBanner.style.display = 'none';
       }
 
-      // Continuation cmd
       document.getElementById('continuationCmd').textContent = data.continuation_cmd || '';
 
-      // Sub-workflow parent breadcrumb
       const parentBanner = document.getElementById('parentBreadcrumbBanner');
       if (data.parent && data.parent.workflow_name && data.parent.state_id) {
         parentBanner.style.display = 'flex';
@@ -3377,10 +3425,8 @@
         parentBanner.style.display = 'none';
       }
 
-      // Tab badge counts
       document.getElementById('artifactCount').textContent = (data.artifacts || []).length;
 
-      // Render tab views
       renderStepper(data);
       renderMetadata(data.metadata || {});
       renderArtifacts(data.artifacts || []);
@@ -3500,7 +3546,6 @@
         return;
       }
 
-      // Reverse so the newest messages are at the top and older messages descend below
       const reversedSteps = [...steps].reverse();
       const visibleSteps = reversedSteps.slice(0, visibleTranscriptLimit);
       const remainingCount = Math.max(0, reversedSteps.length - visibleSteps.length);
@@ -3625,7 +3670,6 @@
           `;
         }
 
-        // GENERIC / Tool Output step
         const isOutOpen = expandedToolOutputs.has(sIdx);
         const rawOut = st.content || '';
         const firstLine = rawOut.trim().split('\n').find(l => !l.startsWith('Created At:') && !l.startsWith('Completed At:')) || rawOut.trim().split('\n')[0] || '(empty output)';
@@ -3940,36 +3984,139 @@
       }).join('');
     }
 
+    let currentModalRawContent = '';
+    let currentModalSrcdoc = '';
+    let currentModalCanRender = false;
+    let currentModalRequestSeq = 0;
+
+    function setArtifactModalMode(mode) {
+      const frameEl = document.getElementById('modalPreviewFrame');
+      const contentEl = document.getElementById('modalContent');
+      const btnRendered = document.getElementById('btnModalRendered');
+      const btnRaw = document.getElementById('btnModalRaw');
+      const useRendered = mode === 'rendered' && currentModalCanRender && Boolean(currentModalSrcdoc);
+      if (frameEl) {
+        frameEl.style.display = useRendered ? 'block' : 'none';
+      }
+      if (contentEl) {
+        contentEl.style.display = useRendered ? 'none' : 'block';
+      }
+      if (btnRendered) {
+        btnRendered.classList.toggle('active', useRendered);
+        btnRendered.setAttribute('aria-pressed', useRendered ? 'true' : 'false');
+      }
+      if (btnRaw) {
+        btnRaw.classList.toggle('active', !useRendered);
+        btnRaw.setAttribute('aria-pressed', !useRendered ? 'true' : 'false');
+      }
+    }
+
     async function previewArtifact(filePath) {
       const modal = document.getElementById('artifactModal');
       const filenameEl = document.getElementById('modalFilename');
       const contentEl = document.getElementById('modalContent');
+      const frameEl = document.getElementById('modalPreviewFrame');
+      const toggleEl = document.getElementById('modalModeToggle');
+      const truncEl = document.getElementById('modalTruncBanner');
+      const badgeEl = document.getElementById('modalKindBadge');
+      const metaEl = document.getElementById('modalMetaSummary');
 
-      filenameEl.textContent = filePath.split('/').pop();
+      const reqSeq = ++currentModalRequestSeq;
+      currentModalRawContent = '';
+      currentModalSrcdoc = '';
+      currentModalCanRender = false;
+      filenameEl.textContent = filePath.split(/[\\/]/).pop() || filePath;
       contentEl.textContent = 'Loading...';
+      if (frameEl) frameEl.removeAttribute('srcdoc');
+      if (toggleEl) toggleEl.style.display = 'none';
+      if (truncEl) {
+        truncEl.textContent = '';
+        truncEl.style.display = 'none';
+      }
+      if (badgeEl) badgeEl.style.display = 'none';
+      if (metaEl) metaEl.textContent = '';
+      setArtifactModalMode('raw');
       modal.classList.add('open');
 
       try {
         const res = await apiFetch(`/api/artifact?path=${encodeURIComponent(filePath)}`);
+        if (reqSeq !== currentModalRequestSeq) return;
         if (!res.ok) {
           const err = await res.json().catch(() => ({}));
+          if (reqSeq !== currentModalRequestSeq) return;
           contentEl.textContent = err.error || `Failed to load artifact file (HTTP ${res.status}).`;
           return;
         }
         const data = await res.json();
-        contentEl.textContent = data.content || '(Empty file)';
+        if (reqSeq !== currentModalRequestSeq) return;
+        if (data.filename) filenameEl.textContent = String(data.filename);
+        currentModalRawContent = typeof data.content === 'string' ? data.content : '';
+        currentModalSrcdoc = typeof data.sandboxed_srcdoc === 'string' ? data.sandboxed_srcdoc : '';
+        const previewKind = String(data.preview_kind || 'text').toLowerCase();
+        currentModalCanRender = Boolean(data.renderable && currentModalSrcdoc);
+        contentEl.textContent = currentModalRawContent || '(Empty file)';
+
+        if (badgeEl) {
+          badgeEl.textContent = previewKind.toUpperCase();
+          badgeEl.style.display = 'inline-flex';
+        }
+        if (currentModalCanRender && frameEl) {
+          frameEl.setAttribute('srcdoc', currentModalSrcdoc);
+        }
+        if (toggleEl) {
+          toggleEl.style.display = currentModalCanRender ? 'inline-flex' : 'none';
+        }
+        const isTruncated = data.truncated === true;
+        if (truncEl && isTruncated) {
+          truncEl.textContent =
+            `Preview truncated (${formatBytes(Number(data.size || 0))} total). ` +
+            'Defaulting to Raw Source to avoid rendering partial content.';
+          truncEl.style.display = 'block';
+        }
+        if (metaEl) {
+          const parts = [formatBytes(Number(data.size || 0))];
+          if (isTruncated) parts.push('TRUNCATED');
+          const inlinedCount = data.inlined_assets && Number(data.inlined_assets.count || 0);
+          if (inlinedCount > 0) parts.push(`${inlinedCount} inlined image(s)`);
+          metaEl.textContent = parts.join(' · ');
+        }
+        const initialMode = (isTruncated || data.default_mode === 'raw' || !currentModalCanRender)
+          ? 'raw'
+          : 'rendered';
+        setArtifactModalMode(initialMode);
       } catch (e) {
+        if (reqSeq !== currentModalRequestSeq) return;
         contentEl.textContent = 'Error reading file: ' + e.message;
       }
     }
 
     function closeArtifactModal(event) {
-      document.getElementById('artifactModal').classList.remove('open');
+      const modal = document.getElementById('artifactModal');
+      if (event && event.target !== modal) return;
+      currentModalRequestSeq += 1;
+      modal.classList.remove('open');
+      const frameEl = document.getElementById('modalPreviewFrame');
+      if (frameEl) frameEl.removeAttribute('srcdoc');
+      currentModalRawContent = '';
+      currentModalSrcdoc = '';
+      currentModalCanRender = false;
     }
 
     function copyModalContent() {
-      const text = document.getElementById('modalContent').textContent;
-      navigator.clipboard.writeText(text);
+      const btn = document.getElementById('btnCopyModalContent');
+      const flashLabel = (label) => {
+        if (!btn) return;
+        btn.textContent = label;
+        setTimeout(() => { btn.textContent = 'Copy Content'; }, 1500);
+      };
+      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+        flashLabel('Unavailable');
+        return;
+      }
+      Promise.resolve(navigator.clipboard.writeText(currentModalRawContent)).then(
+        () => flashLabel('Copied!'),
+        () => flashLabel('Copy failed')
+      );
     }
 
     function copyContinuationCmd() {
@@ -4000,7 +4147,6 @@
       }
     }
 
-    /* Actions: Approve Human Barrier, Launch / Poke Jetski Agent */
     async function approveCurrentSession() {
       if (!currentSelectedWorkflow || !currentSelectedId) return;
       const feedback = (document.getElementById('humanApprovalFeedback').value || '').trim();
@@ -4061,7 +4207,6 @@
           const data = await res.json();
           if (res.ok) {
             if (inputEl) inputEl.value = '';
-            // Automatically subscribe so the user gets notified when this turn finishes
             if (!subscribedConversations.has(cid)) {
               subscribedConversations.add(cid);
               saveSubscribedConversations();
@@ -4136,7 +4281,6 @@
       }
     }
 
-    /* Workflow Builder Modal Logic */
     let builderSteps = [];
     let workflowCatalog = [];
     let draggedStepIndex = null;
@@ -4386,7 +4530,6 @@
       }
     }
 
-    /* Actions: Stop, Delete, Clear */
     async function stopCurrentSession() {
       if (!currentSelectedWorkflow || !currentSelectedId) return;
       if (!confirm(`Are you sure you want to stop session #${currentSelectedId.substring(0, 8)}?`)) return;
@@ -4474,7 +4617,7 @@
 
     async function triggerClear(filterType) {
       document.querySelectorAll('.dropdown-menu').forEach(m => m.classList.remove('open'));
-      
+
       let confirmMsg = '';
       if (filterType === 'stop_all_active') {
         confirmMsg = 'Mark ALL running and pending workflow sessions as Stopped?';

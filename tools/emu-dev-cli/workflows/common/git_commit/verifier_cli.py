@@ -33,7 +33,6 @@ As well as workflow lifecycle modes (`--mode`):
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-import argparse
 from dataclasses import dataclass, field
 import logging
 import os
@@ -42,9 +41,9 @@ import sys
 from typing import Optional, Sequence
 
 from core.git import GitService, ProdGitService
+from lib.commit_dialects import CommitDialect, DialectSpec
 from workflows.common.git_commit.commit_verifier import (
     extract_all_change_ids,
-    extract_change_id,
     find_commit_by_change_id,
     get_commit_message,
     get_head_commit_hash,
@@ -53,6 +52,9 @@ from workflows.common.git_commit.commit_verifier import (
     resolve_commit_hash,
     validate_commit_message,
     validate_commit_message_file,
+)
+from workflows.common.git_commit.verifier_cli_parser import (
+    build_arg_parser as build_arg_parser,
 )
 
 CHECK_CLEAN_TREE = "clean_tree"
@@ -69,6 +71,26 @@ def _git(
     git_service: Optional[GitService] = None, cwd: Optional[str] = None
 ) -> GitService:
     return git_service or ProdGitService(default_cwd=cwd)
+
+
+def _live_cwd(
+    cwd: Optional[str],
+    git_service: Optional[GitService] = None,
+    inline: bool = False,
+) -> Optional[str]:
+    """Defaults omitted `cwd` to `ProdGitService` default or `Path.cwd()`."""
+    if cwd is not None or inline:
+        return cwd
+    if isinstance(git_service, ProdGitService):
+        default_cwd = getattr(git_service, "_default_cwd", None)
+        return (
+            os.fspath(default_cwd)
+            if default_cwd is not None
+            else os.fspath(Path.cwd())
+        )
+    if git_service is not None:
+        return None
+    return os.fspath(Path.cwd())
 
 
 def validate_git_repository(
@@ -104,6 +126,9 @@ class VerifierContext:
     message_text: Optional[str] = None
     expected_change_id: Optional[str] = None
     include_untracked: bool = False
+    dialect: CommitDialect | DialectSpec | str | None = None
+    project_name: Optional[str] = None
+    rel_path: Optional[str] = None
     git_service: GitService = field(default_factory=ProdGitService)
 
     def resolve_message(self) -> str:
@@ -181,7 +206,7 @@ class ChangeIdPresentCheckStrategy(VerifierStrategy):
 
 
 class FooterValidCheckStrategy(VerifierStrategy):
-    """Verifies Semantic Commit subject, body wrapping, Bug:/Test: footers, and forbidden tags."""
+    """Verifies commit subject, body wrapping, footers, and forbidden tags."""
 
     name = CHECK_FOOTER_VALID
 
@@ -190,14 +215,21 @@ class FooterValidCheckStrategy(VerifierStrategy):
             msg = ctx.resolve_message()
         except Exception as exc:
             return [f"Could not read commit message for '{ctx.commit_ref}': {exc}"]
-        return validate_commit_message(
-            msg,
-            expected_change_id=(
-                ctx.expected_change_id
-                if ctx.expected_change_id and ctx.expected_change_id != "NONE"
-                else None
-            ),
+        cid = (
+            ctx.expected_change_id
+            if ctx.expected_change_id and ctx.expected_change_id != "NONE"
+            else None
         )
+        repo_root = _live_cwd(
+            ctx.cwd, ctx.git_service, inline=ctx.message_text is not None
+        )
+        try:
+            return validate_commit_message(
+                msg, expected_change_id=cid, dialect=ctx.dialect,
+                repo_root=repo_root, project_name=ctx.project_name, rel_path=ctx.rel_path,
+            )
+        except ValueError as exc:
+            return [str(exc)]
 
 
 STRATEGY_REGISTRY: dict[str, VerifierStrategy] = {
@@ -270,10 +302,14 @@ def verify_proposed_msg(
     base_commit_file: str = "",
     cwd: Optional[str] = None,
     *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
     git_service: Optional[GitService] = None,
 ) -> int:
     """Verifies that the proposed commit message file satisfies Gerrit rules (and preserves Change-Id when amending)."""
-    git = _git(git_service, cwd=cwd)
+    live_cwd = _live_cwd(cwd, git_service)
+    git = _git(git_service, cwd=live_cwd)
     change_id = (
         expected_change_id
         if expected_change_id and expected_change_id != "NONE"
@@ -313,7 +349,7 @@ def verify_proposed_msg(
 
         if base_commit_file:
             base_hash = find_commit_by_change_id(
-                change_id, cwd=cwd, git_service=git
+                change_id, cwd=live_cwd, git_service=git
             )
             if base_hash:
                 b_path = Path(base_commit_file).resolve()
@@ -324,9 +360,18 @@ def verify_proposed_msg(
                 )
                 b_path.write_text(base_hash.strip() + "\n", encoding="utf-8")
 
-    errors = validate_commit_message_file(
-        filepath, expected_change_id=change_id
-    )
+    try:
+        errors = validate_commit_message_file(
+            filepath,
+            expected_change_id=change_id,
+            dialect=dialect,
+            repo_root=live_cwd,
+            project_name=project_name,
+            rel_path=rel_path,
+        )
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
     if errors:
         for err in errors:
             print(f"Error: {err}", file=sys.stderr)
@@ -377,12 +422,16 @@ def verify_commit(
     msg: str = "",
     cwd: Optional[str] = None,
     *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
     git_service: Optional[GitService] = None,
 ) -> int:
     """Verifies that a new commit exists and satisfies all commit message rules."""
-    git = _git(git_service, cwd=cwd)
+    live_cwd = _live_cwd(cwd, git_service, inline=bool(msg))
+    git = _git(git_service, cwd=live_cwd)
     if not msg:
-        current_head = get_head_commit_hash(cwd=cwd, git_service=git)
+        current_head = get_head_commit_hash(cwd=live_cwd, git_service=git)
         if current_head == "EMPTY":
             print(
                 "Error: No commit found in repository. Please ensure a commit has been created.",
@@ -402,15 +451,18 @@ def verify_commit(
             return 1
 
         try:
-            msg = get_commit_message("HEAD", cwd=cwd, git_service=git)
+            msg = get_commit_message("HEAD", cwd=live_cwd, git_service=git)
         except Exception as exc:
             print(f"Error reading commit message: {exc}", file=sys.stderr)
             return 1
 
     ctx = VerifierContext(
-        cwd=cwd,
+        cwd=live_cwd,
         commit_ref="HEAD",
         message_text=msg,
+        dialect=dialect,
+        project_name=project_name,
+        rel_path=rel_path,
         git_service=git,
     )
     errors = run_check_strategies([CHECK_FOOTER_VALID], ctx)
@@ -595,21 +647,25 @@ def verify_amend(
     msg: str = "",
     cwd: Optional[str] = None,
     *,
+    dialect: CommitDialect | DialectSpec | str | None = None,
+    project_name: Optional[str] = None,
+    rel_path: Optional[str] = None,
     git_service: Optional[GitService] = None,
 ) -> int:
     """Verifies that a commit was amended and that the message and Change-Id are valid."""
-    git = _git(git_service, cwd=cwd)
+    live_cwd = _live_cwd(cwd, git_service, inline=bool(msg))
+    git = _git(git_service, cwd=live_cwd)
     original_change_id = _resolve_change_id_from_file(
         original_change_id, current_file
     )
     base_commit = _resolve_base_commit_from_file(base_commit, base_commit_file)
 
     if not msg:
-        if not validate_git_repository(cwd, git_service=git):
+        if not validate_git_repository(live_cwd, git_service=git):
             return 1
 
         target_to_inspect = _locate_amended_commit(
-            cwd=cwd,
+            cwd=live_cwd,
             commit_ref=commit_ref,
             original_change_id=original_change_id,
             base_commit=base_commit,
@@ -620,7 +676,7 @@ def verify_amend(
 
         try:
             msg = get_commit_message(
-                target_to_inspect, cwd=cwd, git_service=git
+                target_to_inspect, cwd=live_cwd, git_service=git
             )
         except Exception as exc:
             print(
@@ -635,10 +691,13 @@ def verify_amend(
             return 1
 
     ctx = VerifierContext(
-        cwd=cwd,
+        cwd=live_cwd,
         commit_ref=commit_ref,
         message_text=msg,
         expected_change_id=original_change_id,
+        dialect=dialect,
+        project_name=project_name,
+        rel_path=rel_path,
         git_service=git,
     )
     errors = run_check_strategies([CHECK_FOOTER_VALID], ctx)
@@ -665,87 +724,6 @@ def _read_optional_msg_file(msg: str, msg_file: str) -> tuple[Optional[str], int
     except Exception as exc:
         print(f"Error reading message file '{msg_file}': {exc}", file=sys.stderr)
         return None, 1
-
-
-def build_arg_parser() -> argparse.ArgumentParser:
-    """Constructs the unified argument parser for `verifier_cli.py`."""
-    parser = argparse.ArgumentParser(
-        description="Unified commit workflow verifier CLI with composable strategies."
-    )
-    parser.add_argument(
-        "--mode",
-        choices=(
-            "check",
-            "get-base-commit",
-            "setup-msg-files",
-            "verify-proposed-msg",
-            "verify-commit",
-            "verify-amend",
-        ),
-        default="check",
-        help="Verification lifecycle mode to execute (default: check).",
-    )
-    parser.add_argument(
-        "--check",
-        dest="checks",
-        action="append",
-        default=[],
-        help=(
-            "Verification strategy to run (repeatable or comma-separated): "
-            "clean_tree, change_id_present, footer_valid."
-        ),
-    )
-    parser.add_argument(
-        "positional",
-        nargs="*",
-        help="Mode-specific positional arguments (file paths, base_commit, or original_change_id).",
-    )
-    parser.add_argument(
-        "--cwd",
-        default=None,
-        help="Working directory for git operations.",
-    )
-    parser.add_argument(
-        "--commit",
-        default="HEAD",
-        help="Target commit reference (default: HEAD).",
-    )
-    parser.add_argument(
-        "--current-file",
-        default="",
-        help="Path to current commit message file to extract Change-Id from.",
-    )
-    parser.add_argument(
-        "--proposed-file",
-        default="",
-        help="Path to verified proposed commit message file to match against Git commit.",
-    )
-    parser.add_argument(
-        "--base-commit-file",
-        default="",
-        help="Path to file containing resolved base commit hash before amendment.",
-    )
-    parser.add_argument(
-        "--msg",
-        default="",
-        help="Direct commit message content to verify (for unit testing).",
-    )
-    parser.add_argument(
-        "--msg-file",
-        default="",
-        help="Path to file containing commit message to verify (for testing).",
-    )
-    parser.add_argument(
-        "--expected-change-id",
-        default="NONE",
-        help="Expected Gerrit Change-Id footer value.",
-    )
-    parser.add_argument(
-        "--include-untracked",
-        action="store_true",
-        help="Include untracked files when running --check=clean_tree.",
-    )
-    return parser
 
 
 def main(
@@ -783,6 +761,9 @@ def main(
             current_file=args.current_file,
             base_commit_file=args.base_commit_file,
             cwd=args.cwd,
+            dialect=args.dialect,
+            project_name=args.project_name,
+            rel_path=args.rel_path,
             git_service=git_service,
         )
 
@@ -796,6 +777,9 @@ def main(
             proposed_file=args.proposed_file,
             msg=message,
             cwd=args.cwd,
+            dialect=args.dialect,
+            project_name=args.project_name,
+            rel_path=args.rel_path,
             git_service=git_service,
         )
 
@@ -818,6 +802,9 @@ def main(
             base_commit_file=args.base_commit_file,
             msg=message,
             cwd=args.cwd,
+            dialect=args.dialect,
+            project_name=args.project_name,
+            rel_path=args.rel_path,
             git_service=git_service,
         )
 
@@ -835,8 +822,9 @@ def main(
             return 1
         msg_text = Path(args.proposed_file).read_text(encoding="utf-8")
 
+    live_cwd = _live_cwd(args.cwd, git_service, inline=bool(args.msg or args.msg_file))
     ctx = VerifierContext(
-        cwd=args.cwd,
+        cwd=live_cwd,
         commit_ref=args.commit or "HEAD",
         message_text=msg_text,
         expected_change_id=(
@@ -845,7 +833,10 @@ def main(
             else None
         ),
         include_untracked=bool(args.include_untracked),
-        git_service=_git(git_service, cwd=args.cwd),
+        dialect=args.dialect,
+        project_name=args.project_name,
+        rel_path=args.rel_path,
+        git_service=_git(git_service, cwd=live_cwd),
     )
     errors = run_check_strategies(checks, ctx)
     if errors:

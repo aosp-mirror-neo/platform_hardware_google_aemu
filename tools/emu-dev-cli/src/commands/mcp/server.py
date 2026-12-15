@@ -39,7 +39,6 @@ from core.errors import redact_sensitive_text
 LOGGER = logging.getLogger(__name__)
 
 JSONRPC_VERSION = "2.0"
-# Newest first. `initialize` answers with the client's version when it is in this list.
 SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
     "2025-11-25",
     "2025-06-18",
@@ -49,7 +48,6 @@ SUPPORTED_PROTOCOL_VERSIONS: tuple[str, ...] = (
 LATEST_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
 SERVER_NAME = "emu-dev-cli"
 SERVER_TITLE = "Android Emulator developer CLI"
-# Requests a client may send before `initialize`.
 _PRE_INITIALIZE_METHODS = frozenset({"initialize", "ping"})
 
 RequestId = str | int
@@ -102,7 +100,6 @@ class ToolCall:
 
 
 def _is_request_id(value: Any) -> bool:
-    # MCP request IDs are strings or integers, never null; bool is an int subclass in Python.
     return isinstance(value, str) or (isinstance(value, int) and not isinstance(value, bool))
 
 
@@ -200,7 +197,7 @@ class McpServer:
             self._send_error(reply_id, ErrorCode.INVALID_REQUEST, error)
             return
         if method is None and ("result" in message or "error" in message):
-            return  # A response to a server request; this server sends none.
+            return
         is_request = "id" in message
         if not isinstance(method, str) or (is_request and reply_id is None):
             self._send_error(
@@ -221,7 +218,6 @@ class McpServer:
             self._handle_request(reply_id, method, params)
         elif method == "notifications/cancelled":
             self._cancel(params)
-        # Other notifications, such as notifications/initialized, need no action.
 
     def _handle_request(
         self, request_id: RequestId, method: str, params: Mapping[str, Any]
@@ -243,14 +239,13 @@ class McpServer:
             self._send_error(request_id, err.code, err.message)
             return
         except Exception as exc:  # pylint: disable=broad-exception-caught
-            # A bug in one handler must not end the session.
             LOGGER.exception("MCP request '%s' failed", method)
             detail = redact_sensitive_text(str(exc)) or type(exc).__name__
             self._send_error(
                 request_id, ErrorCode.INTERNAL_ERROR, f"Internal error in '{method}': {detail}"
             )
             return
-        if result is not None:  # None means the response is sent later.
+        if result is not None:
             self._send({"jsonrpc": JSONRPC_VERSION, "id": request_id, "result": result})
 
     def _initialize(self, request_id: RequestId, params: Mapping[str, Any]) -> dict[str, Any]:
@@ -339,10 +334,9 @@ class McpServer:
         started = time.monotonic()
         try:
             if call.cancelled:
-                return  # Cancelled while it waited for an earlier call.
+                return
             result = run_tool(spec, arguments, self._ctx, sleep_fn=call.sleep)
         except (Exception, SystemExit) as exc:  # pylint: disable=broad-exception-caught
-            # run_tool reports command failures itself; this catches server bugs or sys.exit.
             LOGGER.exception("MCP tool '%s' failed", spec.name)
             detail = redact_sensitive_text(str(exc)) or type(exc).__name__
             text = f"Internal error in tool '{spec.name}': {detail}"
@@ -352,7 +346,6 @@ class McpServer:
                 self._calls.pop(call.request_id, None)
         elapsed = time.monotonic() - started
         if call.cancelled:
-            # MCP: the client ignores responses to cancelled requests, so send none.
             LOGGER.info("MCP tool '%s' cancelled after %.1fs: %s", spec.name, elapsed, call.reason)
             return
         outcome = "failed" if result.is_error else "finished"
@@ -373,7 +366,6 @@ class McpServer:
         self._send({"jsonrpc": JSONRPC_VERSION, "id": request_id, "error": error})
 
     def _send(self, message: dict[str, Any]) -> None:
-        # ASCII-only strict JSON never contains a raw newline, NaN, or misdecoded byte.
         try:
             line = json.dumps(message, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
         except ValueError:

@@ -1,4 +1,3 @@
-# Global installer module for emu-dev-cli
 from .installer import (
     detect_default_install_path,
     get_fallback_install_path,

@@ -1,8 +1,3 @@
-# Address Gerrit Review Comments Workflow (YAML)
-# Automates fetching Gerrit review comments, applying fixes, verifying tests,
-# amending the commit while preserving Change-Id, uploading a new patchset,
-# resolving threads on Gerrit, and looping if new comments arrive.
-
 name: address-review
 description: Fetch Gerrit review comments, apply fixes, run tests, amend commit, upload patchset, resolve threads, and loop on follow-up feedback.
 
@@ -48,7 +43,7 @@ init:
   queue-file: "{cache-dir}/queue_{state_id}.json"
   dossier-file: "{cache-dir}/dossier_{state_id}.md"
   primary-repo:
-    cmd: "python3 {workflow_dir}/prepare_review_batch.py --cl \"{cl}\" --all-open \"{all_open}\" --queue-file \"{queue-file}\" --dossier-file \"{dossier-file}\" --workspace-root \"{repo}\" --checkout \"{checkout}\""
+    cmd: "python3 {workflow_dir}/prepare_review_batch.py --cl \"{cl}\" --all-open \"{all-open}\" --queue-file \"{queue-file}\" --dossier-file \"{dossier-file}\" --workspace-root \"{repo}\" --checkout \"{checkout}\""
 
 steps:
   - step: 0

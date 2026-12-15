@@ -128,14 +128,12 @@ class ComparePerfWorkflowTest(unittest.TestCase):
             with open(comp_json, "w", encoding="utf-8") as f:
                 json.dump(comp_data, f)
 
-            # Requesting 'idle,cpu' when only 'idle_steady_state' is in comparisons should fail
             ok_missing, msg_missing = verify_perf_run.verify_perf_run(
                 comp_json, scorecard_md, suite="idle,cpu"
             )
             self.assertFalse(ok_missing)
             self.assertIn("cpu_compute_scaling", msg_missing)
 
-            # Requesting 'idle' succeeds and writes scorecard.md
             ok_pass, _ = verify_perf_run.verify_perf_run(
                 comp_json, scorecard_md, suite="idle"
             )
@@ -152,7 +150,6 @@ class ComparePerfWorkflowTest(unittest.TestCase):
             with open(comp_json, "w", encoding="utf-8") as f:
                 json.dump(_make_sample_comparison(), f)
 
-            # Missing workload name
             with open(report_md, "w", encoding="utf-8") as f:
                 f.write(
                     "# Weekly Emulator Performance Qualification Report\n\n"
@@ -167,7 +164,6 @@ class ComparePerfWorkflowTest(unittest.TestCase):
             self.assertFalse(ok_no_wl)
             self.assertIn("idle_steady_state", msg_no_wl)
 
-            # Include workload name -> passes
             with open(report_md, "a", encoding="utf-8") as f:
                 f.write("\n| `idle_steady_state` | 45.2% | 34.8% | -23.0% | WIN |\n")
             ok_pass, _ = verify_perf_report.verify_perf_report(
@@ -222,7 +218,6 @@ class ComparePerfWorkflowTest(unittest.TestCase):
                 raw_scorecard = state_data["metadata"]["raw-scorecard"]
                 report_file = state_data["metadata"]["report-file"]
 
-                # Transition INIT -> RUNNING (Step 0 prompt)
                 buf_start = io.StringIO()
                 with patch("sys.stdout", buf_start):
                     rc_start = run_yaml_workflow(
@@ -233,12 +228,10 @@ class ComparePerfWorkflowTest(unittest.TestCase):
                 self.assertEqual(state_running["state"], "RUNNING")
                 self.assertEqual(state_running["step"], 0)
 
-                # Populate Step 0 artifact (comparison JSON)
                 os.makedirs(os.path.dirname(comp_json), exist_ok=True)
                 with open(comp_json, "w", encoding="utf-8") as f:
                     json.dump(_make_sample_comparison(), f)
 
-                # Advance Step 0 -> Step 1
                 buf_s0 = io.StringIO()
                 with patch("sys.stdout", buf_s0):
                     rc_s0 = run_yaml_workflow(wf_yaml, [f"--state={state_id}"])
@@ -247,7 +240,6 @@ class ComparePerfWorkflowTest(unittest.TestCase):
                 state_after_s0 = load_state_yaml(state_file)
                 self.assertEqual(state_after_s0["step"], 1)
 
-                # Populate Step 1 artifact (weekly report)
                 with open(raw_scorecard, "r", encoding="utf-8") as f:
                     scorecard_text = f.read()
                 with open(report_file, "w", encoding="utf-8") as f:
@@ -263,7 +255,6 @@ class ComparePerfWorkflowTest(unittest.TestCase):
                         "No regressions detected.\n"
                     )
 
-                # Advance Step 1 -> Step 2 (DONE)
                 buf_s1 = io.StringIO()
                 with patch("sys.stdout", buf_s1):
                     rc_s1 = run_yaml_workflow(wf_yaml, [f"--state={state_id}"])

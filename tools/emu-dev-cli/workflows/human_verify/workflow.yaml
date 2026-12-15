@@ -1,6 +1,3 @@
-# Human Verifier Barrier Workflow (YAML)
-# Pauses workflow execution until a human verifies and approves progression in the UI or CLI.
-
 name: human-verify
 description: Pause workflow execution at a barrier until approved by a human verifier.
 

@@ -1,6 +1,3 @@
-# Code Review: Duplication & Code Reuse Workflow (YAML)
-# Reviews a commit to check and remove duplicate code and maximize code reuse.
-
 name: review-duplication
 description: Review a commit to remove duplicate code and maximize code reuse.
 

@@ -16,6 +16,8 @@ py_library(
         "//protos/services/emulator-stats:emulator_stats_py_grpc",
         "//protos/services/incubating/avd:avd_service_py_grpc",
         "//protos/services/incubating/car:car_service_py_grpc",
+        "//protos/services/incubating/car:sensor_session_py_proto",
+        "//protos/services/incubating/car:vehicle_hal_py_proto",
         "//protos/services/incubating/car:vehicle_service_py_grpc",
         "//protos/services/incubating/modem:modem_service_py_grpc",
         "//protos/services/incubating/recording:screen_recording_service_py_grpc",

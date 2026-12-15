@@ -2,6 +2,19 @@
 name = "rust"
 version = "0.1.0"
 edition = "2024"
+# Matches sysinfo 0.38.4's MSRV (uses 1.88 let-chains on Windows).
+rust-version = "1.88"
+# Unit tests in tests/ are mounted from src/ via #[path = "..."] so they can
+# test private items without exposing crate internals.
+autotests = false
+
+[lib]
+name = "emulator_resource_monitor"
+path = "src/lib.rs"
+
+[[bin]]
+name = "rust"
+path = "src/main.rs"
 
 [dependencies]
 chrono = "0.4.44"
@@ -10,10 +23,14 @@ crossterm = "0.29.0"
 csv = "1.4.0"
 regex = "1.12.3"
 sysinfo = "0.38.4"
-tokio = { version = "1.52.0", features = ["full"] }
-futures = "0.3.30"
+tokio = { version = "1.52.0", features = ["macros", "process", "rt-multi-thread", "signal", "time"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 
 [dev-dependencies]
 tempfile = "3.10"
+tokio = { version = "1.52.0", features = ["sync", "test-util"] }
+
+[lints.clippy]
+# Keeps nested `if let` blocks without churning existing code into 1.88 let-chains.
+collapsible_if = "allow"

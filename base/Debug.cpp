@@ -15,7 +15,6 @@
 #include <thread>
 
 #include "aemu/base/ArraySize.h"
-#include "aemu/base/files/PathUtils.h"
 #ifdef _WIN32
 #include <windows.h>
 #elif defined(__linux__)
@@ -36,7 +35,7 @@ namespace base {
 
 #ifdef __linux__
 static std::string readFile(std::string_view path) {
-    std::ifstream is(c_str(path));
+    std::ifstream is(std::string(path).c_str());
 
     if (!is) {
         return {};

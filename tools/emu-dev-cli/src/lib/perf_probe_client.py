@@ -49,13 +49,10 @@ def resolve_perf_probe_apk() -> str:
     tool_root = os.path.dirname(src_root)
 
     candidates: List[str] = [
-        # 1. Installed layout: ~/.local/lib/emu-dev-cli/apks/perf_probe.apk
         os.path.join(src_root, "apks", "perf_probe.apk"),
-        # 2. Adjacent to tool root
         os.path.join(tool_root, "perf_probe", "perf_probe.apk"),
     ]
 
-    # 3. Bazel runfiles environment variables
     for env_key in ("RUNFILES_DIR", "TEST_SRCDIR"):
         rf_dir = os.environ.get(env_key)
         if rf_dir and os.path.isdir(rf_dir):
@@ -71,7 +68,6 @@ def resolve_perf_probe_apk() -> str:
                 )
                 candidates.append(os.path.join(rf_dir, rel))
 
-    # 4. Walk up from __file__ to detect `.runfiles` or workspace root `bazel-bin`
     cur = os.path.abspath(__file__)
     for _ in range(10):
         parent = os.path.dirname(cur)
@@ -205,8 +201,6 @@ def open_emulator_grpc_channel(
         try:
             return desc.get_grpc_channel()
         except NotImplementedError:
-            # Occurs if JWT security was selected by default but `tink` is not installed.
-            # Fall back to Token if `grpc.token` exists, otherwise unauthenticated Nothing.
             sec_mode = "token" if desc.get("grpc.token") else "nothing"
             return desc.get_grpc_channel([("emulator.security", sec_mode)])
 
@@ -233,6 +227,24 @@ class PerfProbeSession:
         self.apk_path = apk_path
         self._installed = False
 
+    def invalidate_install_state(self) -> None:
+        """Marks `perf_probe.apk` as unverified (e.g. after `snapshot load` or `adb uninstall`)."""
+        self._installed = False
+
+    def _snapshot_perf_probe_logcat_lines(self) -> List[str]:
+        """Returns current raw logcat lines containing `PerfProbeJson` without clearing `logd`."""
+        lc = self._adb(
+            ["logcat", "-d", "-s", f"{PERF_PROBE_LOG_TAG}:I"],
+            15.0,
+        )
+        if lc.returncode != 0 or not lc.stdout:
+            return []
+        return [
+            line
+            for line in lc.stdout.splitlines()
+            if PERF_PROBE_JSON_RE.search(line)
+        ]
+
     def ensure_installed_and_ready(self) -> None:
         """Installs `perf_probe.apk` if not yet installed in this session, unlocks the screen,
         and launches `PerfProbeActivity` in the foreground.
@@ -247,11 +259,9 @@ class PerfProbeSession:
                 f"{res.stderr.strip() or res.stdout.strip()}"
             )
 
-        # Ensure screen is awake and keyguard is dismissed so input events route to PerfProbeActivity
         self._adb(["shell", "input", "keyevent", "KEYCODE_WAKEUP"], 10.0)
         self._adb(["shell", "wm", "dismiss-keyguard"], 10.0)
 
-        self._adb(["logcat", "-c"], 10.0)
         start_res = self._adb(
             [
                 "shell",
@@ -264,10 +274,15 @@ class PerfProbeSession:
             ],
             30.0,
         )
-        if start_res.returncode != 0:
+        start_out = f"{start_res.stdout or ''}\n{start_res.stderr or ''}".strip()
+        if (
+            start_res.returncode != 0
+            or "Error:" in start_out
+            or "Status: timeout" in start_out
+        ):
+            self._installed = False
             raise RuntimeError(
-                f"Failed to launch {PERF_PROBE_ACTIVITY} on {self.serial}: "
-                f"{start_res.stderr.strip() or start_res.stdout.strip()}"
+                f"Failed to launch {PERF_PROBE_ACTIVITY} on {self.serial}: {start_out}"
             )
         self._installed = True
 
@@ -280,8 +295,10 @@ class PerfProbeSession:
     ) -> Dict[str, Any]:
         """Dispatches an intent scenario to `PerfProbeActivity` and awaits its `PerfProbeJson` output."""
         self.ensure_installed_and_ready()
-        if clear_logcat:
-            self._adb(["logcat", "-c"], 10.0)
+        baseline_lines = (
+            self._snapshot_perf_probe_logcat_lines() if clear_logcat else []
+        )
+        baseline_count = len(baseline_lines)
 
         cmd = [
             "shell",
@@ -301,26 +318,43 @@ class PerfProbeSession:
                 cmd.extend(["--es", str(k), str(v)])
 
         res = self._adb(cmd, 20.0)
-        if res.returncode != 0:
+        combined_out = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+        if (
+            "Error: Activity class" in combined_out
+            or "unable to resolve Intent" in combined_out
+        ):
+            self.invalidate_install_state()
+            self.ensure_installed_and_ready()
+            baseline_lines = (
+                self._snapshot_perf_probe_logcat_lines() if clear_logcat else []
+            )
+            baseline_count = len(baseline_lines)
+            res = self._adb(cmd, 20.0)
+            combined_out = f"{res.stdout or ''}\n{res.stderr or ''}".strip()
+
+        if res.returncode != 0 or "Error:" in combined_out:
             raise RuntimeError(
-                f"Failed to trigger scenario '{scenario}' on {self.serial}: "
-                f"{res.stderr.strip() or res.stdout.strip()}"
+                f"Failed to trigger scenario '{scenario}' on {self.serial}: {combined_out}"
             )
 
         def _poll_scenario_logcat() -> Optional[Dict[str, Any]]:
-            lc = self._adb(
-                ["logcat", "-d", "-s", f"{PERF_PROBE_LOG_TAG}:I"],
-                15.0,
-            )
-            if lc.returncode == 0 and lc.stdout:
-                records = parse_perf_probe_logcat_lines(lc.stdout)
-                for rec in reversed(records):
-                    if rec.get("scenario") == scenario:
-                        if rec.get("status") == "error":
-                            raise RuntimeError(
-                                f"PerfProbe scenario '{scenario}' failed in guest: {rec.get('error')}"
-                            )
-                        return rec
+            current_lines = self._snapshot_perf_probe_logcat_lines()
+            if not current_lines:
+                return None
+            if clear_logcat and len(current_lines) >= baseline_count:
+                candidate_lines = current_lines[baseline_count:]
+            else:
+                candidate_lines = current_lines
+            if not candidate_lines:
+                return None
+            records = parse_perf_probe_logcat_lines("\n".join(candidate_lines))
+            for rec in reversed(records):
+                if rec.get("scenario") == scenario:
+                    if rec.get("status") == "error":
+                        raise RuntimeError(
+                            f"PerfProbe scenario '{scenario}' failed in guest: {rec.get('error')}"
+                        )
+                    return rec
             return None
 
         outcome = poll_until(
@@ -462,12 +496,10 @@ class PerfProbeSession:
             )
             reader.start()
 
-            # Wait for initial baseline screenshot frame
             with cond:
                 cond.wait_for(lambda: frames_received[0] > 0, timeout=5.0)
 
             for i in range(max(1, samples)):
-                # Choose an X coordinate that yields a distinct target (R, G, B) in PerfProbeActivity
                 x_coord = 40 + ((i * 37) % 180)
                 y_coord = 400
                 target_r = max(16, min(240, x_coord & 0xFF))
@@ -500,7 +532,6 @@ class PerfProbeSession:
                     )
                 t1 = time.perf_counter()
 
-                # Lift touch finger
                 stub.sendTouch(
                     TouchEvent(
                         touches=[
@@ -533,8 +564,6 @@ class PerfProbeSession:
         k2a = [float(x) for x in (summary.get("touch_kernel_to_app_ms") or [])]
         a2f = [float(x) for x in (summary.get("touch_app_to_frame_ms") or [])]
 
-        # If headless display pipeline did not emit color changes via streamScreenshot,
-        # fall back to guest kernel->app + app->frame commit latency and note it.
         if not t2p_latencies_ms and (k2a or a2f):
             k2a_med = statistics.median(k2a) if k2a else 0.0
             a2f_med = statistics.median(a2f) if a2f else 0.0
@@ -601,7 +630,6 @@ class PerfProbeSession:
                     rem = target_next - time.perf_counter()
                     if rem > 0:
                         time.sleep(rem)
-                # Final finger lift
                 yield InputEvent(
                     touch_event=TouchEvent(
                         touches=[

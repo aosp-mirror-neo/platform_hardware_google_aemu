@@ -122,7 +122,6 @@ class VersionTest(unittest.TestCase):
             loaded = read_installed_version(release_dir)
             self.assertEqual(loaded, written)
 
-            # Modify working tree and verify dirty detection
             (repo_dir / "untracked.txt").write_text("dirty\n", encoding="utf-8")
             dirty_info = inspect_source_version(workspace_root)
             self.assertTrue(dirty_info["dirty"])
@@ -162,38 +161,32 @@ class VersionTest(unittest.TestCase):
             "dirty": False,
         }
 
-        # 1. Missing installed version -> needed
         needed, reason = compare_versions(None, clean_v1)
         self.assertTrue(needed)
         self.assertEqual(reason, "no previous version record found")
 
-        # 2. Clean identical commit -> NOT needed
         needed, reason = compare_versions(clean_v1, dict(clean_v1))
         self.assertFalse(needed)
         self.assertEqual(
             reason, "emu-dev-cli is already at commit 11111111 (feat: First commit)"
         )
 
-        # 3. Different commit -> needed
         needed, reason = compare_versions(clean_v1, clean_v2)
         self.assertTrue(needed)
         self.assertEqual(
             reason, "updating from 11111111 to aaaaaaaa (feat: Second commit)"
         )
 
-        # 4. Same commit, dirty source -> needed
         dirty_source = {**clean_v1, "dirty": True}
         needed, reason = compare_versions(clean_v1, dirty_source)
         self.assertTrue(needed)
         self.assertEqual(reason, "local changes detected in source directory")
 
-        # 5. Same commit, previously dirty install -> needed
         dirty_installed = {**clean_v1, "dirty": True}
         needed, reason = compare_versions(dirty_installed, clean_v1)
         self.assertTrue(needed)
         self.assertIn("uncommitted local changes", reason)
 
-        # 6. Unknown commit -> needed
         unknown = {"commit": UNKNOWN_COMMIT, "commit_short": UNKNOWN_COMMIT, "dirty": False}
         needed, _ = compare_versions(unknown, unknown)
         self.assertTrue(needed)
@@ -211,7 +204,6 @@ class VersionTest(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmpdir:
             release_dir = Path(tmpdir).resolve() / "release"
-            # Missing version.json
             out_missing = io.StringIO()
             with patch(
                 "install.installer.get_release_package_directory",
@@ -225,7 +217,6 @@ class VersionTest(unittest.TestCase):
             self.assertEqual(cm.exception.code, 0)
             self.assertIn("version unknown", out_missing.getvalue())
 
-            # Populate version.json
             write_installed_version(
                 release_dir,
                 source_version={

@@ -19,10 +19,12 @@ import io
 import json
 import os
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
 from commands import perf
+from core.process import ProcessResult
 from lib.perf_insights import (
     append_perf_history,
     diff_thread_cpu,
@@ -46,13 +48,23 @@ from lib.perf import (
 )
 from lib.perf_telemetry import (
     ProcSnapshot,
+    compute_guest_hypervisor_deltas,
+    compute_kvm_exit_deltas,
     compute_proc_telemetry,
-    normalize_thread_name,
+    find_emulator_pid,
     parse_perf_report_stdio,
     parse_perf_stat_output,
-    parse_proc_stat_line,
-    parse_proc_status,
+    query_perfetto_top_slices,
     take_proc_snapshot,
+)
+from lib.perf_telemetry_kvm import (
+    parse_guest_proc_interrupts,
+    parse_guest_proc_vmstat,
+)
+from lib.perf_telemetry_proc import (
+    cmdline_matches_port,
+    parse_proc_stat_line_ex,
+    parse_proc_status,
 )
 
 
@@ -60,16 +72,15 @@ class PerfTelemetryAndInsightsTest(unittest.TestCase):
     """Tests for src/lib/perf_telemetry.py, src/lib/perf_insights.py, and src/lib/perf/."""
 
     def test_parse_proc_stat_line_handles_spaces_and_parens_in_comm(self):
-        # Fields after comm: state(0) ppid(1) pgrp(2) session(3) tty(4) tpgid(5)
-        # flags(6) minflt(7) cminflt(8) majflt(9) cmajflt(10) utime(11) stime(12)
         stat_str = (
             "12345 (CPU 0/KVM (vcpu)) R 1 12345 12345 0 -1 4194560 "
             "100 0 0 0 450 150 0 0 20 0 12 0 987654 12345678 5000"
         )
-        comm, utime, stime = parse_proc_stat_line(stat_str)
+        comm, utime, stime, guest_time = parse_proc_stat_line_ex(stat_str)
         self.assertEqual(comm, "CPU 0/KVM (vcpu)")
         self.assertEqual(utime, 450)
         self.assertEqual(stime, 150)
+        self.assertEqual(guest_time, 0)
 
     def test_parse_proc_status_and_compute_telemetry(self):
         status_txt = (
@@ -97,7 +108,6 @@ class PerfTelemetryAndInsightsTest(unittest.TestCase):
             nonvoluntary_ctxt_switches=20,
             thread_ticks={"CPU 0/KVM": 800, "libuv-loop": 400, "qemu-main": 300},
         )
-        # 2 seconds elapsed at 100 Hz: +200 utime ticks (2.0s), +100 stime ticks (1.0s) => 150% total CPU
         s2 = ProcSnapshot(
             pid=100,
             timestamp=12.0,
@@ -215,12 +225,11 @@ class PerfTelemetryAndInsightsTest(unittest.TestCase):
         self.assertEqual(res_reg.verdict, "REGRESSION")
 
     def test_generate_diagnostic_insights_heuristics(self):
-        # Transport-bound + directional asymmetry + high CV
         tests = {
             "push_256MiB_tmpfs": {
                 "wall_mib_s_p50": 215.0,
                 "wall_mib_s_mean": 215.0,
-                "wall_mib_s_stdev": 30.0,  # CV > 10%
+                "wall_mib_s_stdev": 30.0,
                 "cpu_ms_per_mib": 3.45,
                 "top_threads_cpu_pct": {"libuv-loop": 42.0, "CPU 0/KVM": 35.0},
             },
@@ -251,7 +260,6 @@ class PerfTelemetryAndInsightsTest(unittest.TestCase):
 
     def test_load_any_format_and_compare_reports(self):
         with tempfile.TemporaryDirectory() as tmp:
-            # Test loading multi-target summary format (like /tmp/qemu_now_vs_next_base_bench.json)
             multi_path = os.path.join(tmp, "multi.json")
             multi_data = {
                 "summary": {
@@ -391,15 +399,6 @@ class PerfTelemetryAndInsightsTest(unittest.TestCase):
             self.assertEqual(tmpl["cores"], 4)
 
     def test_guest_interrupts_vmstat_and_kvm_deltas(self):
-        from lib.perf_telemetry import (
-            compute_guest_hypervisor_deltas,
-            compute_kvm_exit_deltas,
-            parse_guest_proc_interrupts,
-            parse_guest_proc_vmstat,
-            parse_proc_stat_line_ex,
-        )
-
-        # Field 0 of rest is state ('R'), 11 is utime (500), 12 is stime (200), 40 is guest_time (350)
         rest_fields = [str(i) for i in range(45)]
         rest_fields[0] = "R"
         rest_fields[11] = "500"
@@ -651,7 +650,6 @@ TLB:        250        150        100         50   TLB shootdowns
         )
 
     def test_parity_badge_winsorization_and_submetric_summary(self):
-        # 1. Tight CV (<5%) and <3% delta => PARITY badge
         b_parity = {
             "n": 4,
             "duration_ms_p50": 5.90,
@@ -670,7 +668,6 @@ TLB:        250        150        100         50   TLB shootdowns
         self.assertEqual(sig_p.verdict, "NOISE")
         self.assertEqual(sig_p.badge, "🔵 PARITY")
 
-        # 2. Single cold outlier sample in baseline with strict sample separation => GAIN
         b_outlier = {
             "n": 3,
             "duration_ms_p50": 3827.05,
@@ -699,7 +696,6 @@ TLB:        250        150        100         50   TLB shootdowns
         self.assertEqual(sig_w.verdict, "GAIN")
         self.assertEqual(sig_w.badge, "🟢 GAIN")
 
-        # 3. summarize_samples populates <base>_mean and <base>_stdev for _p50 keys
         s_out = summarize_samples(
             [
                 {"duration_ms": 10.0, "kernel_to_app_ms_p50": 1.40},
@@ -723,7 +719,6 @@ TLB:        250        150        100         50   TLB shootdowns
             with open(tok_file, "rb") as f:
                 self.assertEqual(f.read(), b"")
 
-            # Valid >=12 byte token should be preserved
             with open(tok_file, "wb") as f:
                 f.write(b"0123456789abcdef\n")
             with patch("os.path.expanduser", return_value=tok_file):
@@ -734,7 +729,6 @@ TLB:        250        150        100         50   TLB shootdowns
     def test_order_statistic_dominance_subframe_parity_and_weekly_report(self):
         from lib.perf import render_weekly_qualification_report
 
-        # 1. Sub-frame VSYNC latency jitter (< 1.0 ms p50 delta and < 0.5 ms mean delta with p > 0.05) -> PARITY (not NOISE)
         b_key = {
             "n": 5,
             "duration_ms_p50": 10.486,
@@ -766,7 +760,6 @@ TLB:        250        150        100         50   TLB shootdowns
         )
         self.assertEqual(sig_key.badge, "🔵 PARITY")
 
-        # 2. Order-statistic dominance: candidate beats baseline at every quantile (e.g. snapshot_load) -> GAIN
         b_snap = {
             "n": 3,
             "duration_ms_p50": 1468.37,
@@ -795,7 +788,6 @@ TLB:        250        150        100         50   TLB shootdowns
         self.assertEqual(sig_snap.verdict, "GAIN")
         self.assertEqual(sig_snap.badge, "🟢 GAIN")
 
-        # 3. Weekly report rendering covers all required sections and workloads
         comp = compare_perf_reports(
             {
                 "label": "stable-37.2.12",
@@ -937,7 +929,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         )
         self.assertEqual(adb.getprop("sys.boot_completed"), "1")
 
-        # Verify Unicode path handling across push/pull/shell
         unicode_path = "/tmp/测试_🚀_é.bin"
         adb.push(unicode_path, "/data/local/tmp/测试_🚀_é.bin")
         adb.pull("/data/local/tmp/测试_🚀_é.bin", unicode_path)
@@ -1003,13 +994,11 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         adb = AdbDevice("emulator-5554", process_runner=FakeProcessRunner())
         ctx = WorkloadContext(adb=adb, emu_pid=None, iterations=3, warmup=1)
 
-        # Low CV (< 0.08) after 3 measured iterations -> stops at target_iters=3 without running max_extra=2
         low_cv_strategy = _DummyWorkload([500.0, 500.0, 502.0, 501.0, 500.0, 500.0])
         res_early = low_cv_strategy.execute("dummy", ctx)
         self.assertEqual(res_early["n"], 3)
         self.assertTrue(low_cv_strategy.cleaned)
 
-        # High CV (> 0.08) on first 3 iterations -> runs up to max_extra=2 extra iterations (total n=5)
         high_cv_strategy = _DummyWorkload([100.0, 400.0, 900.0, 900.0, 900.0])
         ctx_noisy = WorkloadContext(adb=adb, emu_pid=None, iterations=3, warmup=0)
         res_full = high_cv_strategy.execute("dummy", ctx_noisy)
@@ -1037,7 +1026,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         )
         adb = AdbDevice("emulator-5554", process_runner=runner)
 
-        # 1. AdbTransferWorkloadStrategy (push_64MiB_tmpfs)
         transfer_strategy = AdbTransferWorkloadStrategy()
         ctx = WorkloadContext(adb=adb, emu_pid=None, iterations=2, warmup=1)
         t_res = transfer_strategy.execute("push_64MiB_tmpfs", ctx)
@@ -1045,7 +1033,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self.assertIn("wall_mib_s_p50", t_res)
         self.assertAlmostEqual(t_res["adb_mb_s_p50"], 64.0)
 
-        # 2. IdleWorkloadStrategy
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "shell", "cat /proc/loadavg"],
             ProcessResult(
@@ -1060,7 +1047,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self.assertEqual(idle_res["n"], 1)
         self.assertAlmostEqual(idle_res["guest_loadavg_1m"], 0.25)
 
-        # 3. DisplayWorkloadStrategy
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "shell", "dumpsys", "gfxinfo"],
             ProcessResult(
@@ -1084,7 +1070,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self.assertAlmostEqual(disp_res["frame_p50_ms"], 8.0)
         self.assertAlmostEqual(disp_res["frame_p90_ms"], 14.0)
 
-        # 4. ColdBootWorkloadStrategy
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "shell", "getprop", "ro.boottime.init"],
             ProcessResult(args=(), returncode=0, stdout="1200000000\n", stderr=""),
@@ -1103,7 +1088,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self.assertEqual(boot_res["ro_boottime_init_ns"], 1200000000)
         self.assertEqual(boot_res["ro_boottime_zygote_ns"], 2400000000)
 
-        # 5. ProbeWorkloadStrategy
         class _FakeProbe:
             def ensure_installed_and_ready(self):
                 pass
@@ -1164,7 +1148,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self.assertIn("idle_steady_state", rep["tests"])
         self.assertEqual(rep["tests"]["cold_boot"]["duration_ms_p50"], 9100.0)
 
-        # Verify ManagedBenchmarkConfig validation rejects missing emulator binary
         bad_target = ResolvedPerfTarget(
             spec="bad", kind="emulator_dir", label="bad"
         )
@@ -1225,7 +1208,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         adb = AdbDevice("emulator-5554", process_runner=runner)
         ctx = WorkloadContext(adb=adb, emu_pid=None, iterations=1, warmup=0)
 
-        # Directory push and pull workloads
         dir_push = AdbTransferWorkloadStrategy().execute("push_2x1MiB_dir", ctx)
         self.assertEqual(dir_push["n"], 1)
         dir_pull = AdbTransferWorkloadStrategy().execute("pull_2x1MiB_dir", ctx)
@@ -1234,7 +1216,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             AdbTransferWorkloadStrategy().execute("invalid_adb_workload", ctx)
 
-        # Verify all 6 INTENT_SCENARIO_SPECS extract expected metric keys
         sample_record = {
             "write_mib_s": 512.0,
             "read_mib_s": 1024.0,
@@ -1304,7 +1285,6 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
             live_rep["tests"]["always_fails"]["error"],
         )
 
-        # Test ManagedEmulatorBenchmarkSession across 2 boots with clean_avd=True
         with tempfile.TemporaryDirectory() as tmp:
             emu_bin = os.path.join(tmp, "emulator")
             with open(emu_bin, "w", encoding="utf-8") as f:
@@ -1418,12 +1398,17 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
         self,
     ):
         """Verifies `find_emulator_pid(serial)` never returns an unrelated highest-PID `qemu-system`."""
-        from lib.perf_telemetry import find_emulator_pid
+        from lib import perf_telemetry
+        from lib.perf_telemetry import (
+            _find_emulator_pid_via_ps,
+            _find_emulator_pid_via_psutil,
+            find_emulator_pid,
+        )
+        from lib.perf_telemetry_proc import find_emulator_pid_in_procfs
         from lib.perf.session import _cleanup_stale_netsim
         from core.process import FakeProcessRunner
 
         with tempfile.TemporaryDirectory() as fake_proc:
-            # PID 99999 is a developer's emulator on port 5554 (with Unicode AVD name)
             dev_dir = os.path.join(fake_proc, "99999")
             os.makedirs(dev_dir)
             with open(os.path.join(dev_dir, "cmdline"), "wb") as f:
@@ -1432,18 +1417,284 @@ class PerfStrategiesAndSessionsTest(unittest.TestCase):
                         "utf-8"
                     )
                 )
-            # Searching for emulator-5560 must return None, NEVER 99999
             self.assertIsNone(find_emulator_pid("emulator-5560", proc_root=fake_proc))
+            self.assertIsNone(find_emulator_pid("emulator-", proc_root=fake_proc))
+            self.assertIsNone(find_emulator_pid_in_procfs("", fake_proc))
             self.assertEqual(find_emulator_pid("emulator-5554", proc_root=fake_proc), 99999)
             self.assertEqual(find_emulator_pid(None, proc_root=fake_proc), 99999)
+
+        with patch.object(perf_telemetry, "psutil", object()):
+            self.assertEqual(_find_emulator_pid_via_psutil(""), (True, None))
+        with patch.object(perf_telemetry, "SubprocessRunner") as runner_cls:
+            self.assertIsNone(_find_emulator_pid_via_ps(""))
+            runner_cls.assert_not_called()
 
         fake_runner = FakeProcessRunner()
         _cleanup_stale_netsim(force=True, process_runner=fake_runner)
         self.assertEqual(fake_runner.calls, [])
 
+    def test_boot_suite_stage_breakdown_and_warm_disk_reboot(self):
+        """Verifies `--suite boot` resolves both `cold_boot` and `cold_boot_warm_disk`,
+        computes additive 4-stage boot breakdowns + `pms_scan_ms`, and compares all stage rows.
+        """
+        from core.process import FakeProcessRunner, ProcessResult
+        from lib.perf import (
+            AdbDevice,
+            BenchmarkPlan,
+            ColdBootWorkloadStrategy,
+            EmulatorLaunchConfig,
+            ManagedBenchmarkConfig,
+            ManagedEmulatorBenchmarkSession,
+            ResolvedPerfTarget,
+            WorkloadContext,
+            compare_perf_reports,
+            resolve_suites,
+        )
+
+        suites, workloads = resolve_suites("boot")
+        self.assertEqual(suites, ["boot"])
+        self.assertEqual(workloads, ["cold_boot", "cold_boot_warm_disk"])
+
+        runner = FakeProcessRunner(
+            default_result=ProcessResult(
+                args=(), returncode=0, stdout="1\n", stderr=""
+            )
+        )
+        runner.register_prefix(
+            ["adb", "-s", "emulator-5560", "shell", "getprop", "ro.boottime.init"],
+            ProcessResult(args=(), returncode=0, stdout="3200000000\n", stderr=""),
+        )
+        runner.register_prefix(
+            ["adb", "-s", "emulator-5560", "shell", "getprop", "ro.boottime.zygote"],
+            ProcessResult(args=(), returncode=0, stdout="8500000000\n", stderr=""),
+        )
+        runner.register_prefix(
+            [
+                "adb",
+                "-s",
+                "emulator-5560",
+                "shell",
+                "logcat -b events -d 2>/dev/null || true",
+            ],
+            ProcessResult(
+                args=(),
+                returncode=0,
+                stdout=(
+                    "11-11 18:00:10.000  500  500 I boot_progress_pms_start: 14000\n"
+                    "11-11 18:00:13.450  500  500 I boot_progress_pms_ready: 17450\n"
+                ),
+                stderr="",
+            ),
+        )
+        runner.register_prefix(
+            [
+                "adb",
+                "-s",
+                "emulator-5560",
+                "shell",
+                "cat /proc/cpuinfo 2>/dev/null || true",
+            ],
+            ProcessResult(
+                args=(),
+                returncode=0,
+                stdout=(
+                    "model name : Intel(R) Xeon(R)\n"
+                    "flags : fpu sse4_2 avx avx2 bmi1 bmi2 fma aes\n"
+                ),
+                stderr="",
+            ),
+        )
+
+        adb = AdbDevice("emulator-5560", process_runner=runner)
+        ctx = WorkloadContext(
+            adb=adb,
+            emu_pid=None,
+            boot_metrics={
+                "n": 1,
+                "duration_ms_p50": 85000.0,
+                "duration_ms_mean": 85000.0,
+                "host_wall_boot_ms": 85000.0,
+                "guest_uptime_ms": 72000.0,
+                "samples": [{"duration_ms": 85000.0, "host_wall_boot_ms": 85000.0}],
+            },
+        )
+        res = ColdBootWorkloadStrategy().execute("cold_boot", ctx)
+        self.assertAlmostEqual(res["host_pre_kernel_ms_p50"], 13000.0)
+        self.assertAlmostEqual(res["kernel_to_init_ms_p50"], 3200.0)
+        self.assertAlmostEqual(res["init_to_zygote_ms_p50"], 5300.0)
+        self.assertAlmostEqual(res["zygote_to_complete_ms_p50"], 63500.0)
+        self.assertAlmostEqual(
+            res["host_pre_kernel_ms_p50"]
+            + res["kernel_to_init_ms_p50"]
+            + res["init_to_zygote_ms_p50"]
+            + res["zygote_to_complete_ms_p50"],
+            85000.0,
+        )
+        self.assertAlmostEqual(res["pms_scan_ms_p50"], 3450.0)
+        self.assertIn("avx2", res["guest_cpu_info"]["key_flags"])
+
+        comp = compare_perf_reports(
+            {"label": "base", "tests": {"cold_boot": res}},
+            {"label": "cand", "tests": {"cold_boot": res}},
+        )
+        comp_rows = [r["workload"] for r in comp["comparisons"]]
+        self.assertEqual(
+            comp_rows,
+            [
+                "cold_boot",
+                "cold_boot_host_pre_kernel",
+                "cold_boot_kernel_to_init",
+                "cold_boot_init_to_zygote",
+                "cold_boot_zygote_to_complete",
+                "cold_boot_pms_scan",
+            ],
+        )
+
+    def test_query_perfetto_top_slices_ignores_temp_file_cleanup_oserror(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace_path = os.path.join(tmp, "trace.pftrace")
+            with open(trace_path, "wb") as fh:
+                fh.write(b"fake-trace")
+            fake_out = "name,cnt,total_ms,avg_us\nChoreographer#doFrame,10,12.5,1250.0\n"
+            fake_res = ProcessResult(args=(), returncode=0, stdout=fake_out, stderr="")
+            with patch(
+                "lib.perf_telemetry.shutil.which",
+                return_value="/usr/bin/trace_processor",
+            ), patch(
+                "lib.perf_telemetry.SubprocessRunner.run", return_value=fake_res
+            ), patch(
+                "lib.perf_telemetry.os.remove", side_effect=OSError("busy")
+            ) as mock_remove:
+                slices = query_perfetto_top_slices(trace_path)
+            mock_remove.assert_called_once()
+            q_path = mock_remove.call_args[0][0]
+            if os.path.exists(q_path):
+                os.unlink(q_path)
+            self.assertEqual(len(slices), 1)
+            self.assertEqual(slices[0]["name"], "Choreographer#doFrame")
+            self.assertEqual(slices[0]["count"], 10)
+
+    def test_stop_linux_perf_kills_child_and_reaps_pipe_on_timeout(self):
+        import subprocess
+        from unittest.mock import MagicMock
+        from lib.perf_telemetry import WorkloadProfilerSession
+
+        with tempfile.NamedTemporaryFile(delete=False) as tf:
+            perf_data = tf.name
+        session = WorkloadProfilerSession(pid=1234, profiles=["perf-record"])
+        proc = MagicMock()
+        proc.communicate.side_effect = [
+            subprocess.TimeoutExpired(cmd=["perf"], timeout=10.0),
+            (None, ""),
+        ]
+        session._perf_proc = proc
+        session._perf_mode = "record"
+        session._perf_data_file = perf_data
+
+        session._stop_linux_perf()
+
+        proc.kill.assert_called_once()
+        self.assertEqual(proc.communicate.call_count, 2)
+        self.assertFalse(os.path.exists(perf_data))
+
+    def test_cmdline_matches_port_respects_digit_boundaries(self):
+        self.assertTrue(cmdline_matches_port("qemu-system-x86_64 -port 5554", "5554"))
+        self.assertTrue(
+            cmdline_matches_port("qemu-system-x86_64 -ports 5554,5555", "5554")
+        )
+        self.assertTrue(cmdline_matches_port("qemu-system-x86_64 tcp:5554", "5554"))
+        self.assertTrue(
+            cmdline_matches_port("qemu-system-x86_64 host_port=5554", "5554")
+        )
+        self.assertTrue(
+            cmdline_matches_port("qemu-system-x86_64 host_port=5555", "5554")
+        )
+        self.assertFalse(
+            cmdline_matches_port(
+                "qemu-system-x86_64 -netdev user,hostfwd=tcp::5555-:5555", ""
+            )
+        )
+        self.assertFalse(cmdline_matches_port("qemu-system-x86_64 -port 55540", "5554"))
+        self.assertFalse(
+            cmdline_matches_port("qemu-system-x86_64 -ports 55540,55541", "5554")
+        )
+        self.assertFalse(cmdline_matches_port("qemu-system-x86_64 tcp:55541", "5554"))
+        self.assertFalse(
+            cmdline_matches_port("qemu-system-x86_64 host_port=55540", "5554")
+        )
+        self.assertFalse(
+            cmdline_matches_port("qemu-system-x86_64 host_port=55550", "5554")
+        )
+
+    def test_find_emulator_pid_ps_fallback_uses_port_boundaries(self):
+        ps_out = (
+            "  1001 /sdk/qemu-system-x86_64 -port 55540\n"
+            "  1002 /sdk/qemu-system-x86_64 host_port=5555\n"
+        )
+        fake_res = ProcessResult(args=(), returncode=0, stdout=ps_out, stderr="")
+        with patch("lib.perf_telemetry.psutil", None), patch(
+            "lib.perf_telemetry.SubprocessRunner.run", return_value=fake_res
+        ) as mock_run:
+            self.assertEqual(
+                find_emulator_pid("emulator-5554", proc_root="/nonexistent_proc"),
+                1002,
+            )
+            self.assertIsNone(
+                find_emulator_pid("emulator-5556", proc_root="/nonexistent_proc")
+            )
+            self.assertEqual(
+                find_emulator_pid(None, proc_root="/nonexistent_proc"),
+                1002,
+            )
+        self.assertEqual(mock_run.call_args_list[0].args[0], ["ps", "-ww", "-eo", "pid=,args="])
+
+        fail_res = ProcessResult(args=(), returncode=1, stdout="", stderr="err")
+        with patch("lib.perf_telemetry.psutil", None), patch(
+            "lib.perf_telemetry.SubprocessRunner.run", return_value=fail_res
+        ):
+            self.assertIsNone(
+                find_emulator_pid("emulator-5554", proc_root="/nonexistent_proc")
+            )
+        with patch("lib.perf_telemetry.psutil", None), patch(
+            "lib.perf_telemetry.SubprocessRunner.run", side_effect=OSError("no ps")
+        ):
+            self.assertIsNone(
+                find_emulator_pid("emulator-5554", proc_root="/nonexistent_proc")
+            )
+
+    def test_workload_profiler_session_linux_perf_discards_stdout(self):
+        import subprocess
+        from lib.perf_telemetry import WorkloadProfilerSession
+
+        session = WorkloadProfilerSession(pid=1234, profiles=["perf-stat"])
+        with patch("lib.perf_telemetry.shutil.which", return_value="/usr/bin/perf"), patch(
+            "lib.perf_telemetry.subprocess.Popen"
+        ) as mock_popen:
+            session._start_linux_perf()
+        mock_popen.assert_called_once()
+        self.assertEqual(mock_popen.call_args.kwargs["stdout"], subprocess.DEVNULL)
+
+    def test_find_emulator_pid_psutil_miss_does_not_fall_through_to_ps(self):
+        info = {"pid": 2001, "name": "qemu-system-x86_64", "cmdline": ["-port", "55540"]}
+        fake_proc = types.SimpleNamespace(info=info)
+        fake_psutil = types.SimpleNamespace(
+            Error=RuntimeError, process_iter=lambda _: [fake_proc]
+        )
+        real_isdir = os.path.isdir
+
+        def _scoped_isdir(path: str) -> bool:
+            return False if path == "/proc" else real_isdir(path)
+
+        with patch("lib.perf_telemetry.psutil", fake_psutil), patch(
+            "lib.perf_telemetry.find_emulator_pid_in_procfs", return_value=None
+        ), patch("lib.perf_telemetry.os.path.isdir", side_effect=_scoped_isdir), patch(
+            "lib.perf_telemetry.SubprocessRunner"
+        ) as mock_runner:
+            self.assertIsNone(find_emulator_pid("emulator-5554", proc_root="/proc"))
+        mock_runner.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()
-
 
 

@@ -1,0 +1,72 @@
+# Local-Only Address Gerrit Review Comments Workflow (YAML)
+# Fetches Gerrit review comments into a local dossier, applies fixes, runs tests,
+# and amends the local commit while preserving Change-Id, without staging replies
+# or mutating Gerrit remotely.
+
+name: address-review-local
+description: Fetch Gerrit review comments locally, apply fixes, run tests, and amend commit without mutating Gerrit remotely.
+
+args:
+  - name: cl
+    required: false
+    default: "HEAD"
+    help: "Gerrit CL number, Change-Id, URL, or HEAD (default: HEAD)"
+  - name: all-open
+    required: false
+    default: "false"
+    help: "Batch-process all open CLs owned by self with unresolved comments (true/false)"
+  - name: repo
+    required: false
+    default: "."
+    help: "Local Git workspace root (default: .)"
+  - name: test-cmd
+    required: false
+    default: ""
+    help: "Optional verification command to run in Step 0 before amending (e.g. bazel test ... or mise fasttest)"
+  - name: checkout
+    required: false
+    default: "true"
+    help: "Automatically fetch/checkout the target CL revision (default: true)"
+
+init:
+  queue-file: "{cache-dir}/queue_{state_id}.json"
+  dossier-file: "{cache-dir}/dossier_{state_id}.md"
+  primary-repo:
+    cmd: "python3 {workflow_dir}/../address_review/prepare_review_batch.py --cl \"{cl}\" --all-open \"{all-open}\" --queue-file \"{queue-file}\" --dossier-file \"{dossier-file}\" --workspace-root \"{repo}\" --checkout \"{checkout}\" --local-only true"
+
+steps:
+  - step: 0
+    title: Address Review Comments and Run Tests (Local-Only)
+    prompt: |
+      Read the Gerrit review dossier at `{dossier-file}` (and queue state at `{queue-file}`).
+      Target repository: `{primary-repo}` (Review Round Iteration: `{iteration}`).
+
+      For EVERY unresolved comment thread listed in `{dossier-file}`:
+      1. Inspect the referenced file and line numbers in `{primary-repo}` and implement the requested code or test changes locally.
+      2. Do NOT run `--stage-only` or mutate Gerrit remotely; reply drafts can be posted manually in the Gerrit web UI after review.
+      3. Run the relevant unit tests for the modified components inside `{primary-repo}` to verify your changes locally before advancing.
+    verifier_cmd: "python3 {workflow_dir}/../address_review/verify_fixes.py --queue-file \"{queue-file}\" --test-cmd \"{test-cmd}\" --local-only true"
+    error_prompt: |
+      Review fix verification failed (attempt {retries} of {max_retries}):
+      {verifier_error}
+
+      Ensure `{test-cmd}` passes inside `{primary-repo}` and retry.
+    stuck_prompt: |
+      Review fix verification failed after {max_retries} attempts:
+      {verifier_error}
+    stuck_reason: "Review fix verification failed after {retries} attempts: {verifier_error}"
+    max_retries: 4
+
+  - step: 1
+    title: Amend Commit Message & Preserve Change-Id
+    workflow: amend-commit
+    args:
+      repo: "{primary-repo}"
+
+  - step: 2
+    title: Completion
+    prompt: |
+      All Gerrit review comments have been addressed locally, verified, and amended into HEAD while preserving Change-Id.
+      When ready, inspect `git diff`, run your own manual `repo upload` / reply review in the Gerrit web UI, or resume later with:
+      `emu-dev-cli gerrit resume {cl} --state={state_id}`
+    verifier_cmd: null

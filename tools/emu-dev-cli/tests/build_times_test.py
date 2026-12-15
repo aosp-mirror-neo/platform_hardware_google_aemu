@@ -509,13 +509,11 @@ class BuildTimesAnalyzerTest(unittest.TestCase):
         )
 
     def test_review_feedback_edge_cases(self):
-        # 1. Suffix stripping terminates after first matched suffix
         self.assertEqual(
             resolve_stage_metadata("logs/bazel/schema.json.profile.gz")[0],
             "schema.json",
         )
 
-        # 2. Duplicate stage aliases (command.profile.gz and release.profile.gz) are deduplicated
         class AliasClient:
             def list_artifacts(self, build_id, target):
                 return [
@@ -532,7 +530,6 @@ class BuildTimesAnalyzerTest(unittest.TestCase):
             ["clang_tidy", "release"],
         )
 
-        # 3. Single-stage markdown section numbering is strictly sequential (1..6, no jump from 3 to 5)
         single_stage_metrics = BuildProfileMetrics(
             build_id="100",
             target="emulator_linux_x64",
@@ -557,7 +554,6 @@ class BuildTimesAnalyzerTest(unittest.TestCase):
             self.assertIn(f"### {idx}. ", single_md)
         self.assertNotIn("### 7. ", single_md)
 
-        # 4. Baseline build is never marked as regressed in annotate_regressions
         b_base = BuildProfileMetrics(
             build_id="200",
             target="emulator_linux_x64",
@@ -585,7 +581,6 @@ class BuildTimesAnalyzerTest(unittest.TestCase):
         self.assertFalse(chosen_base.is_regressed)
         self.assertNotIn(chosen_base, reg_list)
 
-        # 5. Critical path comparisons key by (stage_id, name) and ignore negative deltas (speedups)
         cp_base = BuildProfileMetrics(
             build_id="300",
             target="emulator_linux_x64",
@@ -604,11 +599,8 @@ class BuildTimesAnalyzerTest(unittest.TestCase):
             bazel_wall_sec=350.0,
             critical_path_sec=220.0,
             critical_path_items=[
-                # Speedup in release (95s vs 100s -> -5s delta, should NOT be in cp_regressions)
                 CriticalPathItem("action 'Link lib'", 95.0, 43.0, stage_id="release"),
-                # Slowdown in unit_tests (45s vs 20s -> +25s delta, matched against unit_tests stage)
                 CriticalPathItem("action 'Link lib'", 45.0, 20.0, stage_id="unit_tests"),
-                # Speedup (50s vs 90s -> -40s delta, should NOT be in cp_regressions)
                 CriticalPathItem("action 'Fast in regressed'", 50.0, 22.0, stage_id="release"),
             ],
             profile_available=True,

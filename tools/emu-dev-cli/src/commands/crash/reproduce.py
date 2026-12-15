@@ -130,7 +130,6 @@ def extract_reproduce_plan(
     else:
         build_target = "emulator_linux_x64"
 
-    # Extract command-line flags from productdata breadcrumbs
     extracted_flags: List[str] = []
     productdata = proto.get("productdata", [])
     for item in productdata:
@@ -357,7 +356,7 @@ class CrashReproduceCommand(Command[argparse.Namespace, dict[str, Any]]):
                 )
             finally:
                 if emu_proc.poll() is None:
-                    if is_posix:
+                    if hasattr(os, "getpgid") and hasattr(os, "killpg"):
                         try:
                             pgid = os.getpgid(emu_proc.pid)
                             os.killpg(pgid, signal.SIGTERM)

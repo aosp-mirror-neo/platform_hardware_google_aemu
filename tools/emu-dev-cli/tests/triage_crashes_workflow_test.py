@@ -83,13 +83,13 @@ class TriageCrashesWorkflowTest(unittest.TestCase):
                 "stable_signature": "sig_already_in_buganizer",
                 "occurrences": 5,
                 "latest_report_id": "aaaa000011112222",
-                "versions": "37.1.3-16373346",  # string format test with b/ bug id
+                "versions": "37.1.3-16373346",
             },
             {
                 "stable_signature": "sig_with_int_version",
                 "occurrences": 3,
                 "latest_report_id": "dddd000011112222",
-                "versions": 37,  # non-iterable integer version
+                "versions": 37,
             },
             {
                 "stable_signature": "FailWithoutStackTrace-7a37e8e9",
@@ -242,13 +242,11 @@ class TriageCrashesWorkflowTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            # 1. Unlinked -> returns ok=False
             mock_search_anno.return_value = {}
             ok, msg, _ = verify_triage_batch.verify_queue(q_path, d_path)
             self.assertFalse(ok)
             self.assertIn("sig_1", msg)
 
-            # 2. Linked -> returns ok=True and appends verified section to dossier
             mock_search_anno.return_value = {
                 "sig_1": [
                     {

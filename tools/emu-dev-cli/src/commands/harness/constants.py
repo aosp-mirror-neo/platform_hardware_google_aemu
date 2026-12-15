@@ -17,6 +17,11 @@
 from enum import Enum
 import re
 
+from core.git_argv import (
+    UPLOAD_LONG_VALUE_FLAGS,
+    UPLOAD_SHORT_VALUES,
+)
+
 
 class HookEvent(str, Enum):
     """Supported Jetski lifecycle hook events."""
@@ -54,18 +59,13 @@ class LedgerEventKind(str, Enum):
     STOP_CONTINUED = "stop_continued"
 
 
-PLUGIN_DIR_NAME: str = "aemu-harness"
 SIDE_CAR_DIR_NAME: str = "aemu_harness_ui"
 DEFAULT_LS_ADDRESS: str = "localhost:5387"
 
-# Maximum number of automatic Stop-hook continuations for an active workflow
-# before yielding control back to the user to prevent infinite loops.
 MAX_STOP_CONTINUATIONS: int = 3
 
-# Maximum number of recent hook events retained per conversation ledger.
 MAX_LEDGER_EVENTS: int = 50
 
-# Jetski tool name sets shared across guardrails and terminal title hooks.
 SHELL_COMMAND_TOOL_NAMES: frozenset[str] = frozenset({
     "run_command",
     "run_shell_command",
@@ -79,9 +79,6 @@ FILE_EDIT_TOOL_NAMES: frozenset[str] = frozenset({
     "write_to_file",
 })
 
-# Regex patterns for command inspection in PreToolUse / PostToolUse
-GIT_COMMIT_AMEND_PATTERN: re.Pattern[str] = re.compile(r"(?:^|\s)--amend\b")
-GIT_COMMIT_NO_EDIT_PATTERN: re.Pattern[str] = re.compile(r"(?:^|\s)--no-edit\b")
 GIT_COMMIT_MSG_FLAG_PATTERN: re.Pattern[str] = re.compile(
     r"(?:^|\s)-m\s+(?:\$'((?:[^'\\]|\\.)*)'|\"((?:[^\"\\]|\\.)*)\"|'([^']*)'|(\S+))"
 )
@@ -111,9 +108,6 @@ _EMU_CLI_CMD_RE: str = (
     rf"{_cli_exe_re(_EMU_CLI_NAME_RE, _BATCH_OR_EXE_EXT_RE)}"
 )
 
-GIT_COMMIT_FILE_FLAG_PATTERN: re.Pattern[str] = re.compile(
-    rf"(?:^|\s)(?:-F|--file)(?:=|\s+){_QUOTED_ARG_RE}"
-)
 HELP_FLAG_PATTERN: re.Pattern[str] = re.compile(r"(?:^|\s)(?:-h|--help)\b")
 REPO_UPLOAD_BRANCH_FLAG_PATTERN: re.Pattern[str] = re.compile(
     rf"(?:^|\s)--br(?:anch)?(?:=|\s+){_QUOTED_ARG_RE}"
@@ -123,15 +117,28 @@ REPO_UPLOAD_TAIL_PATTERN: re.Pattern[str] = re.compile(
 )
 MAX_REPO_SUBPROJECT_SCAN_DEPTH: int = 3
 
-GERRIT_UNSAFE_CMD_PATTERN: re.Pattern[str] = re.compile(
-    r"\bgerrit\s+(?:vote|messages\s+post)\b"
-)
-GERRIT_COMMENTS_PUBLISH_PATTERN: re.Pattern[str] = re.compile(
-    r"\bgerrit\s+comments\s+publish\b"
-)
-GOB_CURL_REVIEW_POST_PATTERN: re.Pattern[str] = re.compile(
-    r"\bgob-curl\b.*\/revisions\/[^\/\s]+\/review\b"
-)
+# Single-value (`nargs=1`) option tokens accepted by `repo upload`, derived
+# directly from the canonical Layer-1 `core.git_argv` facade definitions.
+REPO_UPLOAD_VALUE_FLAGS: frozenset[str] = (
+    frozenset(UPLOAD_LONG_VALUE_FLAGS) |
+    frozenset(f"-{flag}" for flag in UPLOAD_SHORT_VALUES))
+
+# Canonical error codes raised by `upload_range_resolver` / `upload_repo_ranges`.
+ERR_UPLOAD_PROHIBITED_PLUMBING: str = "UPLOAD_PROHIBITED_PLUMBING"
+ERR_UPLOAD_UNSAFE_CONFIG: str = "UPLOAD_UNSAFE_CONFIG"
+ERR_UPLOAD_PROHIBITED_PUSH_MODE: str = "UPLOAD_PROHIBITED_PUSH_MODE"
+ERR_UPLOAD_INVALID_REFSPEC: str = "UPLOAD_INVALID_REFSPEC"
+ERR_UPLOAD_DISALLOWED_PUSH_OPTION: str = "UPLOAD_DISALLOWED_PUSH_OPTION"
+ERR_UPLOAD_INVALID_GIT_DIR: str = "UPLOAD_INVALID_GIT_DIR"
+ERR_UPLOAD_UNKNOWN_REPO_FLAG: str = "UPLOAD_UNKNOWN_REPO_FLAG"
+ERR_UPLOAD_UNSUPPORTED_SUBCOMMAND: str = "UPLOAD_UNSUPPORTED_SUBCOMMAND"
+ERR_UPLOAD_REPO_PROJECT_NOT_FOUND: str = "UPLOAD_REPO_PROJECT_NOT_FOUND"
+ERR_UPLOAD_REPO_MANIFEST_EMPTY: str = "UPLOAD_REPO_MANIFEST_EMPTY"
+ERR_UPLOAD_REPO_BRANCH_NOT_FOUND: str = "UPLOAD_REPO_BRANCH_NOT_FOUND"
+ERR_UPLOAD_INVALID_SUBMANIFEST: str = "UPLOAD_INVALID_SUBMANIFEST"
+ERR_UPLOAD_REMOTE_TARGET_UNRESOLVED: str = "UPLOAD_REMOTE_TARGET_UNRESOLVED"
+ERR_UPLOAD_SELF_REMOTE: str = "UPLOAD_SELF_REMOTE"
+
 _MISE_UPLOAD_CMD_RE: str = (
     rf"{_cli_exe_re('mise', _BATCH_OR_EXE_EXT_RE)}\s+(?:run\s+)?(?:presubmit|submit)\b"
 )
@@ -141,9 +148,6 @@ GERRIT_UPLOAD_CMD_PATTERN: re.Pattern[str] = re.compile(
     rf"|{_MISE_UPLOAD_CMD_RE}"
     rf"|{_cli_exe_re('git')}\s+(?:-C\s+(?:\"[^\"]+\"|'[^']+'|[^\s\"']+)\s+)*push\s+\S+\s+\S*refs/for/)"
 )
-SKIP_REVIEW_SWARM_PATTERN: re.Pattern[str] = re.compile(
-    r"(?:--skip-review-swarm\b|AEMU_SKIP_REVIEW_SWARM=1\b)"
-)
 REPO_DIR_CD_PATTERN: re.Pattern[str] = re.compile(
     r"(?m)(?:^|[;&|]\s*)cd\s+(?:/[dD]\s+)?(?:\"([^\"]+)\"|'([^']+)'|([^;&|<>\r\n]+?)(?=\s*(?:[;&|]|\d*[<>]|$)))"
 )
@@ -151,15 +155,6 @@ GIT_C_FLAG_PATTERN: re.Pattern[str] = re.compile(rf"(?:^|\s)-C\s+{_QUOTED_ARG_RE
 REPO_FLAG_PATTERN: re.Pattern[str] = re.compile(
     rf"(?:^|\s)--repo(?:-dir)?(?:=|\s+){_QUOTED_ARG_RE}"
 )
-NOTIFY_OWNER_FLAG_PATTERN: re.Pattern[str] = re.compile(
-    r"--notify(?:=|\s+)OWNER\b"
-)
-NOTIFY_OWNER_JSON_PATTERN: re.Pattern[str] = re.compile(
-    r"\"notify\"\s*:\s*\"OWNER\""
-)
-# The following patterns are matched against a single top-level command segment (see
-# `shell_segments.iter_command_segments`), so quoted mentions such as `grep "bazel test"`
-# or `git commit -m "... git commit ..."` never match.
 _SEGMENT_ENV_PREFIX_RE: str = r"^\s*(?:[A-Za-z_][A-Za-z0-9_]*=\S*\s+)*"
 
 
@@ -177,9 +172,6 @@ def _segment_exe_re(name_re: str, ext_re: str = r"(?:\.exe)?") -> str:
     )
 
 
-_SEGMENT_PY_LAUNCHER_RE: str = (
-    rf"(?:{_segment_exe_re(_PY_BIN_NAME_RE)}\s+(?:-\d(?:\.\d+)?\s+)?)?"
-)
 _GIT_OPT_ARG_RE: str = r"(?:\"[^\"]*\"|'[^']*'|[^\s\"']+)"
 _GIT_PRE_SUBCMD_OPTS_RE: str = (
     rf"(?:\s+(?:-[Cc]\s+{_GIT_OPT_ARG_RE}"
@@ -187,45 +179,9 @@ _GIT_PRE_SUBCMD_OPTS_RE: str = (
     rf"|--no-pager|--bare))*"
 )
 
-BAZEL_TEST_CMD_PATTERN: re.Pattern[str] = re.compile(
-    rf"{_SEGMENT_ENV_PREFIX_RE}{_segment_exe_re('bazel(?:isk)?')}(?:\s+--\S+)*\s+test\b"
-)
 GIT_COMMIT_SEGMENT_PATTERN: re.Pattern[str] = re.compile(
     rf"{_SEGMENT_ENV_PREFIX_RE}{_segment_exe_re('git')}"
     rf"{_GIT_PRE_SUBCMD_OPTS_RE}\s+commit\b"
-)
-SKIP_REVIEW_SWARM_ENV_SEGMENT_PATTERN: re.Pattern[str] = re.compile(
-    r"^\s*(?:export\s+)?AEMU_SKIP_REVIEW_SWARM=(?:1|\"1\"|'1')(?:\s|$)"
-)
-UPLOAD_SEGMENT_PATTERN: re.Pattern[str] = re.compile(
-    rf"{_SEGMENT_ENV_PREFIX_RE}(?:env\s+)?(?:"
-    rf"{_SEGMENT_PY_LAUNCHER_RE}{_segment_exe_re('repo', _BATCH_OR_EXE_EXT_RE)}\s+upload\b"
-    rf"|{_SEGMENT_PY_LAUNCHER_RE}{_segment_exe_re(_EMU_CLI_NAME_RE, _BATCH_OR_EXE_EXT_RE)}"
-    rf"\s+(?:gerrit|cr)\s+upload\b"
-    rf"|{_segment_exe_re('mise', _BATCH_OR_EXE_EXT_RE)}\s+(?:run\s+)?(?:presubmit|submit)\b"
-    rf"|{_segment_exe_re('git')}{_GIT_PRE_SUBCMD_OPTS_RE}\s+push\b[^\r\n]*refs/for/"
-    rf")"
-)
-HEAD_MUTATING_SEGMENT_PATTERN: re.Pattern[str] = re.compile(
-    rf"{_SEGMENT_ENV_PREFIX_RE}(?:env\s+)?(?:"
-    rf"{_segment_exe_re('git')}{_GIT_PRE_SUBCMD_OPTS_RE}"
-    rf"\s+(?:commit|rebase|cherry-pick|merge|am|reset|pull|revert|checkout(?!\s+--(?!\S))|switch)\b"
-    rf"|{_SEGMENT_PY_LAUNCHER_RE}{_segment_exe_re(_EMU_CLI_NAME_RE, _BATCH_OR_EXE_EXT_RE)}"
-    rf"\s+workflow\s+(?:create-commit|amend-commit)\b"
-    rf"|{_segment_exe_re('mise', _BATCH_OR_EXE_EXT_RE)}\s+(?:run\s+)?gum\b"
-    rf"|{_SEGMENT_PY_LAUNCHER_RE}{_segment_exe_re('repo', _BATCH_OR_EXE_EXT_RE)}"
-    rf"\s+(?:sync|rebase)\b"
-    rf")"
-)
-BAZEL_TEST_OUTPUT_FLAG_PATTERN: re.Pattern[str] = re.compile(
-    r"--test_output(?:=|\s+)\S+"
-)
-SHELL_ASSIGNMENT_PATTERN: re.Pattern[str] = re.compile(
-    r"(?:^|[;&|\s])(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)=(\"[^\"]*\"|'[^']*'|[^\s;&|]*)"
-)
-# Output redirection (`>`, `>>`, `2>`) and `tee [-a]` targets anywhere in a command line.
-SHELL_WRITE_TARGET_PATTERN: re.Pattern[str] = re.compile(
-    rf"(?:(?<!\d)\d*>>?|\btee(?:\s+-a)?)\s*{_QUOTED_ARG_RE}"
 )
 
 EMU_LAUNCH_CMD_PATTERN: re.Pattern[str] = re.compile(
@@ -241,7 +197,6 @@ WORKFLOW_STATE_FLAG_PATTERN: re.Pattern[str] = re.compile(
     r"--state(?:=|\s+)([a-zA-Z0-9_-]+)"
 )
 
-# Source-code guardrail patterns for write_file / edit_file
 RAW_CC_BINARY_BLOCK_PATTERN: re.Pattern[str] = re.compile(
     r"(?<!with_manifest\s)\bcc_binary\s*\(([^)]*)\)", re.DOTALL
 )
@@ -266,9 +221,6 @@ GRPC_MANUAL_STATUS_SWITCH_PATTERN: re.Pattern[str] = re.compile(
     r"|\bTo(?:Grpc|Absl)Status\s*\()",
     re.DOTALL,
 )
-# `absl::{MutexLock,ReaderMutexLock,WriterMutexLock,ReleasableMutexLock} name(&mu...)`,
-# with or without the `absl::` qualifier. `MutexLockMaybe` never matches: the class name
-# must be followed by whitespace and a variable name.
 ABSL_MUTEX_LOCK_BY_POINTER_PATTERN: re.Pattern[str] = re.compile(
     r"\b(?:absl::)?((?:Reader|Writer|Releasable)?MutexLock)\s+\w+\s*[({]\s*&(?!&)"
 )
@@ -276,5 +228,4 @@ CPP_COMMENT_PATTERN: re.Pattern[str] = re.compile(r"//[^\n]*|/\*.*?\*/", re.DOTA
 ABSEIL_BAZEL_DEP_VERSION_PATTERN: re.Pattern[str] = re.compile(
     r'bazel_dep\(\s*name\s*=\s*"abseil-cpp"\s*,\s*version\s*=\s*"(\d{8})\.'
 )
-# First Abseil LTS (20250814.0) whose MutexLock family takes `absl::Mutex&`.
 ABSL_MUTEX_LOCK_REFERENCE_MIN_LTS: int = 20250814

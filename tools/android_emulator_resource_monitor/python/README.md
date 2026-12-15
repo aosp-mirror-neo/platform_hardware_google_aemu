@@ -55,6 +55,16 @@ python3 emulator_resource_monitor.py
 *   `--netsim-pcap[=<dir>]`: Enables `netsim` packet capture for connected emulators, harvests `.pcap` files and rotation `.zip` archives into `<dir>` (default: `<out-dir>/netsim_pcaps`), and restores capture state on exit.
 *   `--netsim-pcap-max-mb <mb>`: Maximum total disk space in MB to harvest under `--netsim-pcap` (default: 500).
 *   `--no-netsim-log`: Disables parsing `netsim_*.log` files (falls back to socket/process inspection only).
+*   `--adb-path <path>`: Explicit path to the `adb` executable, bypassing `PATH` and Android SDK auto-discovery.
+*   `--device <serial|avd>`: Scope guest ADB queries, dashboard cards, and summary output to one device serial, AVD ID, or AVD display name while keeping host-wide telemetry accurate.
+*   `--duration <seconds>`: Stop automatically after monitoring for the specified duration (mutually exclusive with `-1`/`--once`).
+*   `-f <text|json>` or `--format <text|json>`: Output format (default: `text`). Under `json`, suppresses the TUI and emits a single `schema_version: 1` JSON document on `stdout` (`AgentSummary` or `AgentErrorReport`) for all exit `0` and exit `1` paths. In `json` mode, `--once` completes in a single tick and summary `.txt` files are skipped unless `-o`/`--out-dir` is explicitly provided.
+
+### Exit Codes
+
+*   `0`: Normal completion (`--once`, `--duration`, or clean `SIGINT`/`SIGTERM`/`SIGBREAK` interrupt).
+*   `1`: Runtime or validation failure (`invalid_argument`, `adb_not_found`, bounded `--device` not found, artifact write error, or `internal_error` under `-f json`). Note: a monitoring-loop exception exits `1` with an `internal_error` JSON report under `-f json` (skipping the final summary save); in `text` mode, a fatal error logs its traceback to `stderr`, saves the summary, and exits `1` (or re-raises unhandled exceptions outside `run_session`).
+*   `2`: CLI syntax error or conflicting flags (such as `--once` combined with `--duration`). Raised by `argparse` before `--format` is processed, so usage is written to `stderr` with no JSON document on `stdout`.
 
 
 ## Understanding the Dashboard
@@ -109,12 +119,12 @@ If you used the `--csv` flag, it will also generate a file like `device_monitor_
 
 ## Running Tests
 
-The suite includes robust unit tests in `emulator_resource_monitor_test.py` to safeguard string parsing, regular expressions, and process iterations.
+The unit tests live in `tests/`, split by subject into `host_test.py`, `guest_test.py`, `session_test.py`, `ui_summary_test.py`, `cli_plumbing_test.py`, `agent_summary_test.py`, `netsim_io_security_test.py`, `netsim_tracker_test.py`, `netsim_pcap_test.py` and `install_test.py`, with shared helpers and fixtures in `tests/test_support.py`.
 
-Run the test suite locally using Python's standard unittest framework from this directory:
+Run all of them from this directory with Python's `unittest` discovery (`-p '*_test.py'` selects the `*_test.py` suites rather than `test_support.py`):
 
 ```bash
-python3 emulator_resource_monitor_test.py
+python3 -m unittest discover -s tests -p '*_test.py'
 ```
 
-All components including ADB mocking side-effects run smoothly in independent sandbox scopes safely.
+A single file can also be run directly, for example `python3 tests/host_test.py`.

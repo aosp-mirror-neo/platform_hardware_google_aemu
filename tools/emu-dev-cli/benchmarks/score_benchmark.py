@@ -74,7 +74,6 @@ def score_rubric(text: str, rubric: dict[str, list[str]]) -> dict[str, Any]:
   pass_at_1 = 1 if (total_matched == total_required and not forbidden_violations) else 0
 
   result["recall"] = round(recall, 4)
-  # Keep `accuracy` as an alias for unweighted `recall` for backwards compatibility.
   result["accuracy"] = round(recall, 4)
   result["pass_at_1"] = pass_at_1
   result["matched_items"] = total_matched
@@ -126,7 +125,6 @@ def analyze_transcript(
     non_msg_tcs = [tc for tc in tcs if tc.get("name") != "send_message"]
     msg_tcs = [tc for tc in tcs if tc.get("name") == "send_message"]
 
-    # Collect the immediately following GENERIC tool-result steps for this turn
     turn_results: list[dict[str, Any]] = []
     for next_s in steps[idx + 1 :]:
       if next_s.get("type") == "PLANNER_RESPONSE":
@@ -134,9 +132,6 @@ def analyze_transcript(
       if next_s.get("type") == "GENERIC":
         turn_results.append(next_s)
 
-    # Count discovery/execution turns (if the agent already sent its report via
-    # send_message in a prior turn and the final turn has no tool calls, don't
-    # double-count the sign-off turn)
     if non_msg_tcs or not sent_report_via_message:
       turns += 1
 
@@ -255,10 +250,8 @@ def paired_t_and_wilcoxon(
     t_p = 0.0 if mean_d != 0 else 1.0
   else:
     t_stat = abs(mean_d) / (sd_d / math.sqrt(n))
-    # Normal approximation for two-tailed p-value
     t_p = 2.0 * (1.0 - 0.5 * (1.0 + math.erf(t_stat / math.sqrt(2.0))))
 
-  # Wilcoxon signed-rank normal approximation with mid-ranks for ties
   non_zero = [(abs(d), 1 if d > 0 else -1) for d in diffs if d != 0]
   non_zero.sort(key=lambda x: x[0])
   m = len(non_zero)

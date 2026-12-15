@@ -1,56 +1,8 @@
-# ==============================================================================
-# Declarative Workflow Template (YAML)
-# Reference: tools/emu-dev-cli/workflows/WORKFLOW_API.md
-# ==============================================================================
-#
-# Instructions:
-# 1. Copy this file to tools/emu-dev-cli/workflows/<your_workflow_name>/workflow.yaml
-# 2. Update 'name' and 'description' below.
-# 3. Define any positional/optional CLI arguments under 'args:'.
-# 4. If needed, define custom initialization values under 'init:'.
-#    (Note: Generic system metadata such as '{cache-dir}' is provisioned automatically).
-# 5. Define sequential steps with prompt instructions and verifier commands.
-# ==============================================================================
-
 name: example-workflow
 description: Example workflow demonstrating state persistence, step progression, and verifiers.
 
-# ------------------------------------------------------------------------------
-# 1. Optional CLI Arguments (args)
-# ------------------------------------------------------------------------------
-# Arguments accepted by 'emu-dev-cli workflow <name> init [args...]'.
-# Parsed arguments are stored in session metadata and available as {arg_name}.
-# args:
-#   - name: bug-number
-#     help: "Target Buganizer issue ID"
-#     required: true
 
-# ------------------------------------------------------------------------------
-# 2. Optional Initialization (init)
-# ------------------------------------------------------------------------------
-# Evaluated ONCE when a session is initialized via 'emu-dev-cli workflow <name> init'.
-#
-# GENERIC SYSTEM METADATA:
-# The workflow engine automatically provisions standard generic metadata into
-# the session state before evaluating this section. These values are saved under
-# 'metadata' and are available via {key} across all steps and init commands:
-#   - {cache-dir}: Dedicated workflow cache directory (~/.cache/emu-dev-cli/workflows/<name>/)
-#   - Additional generic engine metadata may be provided in future updates.
-#
-# If your workflow only needs standard scratch/output storage, omit 'init:' completely!
-#
-# Used only when your workflow needs custom runtime generation or constants:
-# init:
-#   hello-file:
-#     cmd: "mktemp {cache-dir}/hello-workflow-XXXXXX.txt"
-#   max-attempts: 3
-
-# ------------------------------------------------------------------------------
-# 3. Steps
-# ------------------------------------------------------------------------------
-# Array of step definitions executed in sequential index order (0, 1, 2, ...).
 steps:
-  # Step 0: Active step with automated shell verifier
   - step: 0
     title: Write Name
     prompt:
@@ -63,7 +15,6 @@ steps:
       - 'Error: Name not found in {hello-file}. Workflow is now STUCK (retries reached {max_retries}). Please write your name in the file as "Name: <your name>" (make up a funny name if you want)'
     stuck_reason: "Failed to find 'Name: <your name>' in {hello-file} after {retries} retries."
 
-  # Step 1: Second active step
   - step: 1
     title: Write Joke
     prompt:
@@ -76,7 +27,6 @@ steps:
       - 'Error: Joke not found in {hello-file}. Workflow is STUCK. Please add "Joke: <your-joke>" to {hello-file}'
     stuck_reason: "Failed to find 'Joke: <your-joke>' in {hello-file} after {retries} retries."
 
-  # Step 2: Terminal Step (verifier_cmd is null)
   - step: 2
     title: Completion
     prompt:
@@ -84,31 +34,3 @@ steps:
       - "Workflow completed successfully."
     verifier_cmd: null
     max_retries: 0
-
-# ------------------------------------------------------------------------------
-# 4. Workflow Composition (Sub-Workflow Steps)
-# ------------------------------------------------------------------------------
-# Steps can also delegate to another workflow rather than running atomic prompts:
-#
-# steps:
-#   - step: 0
-#     title: Run Upstream Generator
-#     workflow:
-#       name: hello-world-example
-#       outputs:
-#         hello-file: joke_file # maps child metadata to parent metadata
-#
-#   - step: 1
-#     title: Run Downstream Consumer
-#     workflow:
-#       name: hello-world-joke-rating
-#       args:
-#         joke-file: "{hello-world-example.joke_file}" # dot-namespaced variable reference
-#       outputs:
-#         rating-file: final_rating
-#
-#   - step: 2
-#     title: Completion
-#     prompt:
-#       - "Pipeline complete! Rated joke in '{hello-world-joke-rating.final_rating}'."
-#     verifier_cmd: null

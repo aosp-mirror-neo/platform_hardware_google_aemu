@@ -55,7 +55,6 @@ STATUS_QUERY_OPTIONS: tuple[str, ...] = (
     "MESSAGES",
 )
 MAX_TOPIC_CHANGES = 100
-# Concurrent Gerrit requests per chain; each gob-curl call takes a few seconds.
 MAX_PARALLEL_REQUESTS = 8
 SHORT_SHA_LEN = 7
 MAX_LISTED_CONFLICTS = 3
@@ -76,13 +75,10 @@ LINT_LABEL = "Lint"
 PERFORMANCE_LABEL = "Performance"
 AUTOSUBMIT_LABEL = "Autosubmit"
 PRESUBMIT_PASSED = "passed"
-# Presubmit-Verified +1: passed with warnings, which still satisfies the requirement.
 PRESUBMIT_WARNING = "warning"
 PRESUBMIT_FAILED = "failed"
 PRESUBMIT_NOT_STARTED = "not_started"
 
-# What a blocker is about, so callers can tell problems that need the author apart from
-# steps that only need time or reviewers.
 BLOCKER_PARENT_ABANDONED = "parent_abandoned"
 BLOCKER_OUTDATED_PARENT = "outdated_parent"
 BLOCKER_MERGE_CONFLICT = "merge_conflict"
@@ -94,7 +90,6 @@ BLOCKER_PRESUBMIT_PENDING = "presubmit_pending"
 BLOCKER_UNRESOLVED_COMMENTS = "unresolved_comments"
 BLOCKER_REQUIREMENTS = "requirements"
 
-# Requirements reported through dedicated fields, so they are not repeated as "other".
 _DEDICATED_REQUIREMENTS = frozenset(
     {REVIEW_ENFORCEMENT_REQUIREMENT, CODE_REVIEW_LABEL, PRESUBMIT_VERIFIED_LABEL}
 )
@@ -102,13 +97,9 @@ _DEDICATED_REQUIREMENTS = frozenset(
 GerritClientBuilder = Callable[[ExecutionContext, str], GerritClient]
 
 
-def build_gerrit_client(
-    ctx: ExecutionContext, host: str, factory: GerritClientBuilder | None = None
-) -> GerritClient:
+def build_gerrit_client(ctx: ExecutionContext, host: str, factory: GerritClientBuilder | None = None) -> GerritClient:
     """Returns a client from `factory` (tests), or the gob-curl backed GerritClient for `host`."""
-    if factory is not None:
-        return factory(ctx, host)
-    return GerritClient(host=host, runner=ctx.process_runner, prefer_cli=True)
+    return factory(ctx, host) if factory is not None else GerritClient(host=host, runner=ctx.process_runner, prefer_cli=True, actor_policy=ctx.actor_policy)
 
 
 def _signed(score: int) -> str:

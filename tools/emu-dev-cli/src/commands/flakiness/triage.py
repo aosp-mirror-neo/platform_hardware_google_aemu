@@ -516,7 +516,6 @@ class FlakinessTriageCommand(Command[argparse.Namespace, dict[str, Any]]):
                 f"'{scope.explicit_test}'...",
                 json_mode,
             )
-            # One aggregated query, so `--target all` yields a single record per test.
             platforms = [scope.target]
             config_name = (
                 raw_config

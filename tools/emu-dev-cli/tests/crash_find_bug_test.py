@@ -140,7 +140,6 @@ class CrashFindBugTest(unittest.TestCase):
             (Path(tmpdir) / "crashreport.txt").write_text("dummy dump", encoding="utf-8")
 
             ctx = ExecutionContext.for_testing()
-            # Seed the FakeBuganizerService to return the same issue for both signature and function search
             buganizer = ctx.services.get(SERVICE_BUGANIZER)
             if buganizer:
                 from clients.buganizer_service import BuganizerIssue
@@ -163,7 +162,6 @@ class CrashFindBugTest(unittest.TestCase):
 
             res = cmd.execute(args, ctx)
             self.assertTrue(res.ok)
-            # Should only have 1 candidate because 12345678 was deduplicated
             self.assertEqual(res.data["candidates_found"], 1)
 
     @patch("commands.crash.find_bug.evaluate_crash_fix_status")

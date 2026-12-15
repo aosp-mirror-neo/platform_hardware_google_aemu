@@ -32,10 +32,14 @@ repo forall -c 'git config push.negotiate false'
 Every commit message in `hardware/google/aemu`, `hardware/generic/goldfish`, and `external/qemu`
 must follow these rules:
 
-- **NEVER include `TAG=`, `CONV=`, `AGY=`, or `ORIGINAL_AUTHOR=` trailers.**
+- **NEVER include `TAG=`, `CONV=`, `CONVERSATION=`, or `AGY=` trailers anywhere in Gerrit commit messages.**
+- Optional `ORIGINAL_AUTHOR=<ldap>` attribution (when an agent authors a CL requested by a human)
+  must be placed on its own paragraph **above** the blank line preceding the bottom Git trailer
+  block (`Bug:` / `Test:` / `Change-Id:`), never inside or after the trailer block.
 - Use Conventional Commit subjects (`feat(scope): ...`, `fix(scope): ...`, `refactor(scope): ...`,
   `docs(scope): ...`, `test(scope): ...`).
-- Keep the subject line $\le 72$ characters.
+- Keep the subject line $\le 72$ characters ($\le 50$ preferred), wrap body lines at 72 characters,
+  and keep the total commit message concise ($\le 150$ words).
 - Include standard Gerrit trailers at the bottom:
   - `Bug: <id>`
   - `Test: <exact bazel test target or verification command>`

@@ -19,17 +19,9 @@ import android.os.SystemClock;
 import java.nio.ByteBuffer;
 import org.json.JSONObject;
 
-/**
- * Explicit guest memory and hypervisor EPT / Stage-2 page-table fault scenarios.
- */
 public final class MemoryScenarios {
     private MemoryScenarios() {}
 
-    /**
-     * Repeatedly creates anonymous shared-memory mappings (ashmem/memfd mmap), touches 1 byte on
-     * every 4 KiB page to force kernel demand-paging and hypervisor EPT_VIOLATION / Stage-2 faults,
-     * and unmaps them (triggering guest+hypervisor TLB shootdowns).
-     */
     public static JSONObject runEptPageFaultChurn(int regionMib, int rounds) throws Exception {
         int clampedMib = Math.max(8, Math.min(regionMib, 128));
         int clampedRounds = Math.max(1, Math.min(rounds, 16));
@@ -69,9 +61,6 @@ public final class MemoryScenarios {
         return res;
     }
 
-    /**
-     * Measures sustained guest RAM bulk copy throughput across direct buffers.
-     */
     public static JSONObject runStreamCopy(int bufferMib, int iterations) throws Exception {
         int clampedMib = Math.max(8, Math.min(bufferMib, 64));
         int clampedIters = Math.max(4, Math.min(iterations, 128));

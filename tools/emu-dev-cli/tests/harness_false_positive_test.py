@@ -26,12 +26,18 @@ from commands.harness.constants import HookDecision, HookEvent
 from commands.harness.diagnostics import diagnose_command_failure, enrich_post_tool_result
 from commands.harness.guardrails import (
     dispatch_hook_event,
+    evaluate_gerrit_command,
     evaluate_git_commit_command,
     rewrite_command_if_needed,
 )
 from commands.harness.ledger import SessionLedgerStore
-from commands.harness.shell_segments import iter_command_segments
 from commands.harness.upload_guardrails import evaluate_upload_command
+from core.shell_segments import iter_command_segments
+from testlib.commit_fixtures import (
+    UNIVERSAL_FORBIDDEN_TRAILERS,
+    make_remote_git_dir,
+    sample_restricted_codename,
+)
 
 VALID_COMMIT_MESSAGE = (
     "fix(harness): Resolve commit message paths 测试_🚀_é\n\n"
@@ -204,7 +210,6 @@ class CommitMessageFileTest(unittest.TestCase):
         self.assertFalse(allowed)
 
     def test_blocks_message_file_written_by_the_same_command(self) -> None:
-        # A stale valid file must not be verified when the command overwrites it first.
         for command in (
             f'MSG="{self.valid}"; echo "fixed stuff" > "$MSG" && git commit -F "$MSG"',
             f"cat > {self.valid} <<'EOF'\nfixed stuff\nEOF\ngit commit -F {self.valid}",
@@ -290,8 +295,6 @@ class DiagnosticsFalsePositiveTest(unittest.TestCase):
         self.assertIsNone(diagnose_command_failure("bazel build //emulator/x:y", log))
 
     def test_long_tokens_and_blank_lines_are_scanned_in_linear_time(self) -> None:
-        # Both inputs took several seconds with the previous backtracking patterns,
-        # close to the 10s PostToolUse hook timeout.
         started = time.monotonic()
         self.assertIsNone(
             diagnose_command_failure("bazel build //x:y", "a" * 40000 + " No such file or directory")
@@ -310,9 +313,228 @@ class DiagnosticsFalsePositiveTest(unittest.TestCase):
             self.assertIsNone(evaluate_upload_command(command), msg=command)
 
         started = time.monotonic()
-        many_git_flags = "git" + ' -c "a=1"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
+        many_git_flags = "git" + ' -c "color.ui=auto"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
         self.assertIsNone(evaluate_upload_command(many_git_flags))
+        bad_git_flags = "git" + ' -c "a=1"' * GIT_OPT_REPEAT_STRESS_COUNT + " status && echo ok"
+        bad_verdict = evaluate_upload_command(bad_git_flags)
+        self.assertIsNotNone(bad_verdict)
+        self.assertFalse(bad_verdict[0])  # type: ignore[index]
         self.assertLess(time.monotonic() - started, MAX_GIT_OPT_SCAN_SEC)
+
+    def test_readonly_gerrit_critique_and_non_authority_curl_not_blocked(self) -> None:
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto_enforce = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            state_gate_mode=StateGateMode.ENFORCE,
+        )
+        for cmd in (
+            'curl -H "Authorization: Bearer $TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -H"Authorization: Bearer $TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -X POST "http://127.0.0.1:8080/api/$ID"',
+            'curl -b "session=$TOK" -X POST http://127.0.0.1:8080/api',
+            'curl -H "Accept: application/json" -X POST http://127.0.0.1:8080/api',
+            "curl -X POST http://[::1]:8080/health",
+            "gerrit findings --change=123 --all",
+            "gerrit commit-message get --change=123",
+            "gerrit reviewers list --change=123",
+            "gerrit comments get --change=123 --comment-id=c1",
+            "emu-dev-cli gerrit resume 123",
+            "critique readonly info --cl=123",
+            "critique info 123",
+            "critique help",
+        ):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(
+                    evaluate_gerrit_command(cmd, actor_policy=human),
+                    msg=cmd,
+                )
+
+        ok_pub = evaluate_gerrit_command(
+            'gerrit comments publish --change=123 --notify=OWNER --message="$MSG"',
+            actor_policy=auto_enforce,
+        )
+        self.assertTrue(ok_pub and ok_pub[0], msg=str(ok_pub))
+
+        ok_commit = evaluate_git_commit_command(
+            'git commit -m "feat(harness): Allow static quoted message\n\n'
+            'Body line.\n\nBug: 1\nTest: unit\n'
+            'Change-Id: I1234567890abcdef1234567890abcdef12345678"',
+            actor_policy=human,
+        )
+        self.assertTrue(ok_commit and ok_commit[0], msg=str(ok_commit))
+        self.assertIsNone(evaluate_upload_command('git -C "." status', actor_policy=human))
+
+
+class CommitGuardrailDialectTest(unittest.TestCase):
+    """Focused integration checks for dialect-aware `git commit` guardrails."""
+
+    STUDIO_MSG = (
+        "[Pairing] Support sixty character studio bracket subject lines\n\n"
+        "Explain context cleanly.\n\n"
+        "Bug: 485291270\nTest: bazel test //tools/base/...")
+
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name)
+        self.studio_repo = make_remote_git_dir(
+            self.root / "studio-main" / "tools" / "base",
+            "https://android.googlesource.com/platform/tools/base",
+        )
+        self.aemu_repo = make_remote_git_dir(
+            self.root / "aemu",
+            "sso://googleplex-android/platform/hardware/google/aemu",
+            branch="studio-main",
+        )
+        self.platform_repo = make_remote_git_dir(
+            self.root / "qball" / "frameworks" / "base",
+            "https://android.googlesource.com/platform/frameworks/base",
+        )
+
+    def _assert_allowed(self, cmd: str, default_cwd: Path | None = None) -> str:
+        verdict = evaluate_git_commit_command(cmd,
+                                              default_cwd=default_cwd or
+                                              self.root)
+        self.assertIsNotNone(verdict, msg=f"expected verdict for {cmd!r}")
+        assert verdict is not None
+        allowed, reason = verdict
+        self.assertTrue(allowed, msg=f"{cmd!r} blocked: {reason}")
+        return reason
+
+    def _assert_blocked(
+        self,
+        cmd: str,
+        reason_contains: str,
+        default_cwd: Path | None = None,
+    ) -> str:
+        verdict = evaluate_git_commit_command(cmd,
+                                              default_cwd=default_cwd or
+                                              self.root)
+        self.assertIsNotNone(verdict, msg=f"expected verdict for {cmd!r}")
+        assert verdict is not None
+        allowed, reason = verdict
+        self.assertFalse(allowed, msg=f"{cmd!r} unexpectedly allowed: {reason}")
+        self.assertIn(reason_contains, reason, msg=f"{cmd!r} -> {reason}")
+        return reason
+
+    def test_accepts_studio_bracket_across_repo_targeting_forms(self) -> None:
+        neutral_git_dir = self.root / "neutral.git"
+        neutral_git_dir.mkdir(parents=True)
+        cases = (
+            ("env_dash_c",
+             f'env -C "{self.studio_repo}" git commit -m "{self.STUDIO_MSG}"'),
+            ("git_dash_c",
+             f'git -C "{self.studio_repo}" commit -m "{self.STUDIO_MSG}"'),
+            ("attached_dash_c",
+             f'git -C{self.studio_repo} commit -m "{self.STUDIO_MSG}"'),
+            ("git_dir_flag",
+             f'git --git-dir="{self.studio_repo / ".git"}" commit -m '
+             f'"{self.STUDIO_MSG}"'),
+            ("git_dir_env",
+             f'GIT_DIR="{self.studio_repo / ".git"}" git commit -m '
+             f'"{self.STUDIO_MSG}"'),
+            ("work_tree_fallback", f'git --git-dir="{neutral_git_dir}" '
+             f'--work-tree="{self.studio_repo}" commit -m "{self.STUDIO_MSG}"'),
+        )
+        for label, cmd in cases:
+            with self.subTest(case=label):
+                self._assert_allowed(cmd)
+
+    def test_blocks_flag_trailer_in_studio_bracket_repo(self) -> None:
+        self._assert_blocked(
+            f'env -C "{self.studio_repo}" git commit -m '
+            f'"{self.STUDIO_MSG}\nFlag: EXEMPT"',
+            "Flag:",
+        )
+
+    def test_aemu_repo_on_studio_branch_keeps_semantic_dialect(self) -> None:
+        self._assert_blocked(
+            f'git -C "{self.aemu_repo}" commit -m "{self.STUDIO_MSG}"',
+            "aemu_semantic",
+        )
+
+    def test_platform_repo_blocks_restricted_hardware_codename(self) -> None:
+        codename = sample_restricted_codename()
+        self._assert_blocked(
+            f'git -C "{self.platform_repo}" commit -m '
+            f'"[XR] Sync {codename} state\n\nBody.\n\nBug: 1\nTest: m"',
+            "codename",
+        )
+
+    def test_tainted_cwd_fails_closed_until_explicit_directory_recovery(
+        self,) -> None:
+        self._assert_blocked(
+            f'cd "$UNKNOWN_DIR" && git commit -m "{self.STUDIO_MSG}"',
+            "tainted",
+            default_cwd=self.studio_repo,
+        )
+        self._assert_blocked(
+            f'cd "$UNKNOWN_DIR" && GIT_DIR="{self.studio_repo / ".git"}" '
+            "git commit -F rel.txt",
+            "tainted",
+            default_cwd=self.studio_repo,
+        )
+        self._assert_allowed(
+            f'cd "$UNKNOWN_DIR" && env -C "{self.studio_repo}" '
+            f'git commit -m "{self.STUDIO_MSG}"',)
+
+    def test_literal_backslash_n_vs_ansi_c_newline_decoding(self) -> None:
+        self._assert_blocked(
+            r'git commit -m "feat(x): Add y\n\nBody.\n\nBug: 1\nTest: t"',
+            "missing an explanatory body",
+            default_cwd=self.aemu_repo,
+        )
+        self._assert_allowed(
+            "git commit -m $'feat(x): Add y\\n\\nBody line.\\n\\n"
+            "Bug: 1\\nTest: unit'",
+            default_cwd=self.aemu_repo,
+        )
+
+    def test_blocks_quoted_empty_and_bundled_invalid_message_flags(
+            self) -> None:
+        cases = (
+            ('git commit "-m" "wip"',
+             "Subject must follow Semantic Commit format"),
+            ('git commit -m""', "missing operand"),
+            ('git commit --message="wip"',
+             "Subject must follow Semantic Commit format"),
+            ("git commit -am 'wip'",
+             "Subject must follow Semantic Commit format"),
+        )
+        for bad_cmd, expected in cases:
+            with self.subTest(cmd=bad_cmd):
+                self._assert_blocked(bad_cmd,
+                                     expected,
+                                     default_cwd=self.aemu_repo)
+
+    def test_validates_quoted_heredoc_via_stdin_file_flag(self) -> None:
+        self._assert_allowed(
+            f"env -C '{self.studio_repo}' git commit -F - <<'EOF'\n"
+            f"{self.STUDIO_MSG}\nEOF",)
+        self._assert_blocked(
+            f"env -C '{self.studio_repo}' git commit -F - <<'EOF'\nwip\nEOF",
+            "Subject must follow '[Feature] <Summary>' format",
+        )
+
+    def test_blocks_same_command_redirect_write_after_nested_cd(self) -> None:
+        nested = self.root / "a" / "b"
+        nested.mkdir(parents=True)
+        (nested / "msg.txt").write_text(VALID_COMMIT_MESSAGE, encoding="utf-8")
+        self._assert_blocked(
+            "cd a && cd b && echo wip > msg.txt && git commit -F msg.txt",
+            "written by this same command",
+        )
+
+    def test_rejects_universal_forbidden_trailers_in_studio_repo(self) -> None:
+        for trailer in UNIVERSAL_FORBIDDEN_TRAILERS:
+            with self.subTest(trailer=trailer):
+                self._assert_blocked(
+                    f'git -C "{self.studio_repo}" commit -m '
+                    f'"{self.STUDIO_MSG}\n{trailer}"',
+                    "forbidden trailer",
+                )
 
 
 if __name__ == "__main__":

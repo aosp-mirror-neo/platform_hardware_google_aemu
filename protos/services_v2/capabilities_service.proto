@@ -59,6 +59,8 @@ message StreamDeviceCapabilitiesRequest {}
 //   - snapshot   -> SnapshotService
 //   - system     -> SystemService (includes nested ClipboardCapabilities & BiometricsCapabilities)
 //   - rtc        -> RtcService
+//   - vehicle    -> Vehicle HAL (VHAL) subsystem
+//   - xr         -> Extended Reality (XR) spatial input, navigation, and environment subsystem
 message DeviceCapabilities {
   // Output only. Static device identity, OS version, compute hardware specifications, and server version.
   DeviceMetadata metadata = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
@@ -87,6 +89,10 @@ message DeviceCapabilities {
   optional SystemCapabilities system = 12 [(google.api.field_behavior) = OUTPUT_ONLY];
   // Output only. WebRTC media streaming capabilities (`RtcService`). Omitted if the device offers no WebRTC endpoint.
   optional RtcCapabilities rtc = 13 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Automotive Vehicle HAL (VHAL) telemetry, property control, rotary, and replay capabilities. Omitted on non-automotive devices.
+  optional VehicleCapabilities vehicle = 14 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Extended Reality (XR) spatial input, 6DoF navigation, and environment capabilities. Omitted on non-XR devices.
+  optional XrCapabilities xr = 15 [(google.api.field_behavior) = OUTPUT_ONLY];
 }
 
 // Identifies static hardware, operating system, compute, and serving backend attributes of the target device.
@@ -593,4 +599,67 @@ message SystemCapabilities {
   // Output only. Fingerprint and biometric sensor capabilities (`SystemService.InjectFingerprint`).
   // Omitted if biometric hardware is absent.
   optional BiometricsCapabilities biometrics = 5 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Identifies automotive Vehicle HAL (VHAL) and cabin control features a device supports.
+enum VehicleFeature {
+  // Default unspecified feature.
+  VEHICLE_FEATURE_UNSPECIFIED = 0;
+  // Standard driving sensor quick controls (speed, gear, ignition, parking brake, fuel, night mode).
+  VEHICLE_FEATURE_QUICK_CONTROLS = 1;
+  // Full Vehicle HAL property metadata inspection and arbitrary property read/write table.
+  VEHICLE_FEATURE_VHAL_PROPERTY_TABLE = 2;
+  // Automotive cabin rotary controller input (rotation detents, 4-way nudge, center/back/home).
+  VEHICLE_FEATURE_CAR_ROTARY = 3;
+  // Recorded sensor and Vehicle HAL session timeline playback.
+  VEHICLE_FEATURE_SESSION_REPLAY = 4;
+}
+
+// Advertises automotive Vehicle HAL (VHAL) and cabin simulation capabilities.
+//
+// Omitted entirely on non-automotive devices.
+message VehicleCapabilities {
+  // Output only. Authorization and mutability level for Vehicle HAL queries and property updates.
+  AccessMode access_mode = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Implementation fidelity. Unset means hardware-backed.
+  Fidelity fidelity = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Automotive simulation and inspection features this device supports.
+  repeated VehicleFeature supported_features = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+}
+
+// Identifies Extended Reality (XR) spatial input, navigation, and environment features a device supports.
+enum XrFeature {
+  // Default unspecified feature.
+  XR_FEATURE_UNSPECIFIED = 0;
+  // Spatial hand raycast pointer input (`xr_hand_event`).
+  XR_FEATURE_HAND_INPUT = 1;
+  // Gaze / eye-tracking pointer input (`xr_eye_event`).
+  XR_FEATURE_EYE_INPUT = 2;
+  // Connected mouse and keyboard pointer input (`mouse_event`).
+  XR_FEATURE_MOUSE_INPUT = 3;
+  // 6DoF spatial viewport navigation (head rotation, pan/dolly movement, velocity flight, and recenter).
+  XR_FEATURE_VIEWPORT_NAVIGATION = 4;
+  // Video see-through passthrough visibility toggle (XR headsets; omitted on optical see-through XR glasses).
+  XR_FEATURE_PASSTHROUGH = 5;
+  // Selectable virtual passthrough environments (e.g., Living Room Day and Night).
+  XR_FEATURE_VIRTUAL_ENVIRONMENTS = 6;
+  // Stepped electrochromic display dimming for optical see-through XR glasses (see `dimming_levels`).
+  XR_FEATURE_DISPLAY_DIMMING = 7;
+  // Opt-in bimanual hand gesture controls (pinch, grab, poke).
+  XR_FEATURE_HAND_GESTURES = 8;
+}
+
+// Advertises Extended Reality (XR) spatial input, navigation, and environment capabilities.
+//
+// Omitted entirely on non-XR devices.
+message XrCapabilities {
+  // Output only. Authorization and mutability level for XR environment and control updates.
+  AccessMode access_mode = 1 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Implementation fidelity. Unset means hardware-backed.
+  Fidelity fidelity = 2 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. XR spatial interaction, navigation, and environment features this device supports.
+  repeated XrFeature supported_features = 3 [(google.api.field_behavior) = OUTPUT_ONLY];
+  // Output only. Discrete electrochromic dimming steps in [0.0, 1.0] for optical see-through XR glasses.
+  // Empty on video see-through XR headsets and devices without stepped dimming.
+  repeated float dimming_levels = 4 [(google.api.field_behavior) = OUTPUT_ONLY];
 }

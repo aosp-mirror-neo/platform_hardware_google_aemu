@@ -27,7 +27,6 @@ from lib.refactoring.base_engine import BaseRefactoringEngine
 import lib.tidy_runner
 from lib.tidy_types import RefactoringConfig, TidyDiagnostic
 
-# Submodule imports
 from lib.tidy_utils import (
     _apply_seed_declaration_rename,
     _find_yaml_file,
@@ -100,7 +99,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
             failed_symbols = set()
 
             while True:
-                # Re-fetch the diagnostic report dynamically so offsets are perfectly fresh after every single commit!
                 self.runner.build(
                     [report_target],
                     flags=["--@aemu//tools/clang_tidy:clang_tidy_enabled=true"],
@@ -118,7 +116,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                 )
                 current_level_diags = [d for d in active_diags if d.level == level]
 
-                # Filter out symbols we already know are unprocessable
                 valid_diags = []
                 for d in current_level_diags:
                     syms = _extract_rename_symbols(d)
@@ -133,8 +130,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                 if not valid_diags:
                     break
 
-                # Select the next diagnostic by finding the alphabetically earliest file path,
-                # but within that file, process the largest byte offset first to prevent shifting coordinates
                 diag, old_symbol, new_symbol = min(
                     valid_diags,
                     key=lambda t: (
@@ -145,7 +140,7 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
 
                 failed_symbols.add(
                     old_symbol
-                )  # Temporarily mark as failed so we don't infinite loop if it skips
+                )
 
                 logger.info(
                     "--- [%d/%d] Refactoring Symbol: '%s' -> '%s' ---",
@@ -156,7 +151,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                 )
                 decl_path = self.resolve_declaration_path(repo_dir, diag.file_path)
 
-                # 1. Apply seed rename strictly at the declaration site to trigger compiler breakage
                 applied = _apply_seed_declaration_rename(
                     decl_path, diag, old_symbol, new_symbol
                 )
@@ -175,7 +169,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                     )
                     continue
 
-                # 2. Compiler oracle: verify compilation of the actual library/test target closure
                 targets_str = ", ".join(compilation_targets)
                 logger.info("  [Oracle] Checking compilation for %s...", targets_str)
                 report = self.verify_compilation(compilation_targets)
@@ -195,7 +188,6 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                         compiler_error_text=report.format_for_prompt(),
                     )
 
-                    # 3. Dispatch to agent with model tier escalation
                     logger.info(
                         "  [Agent] Dispatching call-site refactor (model=%s)...", model
                     )
@@ -212,10 +204,8 @@ class GitNativeRefactoringEngine(BaseRefactoringEngine):
                         f"Verification failed for symbol '{old_symbol}'. Automating transactional rollback.",
                     )
 
-                # 4. Run test gate if test target is provided
                 self.verify_test_gate_or_rollback(tx, test_target)
 
-                # 5. Commit verified step into Git transaction
                 self.commit_verified_step(
                     tx,
                     symbol_old=old_symbol,

@@ -166,8 +166,8 @@ class CrashReproduceTest(unittest.TestCase):
 
     @patch("subprocess.Popen")
     @patch("subprocess.run")
-    @patch("os.killpg")
-    @patch("os.getpgid")
+    @patch("os.killpg", create=True)
+    @patch("os.getpgid", create=True)
     def test_run_reproduce_lldb_process_group_cleanup(
         self,
         mock_getpgid,
@@ -211,7 +211,6 @@ class CrashReproduceTest(unittest.TestCase):
             res = cmd.execute(args, ctx)
             self.assertTrue(res.ok)
 
-            # Ensure Popen was started with start_new_session=True on POSIX
             if os.name != "nt":
                 _, kwargs = mock_popen.call_args
                 self.assertTrue(kwargs.get("start_new_session"))

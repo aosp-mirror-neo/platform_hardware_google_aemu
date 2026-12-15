@@ -405,6 +405,47 @@ emu-dev-cli screencast /tmp/e2e_recording.mp4 \
 emu-dev-cli screencast /tmp/e2e_recording.mp4 --dry-run
 ```
 
+### 13. Upload Screenshots to SnipIt (`snipit`)
+
+Uploads local `.png`, `.jpg`, `.jpeg`, `.webp`, or `.gif` screenshots to
+`screenshot.googleplex.com` across gLinux, gMac, and gWindows (using `gosso`
+corporate SSO priming) and outputs both the `snipit/<id>` Gerrit commit trailer
+shortlink and full URL:
+
+```bash
+# Upload a local screenshot and print its SnipIt shortlink and URL
+emu-dev-cli snipit /tmp/adh_ui.png
+
+# Specify custom title, 2x HiDPI scale factor, and JSON output
+emu-dev-cli snipit /tmp/adh_ui.png \
+  --title "ADH: Virtual Sensors Panel" \
+  --device-scale-factor 2 \
+  --json
+
+# Validate image file and inspect local corporate auth transports without uploading
+emu-dev-cli snipit /tmp/adh_ui.png --dry-run
+```
+
+### 14. Android Emulator Resource Monitor (`monitor`)
+
+Proxies the sibling Android Emulator Resource Monitor (`tools/android_emulator_resource_monitor`) for host, emulator, guest, and netsim CPU/RAM/GPU telemetry across four subcommands:
+
+```bash
+# Single-tick snapshot (schema_version: 1 JSON under --json)
+emu-dev-cli --json monitor snapshot [--device emulator-5554]
+
+# Bounded multi-sample capture with aggregated avg/p95/peak metrics
+emu-dev-cli --json monitor record --duration 15 --interval 1 [--device Pixel_8]
+
+# Interactive terminal UI (Ctrl+C exits cleanly and prints session summary)
+emu-dev-cli monitor live [--device emulator-5554]
+
+# Direct flag passthrough to the underlying monitor CLI
+emu-dev-cli monitor raw -- --help
+```
+
+Backend selection defaults to `--backend auto` (preferring an explicit `AEMU_RESOURCE_MONITOR_BIN` override, then an installed or `PATH` `emulator-resource-monitor`, then a fresh local Rust release build, and falling back to the hermetically bundled Python monitor). Pass `--backend rust` or `--backend python` to force a specific backend.
+
 ---
 
 ## 🤖 Agent Autonomous Remediation & Policy Protocol

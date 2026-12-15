@@ -1,6 +1,3 @@
-# Hello World Joke Rating Workflow (YAML)
-# Reviews a joke file, writes a one-paragraph summary of pros and cons, and provides a numerical rating.
-
 name: hello-world-joke-rating
 description: Review a joke file, write a pros/cons summary, and provide a numerical rating.
 

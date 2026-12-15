@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import dataclasses
 import functools
 import io
 import json
@@ -35,7 +36,7 @@ from typing import Any
 import unittest
 
 TOOL_DIR = Path(__file__).resolve().parents[2]
-for _extra_dir in (TOOL_DIR / "src", TOOL_DIR / "tests"):
+for _extra_dir in (TOOL_DIR / "tests", TOOL_DIR / "src"):
     if str(_extra_dir) not in sys.path:
         sys.path.insert(0, str(_extra_dir))
 
@@ -53,11 +54,13 @@ from commands.mcp import (
     protocol_stdio,
 )
 from commands.mcp.arguments import ToolArgumentParser, build_argv, json_type_name, tool_parameters
+from core.actor_policy import ActorKind, ActorPolicy, ERROR_CODE_POLICY_DENIED
 from core.command import META_KEY_ALREADY_RENDERED, Command, CommandResult, bind_command
 from core.context import ExecutionContext
 from core.dispatcher import CliDispatcher, OutputRenderer
 from core.errors import ExecutionError
 from core.process import ProcessResult
+from lib.resource_monitor import ResolvedMonitorBackend
 from testlib.gerrit_fakes import stack_change
 
 UNICODE_TEXT = "测试_🚀_é"
@@ -75,6 +78,16 @@ DEFAULT_TOOL_NAMES = {
     "crash_reproduce",
     "perf_compare",
     "tidy_check",
+    "monitor_snapshot",
+    "monitor_record",
+    "formal_doctor",
+    "formal_check_tla",
+    "formal_verify_lean",
+    "formal_verify_smt",
+    "formal_verify_anchors",
+    "formal_check_state_scan",
+    "formal_mark_boundary",
+    "formal_verify_red_green",
 }
 STATE_CHANGING_TOOL_NAMES = {
     "gerrit_stack_sync",
@@ -82,6 +95,12 @@ STATE_CHANGING_TOOL_NAMES = {
     "gerrit_ping_for_review",
     "gerrit_reply",
     "perf_compare",
+    "formal_doctor",
+    "formal_check_tla",
+    "formal_verify_lean",
+    "formal_verify_smt",
+    "formal_mark_boundary",
+    "formal_verify_red_green",
 }
 
 
@@ -125,11 +144,10 @@ def _by_id(messages: list[dict[str, Any]]) -> dict[Any, dict[str, Any]]:
     return {m["id"]: m for m in messages if m.get("id") is not None}
 
 
-def _context(root: str) -> ExecutionContext:
-    return ExecutionContext.for_testing(root)
-
-
-# Fake commands that exercise one behavior each.
+def _context(
+    root: str, *, actor_policy: ActorPolicy | None = None
+) -> ExecutionContext:
+    return ExecutionContext.for_testing(root, actor_policy=actor_policy)
 
 
 class EchoCommand(Command[argparse.Namespace, dict[str, Any]]):
@@ -148,7 +166,6 @@ class EchoCommand(Command[argparse.Namespace, dict[str, Any]]):
         parser.add_argument("--loud", action="store_true", help="Shout")
         parser.add_argument("--no-color", dest="color", action="store_false", help="Disable color")
         parser.add_argument("--tag", action="append", default=[], help="Tag (repeatable)")
-        # Declared before --labels to prove REMAINDER still goes last in argv.
         parser.add_argument("--extra", nargs=argparse.REMAINDER, help="Passed through")
         parser.add_argument("--labels", nargs="+", default=["base"], help="Labels")
         parser.add_argument("--mode", choices=["fast", "slow"], default="fast", help="Speed")
@@ -418,7 +435,6 @@ class McpProtocolTest(unittest.TestCase):
         self.assertIn("initialize", error["message"])
 
     def test_unknown_methods_are_not_found_even_before_initialize(self) -> None:
-        # Newer clients probe with server/discover and fall back to initialize on an error.
         error = run_session(_message("server/discover", request_id=1))[0]["error"]
         self.assertEqual(error["code"], ErrorCode.METHOD_NOT_FOUND)
         self.assertIn("tools/call", error["message"])
@@ -527,6 +543,15 @@ class McpToolListingTest(unittest.TestCase):
         self.assertNotIn("rebase", watch)
         self.assertTrue(self.tools["gerrit_stack_watch"]["annotations"]["destructiveHint"])
         self.assertIs(self._props("gerrit_ping_for_review")["no_wait"]["default"], True)
+        self.assertIs(self._props("formal_doctor")["download"]["default"], False)
+        self.assertIs(self._props("formal_check_tla")["write_receipt"]["default"], False)
+        self.assertIs(self._props("formal_verify_lean")["write_receipt"]["default"], False)
+        self.assertIs(self._props("formal_verify_smt")["write_receipt"]["default"], False)
+        boundary = self.tools["formal_mark_boundary"]["inputSchema"]
+        self.assertEqual(set(boundary["required"]), {"target_file", "reason"})
+        rg_props = self._props("formal_verify_red_green")
+        self.assertEqual(rg_props["red_cmd"]["type"], "array")
+        self.assertEqual(rg_props["mode"]["enum"], ["red", "green", "pair"])
 
     def test_read_only_catalog_drops_state_changing_tools(self) -> None:
         catalog = build_tool_catalog(read_only=True)
@@ -555,7 +580,6 @@ class ToolArgumentTest(unittest.TestCase):
         self.assertEqual(props["count"]["type"], "integer")
         self.assertEqual(props["ratio"]["type"], "number")
         self.assertEqual(props["loud"], {"type": "boolean", "description": "Shout", "default": False})
-        # store_false flags keep the name their help text describes.
         self.assertEqual(props["no_color"]["description"], "Disable color")
         self.assertEqual(props["tag"]["items"], {"type": "string"})
         self.assertEqual(props["labels"]["default"], ["base"])
@@ -775,8 +799,9 @@ class McpToolCallTest(unittest.TestCase):
             labels={"Presubmit-Verified": 2},
         )
         gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+        autonomous = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = _context(tmp)
+            ctx = _context(tmp, actor_policy=autonomous)
             ctx.fake_process_runner.register_prefix(
                 [gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"],
                 ProcessResult(args=(gob_curl,), returncode=0, stdout=")]}'\n" + json.dumps(detail)),
@@ -789,6 +814,93 @@ class McpToolCallTest(unittest.TestCase):
             sent = ctx.fake_chat_service.sent_dms
             self.assertEqual(len(sent), 1)
             self.assertIn(UNICODE_TEXT, sent[0].message)
+
+    def test_actor_policy_blocks_remote_mutations_and_allows_passive_watch_over_mcp(
+        self,
+    ) -> None:
+        gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+        detail = stack_change(43386500, labels={"Presubmit-Verified": 2})
+        unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True
+        )
+        ambiguous = ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)
+        failed_role = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False
+        )
+        for label, policy in (
+            ("human", unlocked_human),
+            ("human_locked", locked_human),
+            ("ambiguous", ambiguous),
+            ("failed_role", failed_role),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = _context(tmp, actor_policy=policy)
+                ctx.fake_process_runner.register_prefix(
+                    [gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"],
+                    ProcessResult(
+                        args=(gob_curl,),
+                        returncode=0,
+                        stdout=")]}'\n" + json.dumps([detail]),
+                    ),
+                )
+                blocked_tools: list[tuple[str, dict[str, object]]] = [
+                    ("gerrit_ping_for_review", {"cl": "43386500", "to": "joshuaduong"}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "once": True, "no_rebase": False}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "ping": ["joshuaduong"]}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "ping_reviewers": True}),
+                ]
+                if not policy.can_review_gerrit:
+                    blocked_tools.insert(
+                        0, ("gerrit_reply", {"cl": "43386500", "message": "Done."})
+                    )
+                for tool_name, args in blocked_tools:
+                    messages = run_session(
+                        _initialize(),
+                        _call(2, tool_name, args),
+                        tools=build_tool_catalog(),
+                        ctx=ctx,
+                    )
+                    res = _tool_result(messages, 2)
+                    self.assertTrue(res["isError"], (label, tool_name, res))
+                    self.assertIn(ERROR_CODE_POLICY_DENIED, json.dumps(res))
+
+                passive_msgs = run_session(
+                    _initialize(),
+                    _call(3, "gerrit_stack_watch", {"cl": "43386500", "once": True, "no_rebase": True}),
+                    tools=build_tool_catalog(),
+                    ctx=ctx,
+                )
+                passive_res = _tool_result(passive_msgs, 3)
+                self.assertFalse(passive_res["isError"], passive_res)
+                self.assertEqual(ctx.fake_chat_service.sent_dms, [])
+
+        # Unlocked verified HUMAN is allowed interactive gerrit_reply (notify=OWNER).
+        from lib.gerrit_api import GerritClient
+
+        posted_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        orig_request_json = GerritClient._request_json
+
+        def _fake_post_json(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del self
+            posted_calls.append((args, kwargs))
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _context(tmp, actor_policy=unlocked_human)
+            GerritClient._request_json = _fake_post_json  # type: ignore[method-assign]
+            try:
+                messages = run_session(
+                    _initialize(),
+                    _call(2, "gerrit_reply", {"cl": "43386500", "message": "Done."}),
+                    tools=build_tool_catalog(),
+                    ctx=ctx,
+                )
+            finally:
+                GerritClient._request_json = orig_request_json  # type: ignore[method-assign]
+            reply_res = _tool_result(messages, 2)
+            self.assertFalse(reply_res["isError"], reply_res)
+            self.assertEqual(len(posted_calls), 1)
 
 
 class McpCancellationTest(unittest.TestCase):
@@ -815,7 +927,6 @@ class McpCancellationTest(unittest.TestCase):
         self._wait(self.probe.cancelled)
         self.session.input.feed(_message("ping", request_id=3))
         self.assertEqual(self.session.output.wait_for(3)["result"], {})
-        # Calls run in order, so once echo answers, the cancelled call has finished.
         self.session.input.feed(_call(4, "echo", {"word": "after"}))
         self.assertFalse(self.session.output.wait_for(4)["result"]["isError"])
         self.session.input.end()
@@ -870,7 +981,10 @@ class McpCancellationTest(unittest.TestCase):
         polled = threading.Event()
         gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
         detail = stack_change(43386500, labels={"Presubmit-Verified": 0})
-        ctx = _context(self._tmp.name)
+        ctx = _context(
+            self._tmp.name,
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+        )
 
         def on_poll(call: Any) -> ProcessResult:
             polled.set()
@@ -972,6 +1086,119 @@ class McpCommandTest(unittest.TestCase):
         self.assertEqual(len(_tool_result(list(responses.values()), 2)["tools"]), len(DEFAULT_TOOL_NAMES - STATE_CHANGING_TOOL_NAMES))
         self.assertIn("INTERVAL 24 HOUR", responses[3]["result"]["structuredContent"]["sql"])
         self.assertIn("MCP client test-client", result.stderr)
+
+
+class McpMonitorToolsTest(unittest.TestCase):
+    """Read-only `monitor_snapshot` and `monitor_record` MCP tool contracts."""
+
+    def test_monitor_tool_schemas_hide_file_writing_flags_and_require_duration(self) -> None:
+        catalog = build_tool_catalog(read_only=True)
+        self.assertIn("monitor_snapshot", catalog)
+        self.assertIn("monitor_record", catalog)
+
+        snap_def = catalog["monitor_snapshot"].definition()
+        self.assertTrue(snap_def["annotations"]["readOnlyHint"])
+        self.assertFalse(snap_def["annotations"]["openWorldHint"])
+        self.assertEqual(set(snap_def["inputSchema"]["properties"]), {"device"})
+        self.assertNotIn("required", snap_def["inputSchema"])
+
+        rec_def = catalog["monitor_record"].definition()
+        self.assertTrue(rec_def["annotations"]["readOnlyHint"])
+        self.assertFalse(rec_def["annotations"]["openWorldHint"])
+        self.assertEqual(
+            set(rec_def["inputSchema"]["properties"]),
+            {"duration", "device", "interval", "no_netsim_log"},
+        )
+        self.assertEqual(rec_def["inputSchema"]["required"], ["duration"])
+
+    def test_monitor_snapshot_and_record_calls_emit_structured_json_and_errors(self) -> None:
+        fake_backend = ResolvedMonitorBackend(
+            kind="python",
+            argv_prefix=("/fake/python3", "/fake/emulator_resource_monitor.py"),
+            source_path="/fake/emulator_resource_monitor.py",
+        )
+        tools = build_tool_catalog([
+            dataclasses.replace(
+                spec,
+                command=functools.partial(spec.command, backend_resolver=lambda _m: fake_backend),
+            )
+            for spec in default_tools()
+            if spec.name in ("monitor_snapshot", "monitor_record")
+        ])
+
+        summary_payload = {
+            "schema_version": 1,
+            "exit_reason": "once_completed",
+            "host": {"cpu_pct": 12.5, "label": UNICODE_TEXT},
+        }
+        error_payload = {
+            "schema_version": 1,
+            "error": {"code": "device_not_found", "message": "No such device"},
+        }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _context(tmp)
+
+            def _on_monitor(call: Any) -> ProcessResult:
+                if any("Missing_AVD" in arg for arg in call.args):
+                    return ProcessResult(
+                        args=call.args, returncode=1, stdout=json.dumps(error_payload) + "\n"
+                    )
+                if any("Crash_No_Json" in arg for arg in call.args):
+                    return ProcessResult(
+                        args=call.args,
+                        returncode=1,
+                        stdout="",
+                        stderr="\x1b[31mMissing psutil\x1b[0m\n",
+                    )
+                return ProcessResult(
+                    args=call.args, returncode=0, stdout=json.dumps(summary_payload, ensure_ascii=False) + "\n"
+                )
+
+            ctx.fake_process_runner.register_prefix(["/fake/python3"], _on_monitor)
+            messages = run_session(
+                _initialize(),
+                _call(2, "monitor_snapshot", {"device": UNICODE_TEXT}),
+                _call(3, "monitor_snapshot", {"device": "Missing_AVD"}),
+                _call(4, "monitor_record", {"duration": 5, "interval": 1}),
+                _call(5, "monitor_record", {"duration": 0}),
+                _call(6, "monitor_snapshot", {"device": "-1"}),
+                _call(7, "monitor_snapshot", {"device": "Crash_No_Json"}),
+                _call(8, "monitor_snapshot", {"adb_path": "/bin/sh"}),
+                tools=tools,
+                ctx=ctx,
+            )
+
+        ok_res = _tool_result(messages, 2)
+        self.assertFalse(ok_res["isError"])
+        self.assertEqual(ok_res["structuredContent"], summary_payload)
+
+        err_res = _tool_result(messages, 3)
+        self.assertTrue(err_res["isError"])
+        self.assertEqual(err_res["structuredContent"], error_payload)
+
+        rec_res = _tool_result(messages, 4)
+        self.assertFalse(rec_res["isError"])
+        self.assertEqual(rec_res["structuredContent"], summary_payload)
+        self.assertTrue(all(not c.stream_output for c in ctx.fake_process_runner.calls))
+
+        bad_res = _tool_result(messages, 5)
+        self.assertTrue(bad_res["isError"])
+        self.assertIn("duration", bad_res["content"][0]["text"])
+
+        hyphen_res = _tool_result(messages, 6)
+        self.assertFalse(hyphen_res["isError"])
+        self.assertTrue(any("--device=-1" in c.args for c in ctx.fake_process_runner.calls))
+
+        no_json_res = _tool_result(messages, 7)
+        self.assertTrue(no_json_res["isError"])
+        self.assertIn("Missing psutil", no_json_res["structuredContent"]["error_message"])
+        self.assertNotIn("\x1b[", no_json_res["structuredContent"]["error_message"])
+
+        hidden_adb_res = _tool_result(messages, 8)
+        self.assertTrue(hidden_adb_res["isError"])
+        self.assertEqual(hidden_adb_res["structuredContent"]["error_code"], "USAGE_ERROR")
+        self.assertIn("adb_path", hidden_adb_res["structuredContent"]["error_message"])
 
 
 if __name__ == "__main__":

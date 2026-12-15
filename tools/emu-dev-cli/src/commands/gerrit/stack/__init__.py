@@ -15,12 +15,14 @@
 """Gerrit stack tooling: `status`, `pre-upload`, `sync`, and `watch`."""
 
 from commands.gerrit.stack.cmd import GerritStackCommand
-from commands.gerrit.stack.pre_upload import (
+from commands.gerrit.stack.pre_upload import StackPreUploadCommand
+from commands.gerrit.stack.pre_upload_checks import CHECK_NAMES
+from commands.gerrit.stack.pre_upload_types import (
+    Finding,
     PreUploadArgs,
     PreUploadReport,
-    StackPreUploadCommand,
+    Severity,
 )
-from commands.gerrit.stack.pre_upload_checks import CHECK_NAMES, Finding, Severity
 from commands.gerrit.stack.review_enforcement import (
     REQUIRED_TRUSTED_APPROVALS,
     ReviewEnforcementAudit,

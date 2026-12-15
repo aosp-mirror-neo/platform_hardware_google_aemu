@@ -116,7 +116,6 @@ def handle_tidy_check(args: argparse.Namespace) -> CommandResult:
             )
 
     else:
-        # If no target provided, attempt to load all previously built YAML reports
         bases = [Path.cwd()]
         if source_dir:
             bases.append(Path(source_dir))

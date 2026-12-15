@@ -151,6 +151,16 @@ function deepMatches(actual: any, expected: any): boolean {
   return false;
 }
 
+function formatValue(value: unknown): string {
+  try {
+    return JSON.stringify(value, (_key, item) =>
+      typeof item === 'bigint' ? `${item}n` : item
+    );
+  } catch {
+    return String(value);
+  }
+}
+
 function createMatchers(actual: any, isNot = false): any {
   const check = (pass: boolean, message: string) => {
     if (isNot ? pass : !pass) {
@@ -165,13 +175,13 @@ function createMatchers(actual: any, isNot = false): any {
     toBe(expected: any) {
       check(
         Object.is(actual, expected),
-        `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to be ${JSON.stringify(expected)}`
+        `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to be ${formatValue(expected)}`
       );
     },
     toEqual(expected: any) {
       check(
         deepMatches(actual, expected),
-        `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to equal ${JSON.stringify(expected)}`
+        `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to equal ${formatValue(expected)}`
       );
     },
     toContain(expected: any) {
@@ -181,7 +191,7 @@ function createMatchers(actual: any, isNot = false): any {
           : false;
       check(
         pass,
-        `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to contain ${JSON.stringify(expected)}`
+        `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to contain ${formatValue(expected)}`
       );
     },
     toHaveLength(expected: number) {
@@ -198,13 +208,13 @@ function createMatchers(actual: any, isNot = false): any {
       check(actual === undefined, `Expected value ${isNot ? 'not ' : ''}to be undefined`);
     },
     toBeNull() {
-      check(actual === null, `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to be null`);
+      check(actual === null, `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to be null`);
     },
     toBeTruthy() {
-      check(Boolean(actual), `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to be truthy`);
+      check(Boolean(actual), `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to be truthy`);
     },
     toBeFalsy() {
-      check(!actual, `Expected ${JSON.stringify(actual)} ${isNot ? 'not ' : ''}to be falsy`);
+      check(!actual, `Expected ${formatValue(actual)} ${isNot ? 'not ' : ''}to be falsy`);
     },
     toBeGreaterThan(expected: number) {
       check(
@@ -257,7 +267,7 @@ function createMatchers(actual: any, isNot = false): any {
       const matched = calls.some((callArgs) => deepMatches(callArgs, expectedArgs));
       check(
         matched,
-        `Expected mock function ${isNot ? 'not ' : ''}to have been called with ${JSON.stringify(expectedArgs)}, actual calls: ${JSON.stringify(calls)}`
+        `Expected mock function ${isNot ? 'not ' : ''}to have been called with ${formatValue(expectedArgs)}, actual calls: ${formatValue(calls)}`
       );
     },
     toThrow(expected?: string | RegExp | Error) {

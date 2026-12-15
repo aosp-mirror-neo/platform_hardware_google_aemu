@@ -39,7 +39,6 @@ AEMU_REL_DIR = "hardware/google/aemu"
 ADVISOR_BAZEL_TARGET = "@goldfish//emulator/crashreport/tool/advisor:advisor"
 ADVISOR_RUN_TARGET = "@goldfish//emulator/crashreport/tool/advisor"
 ADVISOR_BINARY_NAME = "advisor"
-# hardware/google/aemu is three levels below the checkout root.
 CHECKOUT_ROOT_PARENT_INDEX = 2
 
 CHECKOUT_REMEDIATION = (
@@ -94,7 +93,6 @@ def load_crashadvisor_modules() -> Dict[str, Any]:
     if libs_python_dir and str(libs_python_dir) not in sys.path:
         sys.path.insert(0, str(libs_python_dir))
 
-    # Provide fallback for `from python.runfiles import Runfiles` when executed outside Bazel
     if "python.runfiles" not in sys.modules:
         try:
             from python.runfiles import Runfiles
@@ -117,7 +115,6 @@ def load_crashadvisor_modules() -> Dict[str, Any]:
             sys.modules["python"] = py_mod
             sys.modules["python.runfiles"] = rf_mod
 
-    # Stubs for optional heavy dependencies when running in lightweight environments
     for mod_name in [
         "tqdm",
         "googleapiclient",
@@ -231,7 +228,7 @@ class AdvisorLaunch:
 
 def resolve_advisor_launch(
     resolver: WorkspacePathResolver = _resolver,
-    find_bazel: Callable[[Optional[Path]], str] = find_bazel_cmd,
+    find_bazel: Optional[Callable[[Optional[Path]], str]] = None,
 ) -> AdvisorLaunch:
     """Prefers a prebuilt advisor binary, else `bazel run` from the checkout root."""
     advisor_bin = resolver.find_tool_binary(
@@ -240,12 +237,15 @@ def resolve_advisor_launch(
     if advisor_bin:
         return AdvisorLaunch(command=(str(advisor_bin),))
 
+    import lib.bazel
+
+    bazel_resolver = find_bazel or lib.bazel.find_bazel_cmd
     aemu_dir = resolver.find_directory(AEMU_REL_DIR)
     source_root = (
         aemu_dir.parents[CHECKOUT_ROOT_PARENT_INDEX] if aemu_dir else Path.cwd()
     )
     return AdvisorLaunch(
-        command=(find_bazel(source_root), "run", ADVISOR_RUN_TARGET, "--"),
+        command=(bazel_resolver(source_root), "run", ADVISOR_RUN_TARGET, "--"),
         cwd=source_root,
     )
 

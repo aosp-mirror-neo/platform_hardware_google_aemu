@@ -127,7 +127,6 @@ class CrashAnalyzeCommand(Command[argparse.Namespace, dict[str, Any]]):
         advisor_runner = CrashAdvisorRunner()
         advisor_runner.run(ctx, crash_id, work_dir, flags=flags, token=token)
 
-        # In interactive mode (not auto-run), automatically execute investigation_cmd.sh
         if not is_auto_run:
             self._launch_interactive_session(ctx, work_dir)
 

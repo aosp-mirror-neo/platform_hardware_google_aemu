@@ -1,0 +1,177 @@
+{
+  "schema_version": 1,
+  "description": "Canonical cross-language JSON contract (Rust serde_json + Python frozen dataclasses) for android_emulator_resource_monitor --format=json.",
+  "status_values": {
+    "ok": "ok",
+    "error": "error"
+  },
+  "meta_tool": "android_emulator_resource_monitor",
+  "meta_implementations": ["rust", "python"],
+  "rounding_rules": {
+    "mode": "half_away_from_zero",
+    "decimals": 1,
+    "normalize_neg_zero": true,
+    "allow_nan_or_inf": false,
+    "examples": [
+      {"input": 2.25, "expected": 2.3},
+      {"input": 2.35, "expected": 2.4},
+      {"input": -0.04, "expected": 0.0},
+      {"input": -0.0, "expected": 0.0},
+      {"input": -2.25, "expected": -2.3}
+    ]
+  },
+  "exit_codes": {
+    "normal_or_interrupted": 0,
+    "error_or_missing_device_or_write_error_or_internal_error": 1,
+    "cli_syntax_or_flag_conflict": 2
+  },
+  "enums": {
+    "exit_reason": ["once_completed", "duration_elapsed", "interrupted"],
+    "daemon_status": ["running", "orphaned", "exited"],
+    "warning_code": [
+      "high_host_cpu",
+      "high_host_ram",
+      "high_guest_cpu",
+      "high_guest_ram",
+      "high_disk_usage",
+      "boot_incomplete",
+      "host_sample_timeout",
+      "guest_shell_timeout",
+      "netsim_daemon_orphaned",
+      "netsim_daemon_restarted",
+      "netsim_stale_ini",
+      "unmapped_qemu_processes",
+      "logcat_errors_detected"
+    ],
+    "warning_severity": ["info", "warning", "critical"],
+    "error_code": [
+      "invalid_argument",
+      "adb_not_found",
+      "device_not_found",
+      "output_write_failed",
+      "internal_error"
+    ]
+  },
+  "warning_thresholds": {
+    "host_cpu_warn_pct": 90.0,
+    "host_cpu_crit_pct": 95.0,
+    "host_ram_warn_pct": 90.0,
+    "host_ram_crit_pct": 95.0,
+    "guest_cpu_warn_pct": 90.0,
+    "guest_ram_warn_pct": 90.0,
+    "guest_disk_warn_pct": 90.0,
+    "guest_disk_crit_pct": 95.0
+  },
+  "summary_required_top_level_keys": [
+    "schema_version",
+    "status",
+    "meta",
+    "host",
+    "emulators",
+    "netsim",
+    "warnings",
+    "artifacts"
+  ],
+  "error_required_top_level_keys": [
+    "schema_version",
+    "status",
+    "error"
+  ],
+  "metric_summary_keys": ["avg", "p95", "peak", "latest", "samples"],
+  "meta_keys": [
+    "tool",
+    "implementation",
+    "started_at",
+    "ended_at",
+    "duration_secs",
+    "interval_secs",
+    "iterations",
+    "exit_reason",
+    "device_filter",
+    "host_os",
+    "host_specs",
+    "host_cores",
+    "host_virtualization",
+    "adb_version"
+  ],
+  "host_keys": [
+    "cpu_pct",
+    "ram_pct",
+    "ram_used_gb",
+    "ram_total_gb",
+    "gpu_pct",
+    "gpu_mem_gb",
+    "disk_read_mb_s",
+    "disk_write_mb_s",
+    "swap_in_mb_s",
+    "swap_out_mb_s",
+    "page_faults_per_s",
+    "unmapped_qemu_cpu_pct",
+    "unmapped_qemu_ram_mb",
+    "host_timeout_ticks"
+  ],
+  "emulator_keys": [
+    "key",
+    "serial",
+    "avd_name",
+    "avd_display_name",
+    "model",
+    "pid",
+    "boot_completed",
+    "boot_duration_secs",
+    "guest_timeout_ticks",
+    "host_qemu",
+    "guest",
+    "netsim"
+  ],
+  "emulator_host_qemu_keys": [
+    "cpu_pct",
+    "ram_mb",
+    "threads",
+    "context_switches",
+    "gpu_pct",
+    "gpu_mem_mb"
+  ],
+  "emulator_guest_keys": [
+    "cpu_pct",
+    "ram_pct",
+    "swap_mb",
+    "data_disk_pct",
+    "emu_errors_peak"
+  ],
+  "netsim_keys": [
+    "daemons",
+    "restart_count",
+    "stale_inis",
+    "pcap"
+  ],
+  "netsim_daemon_keys": [
+    "pid",
+    "spawner",
+    "version",
+    "grpc_port",
+    "ready_s",
+    "status",
+    "exit_reason"
+  ],
+  "netsim_pcap_keys": ["enabled", "files", "notes"],
+  "netsim_pcap_file_keys": ["path", "bytes"],
+  "emulator_netsim_keys": [
+    "key",
+    "serial",
+    "device_label",
+    "ambiguous",
+    "state",
+    "ready_s",
+    "connect_s",
+    "chips",
+    "unknown_chip_count",
+    "wifi_associated_s",
+    "disconnect_count",
+    "connected_time_s"
+  ],
+  "netsim_chip_keys": ["kind", "attach_s", "approximate"],
+  "warning_keys": ["code", "severity", "scope", "message"],
+  "artifacts_keys": ["summary_txt", "csv", "pcap_files", "write_errors"],
+  "error_object_keys": ["code", "message"]
+}

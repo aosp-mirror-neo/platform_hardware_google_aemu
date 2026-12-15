@@ -68,12 +68,12 @@ class ToolArgumentParser(argparse.ArgumentParser):
 class ParameterKind(enum.Enum):
     """How a tool argument is written on the command line."""
 
-    POSITIONAL = "positional"  # value
-    FLAG = "flag"  # --name, for store_true and store_false
-    VALUE = "value"  # --name=value
-    REPEATED = "repeated"  # --name=a --name=b, for action="append"
-    VALUES = "values"  # --name a b, for nargs="*" or "+"
-    REMAINDER = "remainder"  # --name ..., placed last because it consumes all remaining words
+    POSITIONAL = "positional"
+    FLAG = "flag"
+    VALUE = "value"
+    REPEATED = "repeated"
+    VALUES = "values"
+    REMAINDER = "remainder"
 
 
 def _takes_list(nargs: Any) -> bool:
@@ -87,15 +87,13 @@ def _is_json_scalar(value: Any) -> bool:
 def _parameter_kind(action: argparse.Action) -> ParameterKind | None:
     """Returns how `action` is passed, or None when a tool cannot express it."""
     if action.dest == argparse.SUPPRESS or action.nargs == argparse.PARSER:
-        return None  # --help and subcommand selectors.
+        return None
     if not action.option_strings:
         return ParameterKind.POSITIONAL
     if action.nargs == 0:
-        # Only true/false flags map to a JSON boolean; count and store_const do not.
         return ParameterKind.FLAG if isinstance(action.const, bool) else None
     if action.nargs == argparse.REMAINDER:
         return ParameterKind.REMAINDER
-    # argparse has no public way to recognize an "append" action.
     if isinstance(action, argparse._AppendAction):  # pylint: disable=protected-access
         return ParameterKind.REPEATED
     return ParameterKind.VALUES if _takes_list(action.nargs) else ParameterKind.VALUE
@@ -172,7 +170,6 @@ class ToolParameter:
             return words
         if self.kind in (ParameterKind.VALUES, ParameterKind.REMAINDER):
             return [self.option, *words]
-        # The `--name=value` form keeps values that start with '-' from reading as options.
         return [f"{self.option}={word}" for word in words]
 
     def _items(self, tool: str, value: Any) -> list[Any]:
@@ -216,7 +213,6 @@ def tool_parameters(
     """Returns the arguments of `parser` that a tool exposes, positionals first, by name."""
     skipped = set(hidden)
     parameters: dict[str, ToolParameter] = {}
-    # argparse has no public accessor for the arguments a parser has registered.
     actions = parser._actions  # pylint: disable=protected-access
     for action in sorted(actions, key=lambda a: bool(a.option_strings)):
         kind = _parameter_kind(action)
@@ -248,7 +244,7 @@ def build_argv(
     positionals: list[str] = []
     options: list[str] = []
     values: list[str] = []
-    remainder: list[str] = []  # REMAINDER consumes everything after it, so it goes last.
+    remainder: list[str] = []
     for name, param in parameters.items():
         if name not in given:
             continue

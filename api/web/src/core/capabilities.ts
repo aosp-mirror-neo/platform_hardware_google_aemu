@@ -40,8 +40,12 @@ import {
   SystemCapabilities,
   TelephonyCapabilities,
   TelephonyFeature,
+  VehicleCapabilities,
+  VehicleFeature,
   VmCapabilities,
   VmOperation,
+  XrCapabilities,
+  XrFeature,
 } from '@android/emulator-services/capabilities_service';
 import { AccessMode, DeviceKind, Fidelity } from '@android/emulator-services/common';
 
@@ -65,7 +69,9 @@ export type {
   SnapshotCapabilities,
   SystemCapabilities,
   TelephonyCapabilities,
+  VehicleCapabilities,
   VmCapabilities,
+  XrCapabilities,
 };
 export {
   AccessMode,
@@ -75,7 +81,9 @@ export {
   InputFeature,
   SnapshotFeature,
   TelephonyFeature,
+  VehicleFeature,
   VmOperation,
+  XrFeature,
 };
 
 /**

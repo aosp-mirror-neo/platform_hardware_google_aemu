@@ -447,7 +447,6 @@ def parse_resultstore_textproto(
             if summary_msg and summary_msg not in error_messages:
                 error_messages.append(summary_msg)
 
-        # Extract timing
         duration_seconds = 0.0
         sec_m = re.search(r'test_process_duration\s*{\s*seconds:\s*(\d+)', block)
         nano_m = re.search(r'test_process_duration\s*{[^}]*nanos:\s*(\d+)', block)
@@ -456,7 +455,6 @@ def parse_resultstore_textproto(
         if nano_m:
             duration_seconds += float(nano_m.group(1)) / 1e9
 
-        # Extract files
         files: List[ResultStoreFile] = []
         for fb in _extract_proto_blocks(block, "files"):
             uid_m = re.search(r'uid:\s*"([^"]+)"', fb)

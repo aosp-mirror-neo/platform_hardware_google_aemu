@@ -63,7 +63,6 @@ def build_apk(
         linked_ap = tmp / "linked.ap_"
         unsigned_apk = tmp / "unsigned.apk"
 
-        # 1. Compile Java bytecode JAR -> classes.dex via d8.jar
         d8_cmd = [
             java_bin,
             "-cp",
@@ -91,7 +90,6 @@ def build_apk(
                 f"D8 dex compilation failed (exit {res_d8.returncode}):\n{res_d8.stderr}"
             )
 
-        # 2. Link AndroidManifest.xml into base APK container via aapt2
         aapt2_cmd = [
             aapt2_bin,
             "link",
@@ -116,9 +114,6 @@ def build_apk(
                 f"aapt2 link failed (exit {res_aapt2.returncode}):\n{res_aapt2.stderr}"
             )
 
-        # 3. Merge classes.dex into linked APK archive with deterministic timestamps
-        # Android R+ (API 30+) requires resources.arsc to be stored uncompressed
-        # (ZIP_STORED) and aligned on a 4-byte boundary.
         with zipfile.ZipFile(linked_ap, "r") as z_in, zipfile.ZipFile(
             dex_zip, "r"
         ) as z_dex, zipfile.ZipFile(
@@ -149,7 +144,6 @@ def build_apk(
                     info.compress_type = zipfile.ZIP_DEFLATED
                     z_out.writestr(info, data)
 
-        # 4. Sign APK with apksigner.jar (v1 + v2 signing)
         os.makedirs(os.path.dirname(os.path.abspath(output_apk)), exist_ok=True)
         sign_cmd = [
             java_bin,

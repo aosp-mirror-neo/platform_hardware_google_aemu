@@ -14,6 +14,7 @@
 
 """Version inspection, persistence, and update-needed comparison for emu-dev-cli."""
 
+from collections.abc import Callable
 from datetime import datetime, timezone
 import json
 import logging
@@ -28,6 +29,7 @@ from lib.path_utils import atomic_write_text, run_git_readonly
 logger = logging.getLogger(__name__)
 
 VERSION_FILENAME: str = "version.json"
+VERSION_TEXT_WRITER_API_VERSION: int = 1
 UNKNOWN_COMMIT: str = "unknown"
 SHORT_COMMIT_LEN: int = 8
 GIT_TIMEOUT_SECONDS: float = 15.0
@@ -39,10 +41,15 @@ AEMU_REPO_CANDIDATE_SUBDIRS: tuple[tuple[str, ...], ...] = (
 )
 
 
-def _atomic_write_json(dest_path: Path, payload: dict[str, Any]) -> None:
+def _atomic_write_json(
+    dest_path: Path,
+    payload: dict[str, Any],
+    *,
+    text_writer: Callable[[Path, str], None] = atomic_write_text,
+) -> None:
     """Atomically writes a UTF-8 JSON object to `dest_path`."""
     serialized = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
-    atomic_write_text(dest_path, serialized)
+    text_writer(dest_path, serialized)
 
 
 def _has_git_metadata(directory: Path) -> bool:
@@ -194,6 +201,8 @@ def write_installed_version(
     source_dir: str | os.PathLike[str] | None = None,
     source_version: dict[str, Any] | None = None,
     installed_at: str | None = None,
+    *,
+    text_writer: Callable[[Path, str], None] | None = None,
 ) -> dict[str, Any]:
     """Writes `version.json` into `release_dir` and returns the persisted record."""
     inspected = (
@@ -203,8 +212,9 @@ def write_installed_version(
     )
     record = build_version_record(inspected, installed_at=installed_at)
     version_path = get_version_file_path(release_dir)
+    writer = text_writer if text_writer is not None else atomic_write_text
     try:
-        _atomic_write_json(version_path, record)
+        _atomic_write_json(version_path, record, text_writer=writer)
     except OSError as exc:
         logger.warning(
             "Failed to write emu-dev-cli version metadata to '%s' (%s). "

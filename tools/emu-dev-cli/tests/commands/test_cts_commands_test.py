@@ -123,7 +123,6 @@ class CtsCommandsTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.root_path = Path(self.tmp_dir.name)
-        # Set up a fake goldfish verifier directory structure
         self.verifier_dir = (
             self.root_path
             / "third_party"
@@ -133,15 +132,12 @@ class CtsCommandsTest(unittest.TestCase):
             / "verifier"
         )
         self.verifier_dir.mkdir(parents=True, exist_ok=True)
-        # Create sample test scripts
         (self.verifier_dir / "pass_audio_test.py").write_text("#!/usr/bin/env python3\npass\n")
         (self.verifier_dir / "pass_other_battery_saver_test.py").write_text("#!/usr/bin/env python3\npass\n")
         (self.verifier_dir / "run_audio_test.sh").write_text("#!/bin/bash\nexit 0\n")
-        # Create automation_dev/test_builder.py inside verifier_dir
         self.automation_dev = self.verifier_dir / "automation_dev"
         self.automation_dev.mkdir(parents=True, exist_ok=True)
         (self.automation_dev / "test_builder.py").write_text("#!/usr/bin/env python3\npass\n")
-        # Create verifier.bzl to mark the repo valid
         (self.verifier_dir.parent / "verifier.bzl").write_text("# bzl\n")
 
     def tearDown(self) -> None:
@@ -175,7 +171,6 @@ class CtsCommandsTest(unittest.TestCase):
         self.assertIn("battery_saver", modules)
         self.assertEqual(modules["audio"], "pass_audio_test.py")
 
-        # Nonexistent dir returns empty dict
         self.assertEqual(discover_available_modules("/nonexistent/dir"), {})
 
     def test_cts_list_modules_result(self) -> None:
@@ -356,7 +351,6 @@ class CtsCommandsTest(unittest.TestCase):
         runner = FakeProcessRunner()
         ctx = self._create_context(runner=runner)
         ctx.config.source_directories.clear()
-        # Empty directory without test_builder.py
         empty_dir = self.root_path / "empty_verifier"
         empty_dir.mkdir(parents=True, exist_ok=True)
         cmd = CtsRunVerifierCommand(scripts_dir_locator=lambda: (str(empty_dir), "test"))
@@ -373,7 +367,6 @@ class CtsCommandsTest(unittest.TestCase):
 
     def test_cts_direct_single_module_with_build_id_and_auto_serial(self) -> None:
         runner = FakeProcessRunner()
-        # Mock adb devices returning emulator-5554
         runner.register_prefix(
             ["adb", "devices"],
             ProcessResult(
@@ -383,7 +376,6 @@ class CtsCommandsTest(unittest.TestCase):
                 stderr="",
             ),
         )
-        # Mock adb shell getprop returning x86_64
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "shell", "getprop", "ro.product.cpu.abi"],
             ProcessResult(
@@ -393,17 +385,14 @@ class CtsCommandsTest(unittest.TestCase):
                 stderr="",
             ),
         )
-        # Mock adb install
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "install"],
             ProcessResult(args=("adb", "install"), returncode=0, stdout="Success\n", stderr=""),
         )
-        # Mock adb shell settings/appops setup
         runner.register_prefix(
             ["adb", "-s", "emulator-5554", "shell"],
             ProcessResult(args=("adb", "shell"), returncode=0, stdout="", stderr=""),
         )
-        # Mock python running pass_audio_test.py
         runner.register_prefix(
             [sys.executable, str(self.verifier_dir / "pass_audio_test.py")],
             ProcessResult(
@@ -528,7 +517,6 @@ class CtsCommandsTest(unittest.TestCase):
             ["adb", "-s", "emulator-5554", "shell"],
             ProcessResult(args=("adb", "shell"), returncode=0, stdout="", stderr=""),
         )
-        # Mock module scripts
         runner.register_prefix(
             [sys.executable, str(self.verifier_dir / "pass_audio_test.py")],
             ProcessResult(args=(sys.executable,), returncode=0, stdout="Audio OK\n", stderr=""),
@@ -604,7 +592,6 @@ class CtsCommandsTest(unittest.TestCase):
             collect_test_module_names=False,
             json=False,
         )
-        # Should continue and complete despite install warning
         res = cmd.execute(args, ctx)
         self.assertTrue(res.ok)
 

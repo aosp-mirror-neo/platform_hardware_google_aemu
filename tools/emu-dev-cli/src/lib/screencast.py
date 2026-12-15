@@ -34,6 +34,9 @@ import urllib.parse
 
 from lib.corp_sso import (
     DEFAULT_AUTH_TIMEOUT_SEC,
+    SSO_INTERCEPT_MARKERS,
+    XSRF_COOKIE_NAMES,
+    apply_xsrf_headers,
     build_corp_env,
     fetch_via_urllib,
     find_gosso_binary,
@@ -43,16 +46,17 @@ from lib.corp_sso import (
     inspect_transports,
     load_gosso_cookie_jar,
     load_gosso_cookie_map,
+    parse_corp_json_object,
     redact_sensitive_text,
     run_gosso,
     save_cookie_jar_to_gosso_json,
     set_private_file_mode,
+    summarize_gosso_failures as _summarize_gosso_failures,
     upload_via_gosso as _upload_via_gosso,
     upload_via_sso_client as _upload_via_sso_client,
     upload_via_uplink_soecks as _upload_via_uplink_soecks,
     upload_via_urllib as _upload_via_urllib,
 )
-from lib.gerrit_api import strip_xssi_prefix
 
 SCREENCAST_BASE_URL = "https://screencast.googleplex.com"
 PREPARE_UPLOAD_URL = f"{SCREENCAST_BASE_URL}/api/cast/prepare_upload"
@@ -76,18 +80,6 @@ SUPPORTED_VIDEO_MIMES: dict[str, str] = {
     ".webm": "video/webm",
     ".mov": "video/quicktime",
 }
-
-XSRF_COOKIE_NAMES: frozenset[str] = frozenset(
-    {"xsrf-token", "xsrftoken", "csrf-token", "csrftoken"}
-)
-
-SSO_INTERCEPT_MARKERS: tuple[str, ...] = (
-    "sso-authentication-errors",
-    "login.corp.google.com",
-    "Single Sign On",
-    "/_ah/conflogin",
-    "accounts.google.com",
-)
 
 
 @dataclass(frozen=True)
@@ -170,20 +162,6 @@ def _refresh_linux_loas_cookie(
                 os.remove(loas_jar)
         except OSError:
             pass
-
-
-def _summarize_gosso_failures(
-    gosso_runs: list[subprocess.CompletedProcess[str]],
-) -> str:
-    """Formats the most recent non-zero or stderr-emitting `gosso` run for errors."""
-    for res in reversed(gosso_runs):
-        snippet = redact_sensitive_text(
-            (res.stderr or res.stdout or "").strip()[:MAX_ERROR_SNIPPET_CHARS]
-        )
-        if res.returncode != 0 or snippet:
-            detail = f": {snippet}" if snippet else ""
-            return f"exit {res.returncode}{detail}"
-    return "cookie jar remained empty"
 
 
 def prime_screencast_cookies(
@@ -313,14 +291,7 @@ def fetch_prepare_upload_url(
 
 def _parse_screencast_json(raw_text: str) -> dict[str, Any] | None:
     """Strips XSSI prefix and parses a non-SSO-intercepted Screencast JSON object."""
-    if not raw_text or any(marker in raw_text for marker in SSO_INTERCEPT_MARKERS):
-        return None
-    cleaned = strip_xssi_prefix(raw_text)
-    try:
-        parsed = json.loads(cleaned)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
+    return parse_corp_json_object(raw_text)
 
 
 def _parse_prepare_upload_response(raw_text: str) -> str | None:
@@ -409,11 +380,7 @@ def build_upload_headers(
     }
     if content_length is not None:
         headers["Content-Length"] = str(content_length)
-    for name, val in cookies.items():
-        if name.lower() in XSRF_COOKIE_NAMES and val:
-            headers["X-XSRF-Token"] = val
-            headers["X-CSRFToken"] = val
-            break
+    apply_xsrf_headers(headers, cookies)
     return headers
 
 

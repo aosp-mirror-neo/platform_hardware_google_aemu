@@ -695,8 +695,6 @@ class UpdatePrebuiltTest(unittest.TestCase):
             )
             result = self._run(args)
 
-            # studio-linux should only be queried once even though both
-            # linux-x64 and linux-arm64 use studio-linux.
             self.assertEqual(mock_get_latest_bid.call_count, 3)
             res = result.data
             self.assertEqual(res["status"], "success")

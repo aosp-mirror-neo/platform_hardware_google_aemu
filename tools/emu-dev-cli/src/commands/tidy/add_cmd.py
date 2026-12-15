@@ -37,8 +37,6 @@ def _extract_cc_targets(content: str) -> List[str]:
         name_pattern = re.compile(r"name\s*=\s*[\"']([^\"']+)[\"']")
         for m in re.finditer(rf"\b{rtype}\s*\(", content):
             start = m.end()
-            # Constrain regex engine lookup boundary by explicitly walking parens
-            # to prevent attributing names from subsequent independent targets.
             open_parens = 1
             idx = start
             while idx < len(content) and open_parens > 0:
@@ -64,7 +62,6 @@ def _insert_load_statement(content: str, load_stmt: str) -> str:
     lines = content.splitlines(keepends=True)
     insert_idx = 0
 
-    # Skip initial license comment block and empty lines
     while insert_idx < len(lines):
         line = lines[insert_idx].strip()
         if line.startswith("#") or line == "":
@@ -113,7 +110,6 @@ def _update_or_append_clang_tidy_rule(
         )
         return new_content, len(new_targets_to_add)
 
-    # Append tidy test declaration
     targets_str = "\n".join([f'        "{t}",' for t in formatted_targets])
     tidy_rule = f"""
 clang_tidy_test(
@@ -133,7 +129,6 @@ def _resolve_build_file(
     """Resolves raw path string to a BUILD.bazel / BUILD path across CWD, workspace root, and Bazel labels."""
     raw_str = raw_path_str.strip()
 
-    # Normalize Bazel label target suffix if user passed "@goldfish//emulator/libs/sockets:sockets"
     if (
         ":" in raw_str
         and not raw_str.endswith(".bazel")
@@ -141,7 +136,6 @@ def _resolve_build_file(
     ):
         raw_str = raw_str.split(":", 1)[0]
 
-    # Clean Bazel repository prefixes
     clean_label = (
         raw_str.replace("@goldfish//", "").replace("@aemu//", "").replace("//", "")
     )
@@ -155,7 +149,6 @@ def _resolve_build_file(
         Path(source_dir) / "hardware/google/aemu" / clean_label,
     ]
 
-    # Deduplicate candidates while preserving order
     seen = set()
     unique_candidates_to_try = []
     for cand in candidates_to_try:
@@ -177,7 +170,6 @@ def _resolve_build_file(
             logging.getLogger(__name__).debug("Ignored error in _resolve_build_file: %s", exc)
             continue
 
-    # Collect nearest matching package suggestions across workspace
     suggestions = []
     base_name = Path(clean_label).name
     try:
@@ -269,7 +261,6 @@ def handle_tidy_add(args: argparse.Namespace) -> CommandResult:
     targets: List[str] = getattr(args, "targets", []) or []
     content = build_path.read_text(encoding="utf-8")
 
-    # Auto-discover all cc_library, cc_binary, and cc_test targets if --target was omitted
     if not targets:
         auto_targets = _extract_cc_targets(content)
         if auto_targets:
@@ -289,11 +280,9 @@ def handle_tidy_add(args: argparse.Namespace) -> CommandResult:
         for t in targets
     ]
 
-    # 1. Ensure load statement is placed after license comments
     load_stmt = 'load("@aemu//tools/clang_tidy:defs.bzl", "clang_tidy_test")\n'
     content = _insert_load_statement(content, load_stmt)
 
-    # 2. Update existing rule or append new rule
     new_content, count = _update_or_append_clang_tidy_rule(content, formatted_targets)
     build_path.write_text(new_content, encoding="utf-8")
 

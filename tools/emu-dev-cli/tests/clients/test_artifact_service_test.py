@@ -70,14 +70,12 @@ class ArtifactServiceTest(unittest.TestCase):
             quota_project="emulator-builds",
         )
 
-        # Explicit build ID bypasses network
         self.assertEqual(
             svc.resolve_build_id("emu-main-next", "emulator-linux_x64", "15000001"),
             "15000001",
         )
         self.assertEqual(len(http.calls), 0)
 
-        # 'latest' queries 'emu-main-next' (empty) then falls back to 'git_emu-main-next'
         http.queue_get_response({"builds": []})
         http.queue_get_response(
             {
@@ -108,9 +106,6 @@ class ArtifactServiceTest(unittest.TestCase):
             token_refresher=lambda: refreshed_tokens[0],
         )
 
-        # 1st call: HTTP 403 with X-Goog-User-Project -> clears quota_project & retries
-        # 2nd call: HTTP 401 without X-Goog-User-Project -> refreshes token & retries
-        # 3rd call: HTTP 200 with refreshed token
         http.queue_get_error(HTTP_FORBIDDEN, "Quota project forbidden")
         http.queue_get_error(HTTP_UNAUTHORIZED, "Token expired")
         http.queue_get_response(
@@ -270,7 +265,6 @@ class ArtifactServiceTest(unittest.TestCase):
             fake_bin.write_text("#!/bin/sh\n", encoding="utf-8")
             out_dir = Path(tmp_dir) / "out"
             out_dir.mkdir()
-            # Pre-create the downloaded file to simulate fetch_artifact writing it
             (out_dir / "BUILD_INFO").write_text('{"bid": "15000001"}', encoding="utf-8")
 
             runner = FakeProcessRunner()

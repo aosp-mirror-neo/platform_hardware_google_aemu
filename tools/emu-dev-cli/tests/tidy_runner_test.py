@@ -40,7 +40,6 @@ class TidyRunnerTest(unittest.TestCase):
         self.assertEqual(normalize_tidy_level("3"), 3)
 
     def test_classify_diagnostic_level(self):
-        # Level 1: Simple modernization & bugprone
         self.assertEqual(
             classify_diagnostic_level("modernize-use-nullptr", "use nullptr"), 1
         )
@@ -49,7 +48,6 @@ class TidyRunnerTest(unittest.TestCase):
             1,
         )
 
-        # Level 2: Local variable & parameter renames
         self.assertEqual(
             classify_diagnostic_level(
                 "readability-identifier-naming", "invalid variable name 'x'"
@@ -57,7 +55,6 @@ class TidyRunnerTest(unittest.TestCase):
             2,
         )
 
-        # Level 3: Class / Struct / Enum names
         self.assertEqual(
             classify_diagnostic_level(
                 "readability-identifier-naming", "invalid struct name 'my_struct'"
@@ -65,7 +62,6 @@ class TidyRunnerTest(unittest.TestCase):
             3,
         )
 
-        # Level 4: Function / Method / Global constants
         self.assertEqual(
             classify_diagnostic_level(
                 "readability-identifier-naming", "invalid function name 'do_something'"
@@ -111,12 +107,10 @@ Diagnostics:
             self.assertEqual(diags[0].level, 1)
             self.assertEqual(diags[1].level, 4)
 
-            # Filter level 1
             l1 = filter_diagnostics_by_level(diags, 1)
             self.assertEqual(len(l1), 1)
             self.assertEqual(l1[0].name, "modernize-use-nullptr")
 
-            # Filter level 4
             l4 = filter_diagnostics_by_level(diags, 4)
             self.assertEqual(len(l4), 2)
         finally:

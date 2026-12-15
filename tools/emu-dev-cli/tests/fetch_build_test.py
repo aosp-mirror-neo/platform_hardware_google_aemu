@@ -413,12 +413,10 @@ class FetchBuildTest(unittest.TestCase):
 
     @patch("urllib.request.urlopen")
     def test_prod_artifact_service_v4_methods(self, mock_urlopen):
-        # 1. Test resolve_build_id
         mock_resp_builds = MagicMock()
         mock_resp_builds.read.return_value = b'{"builds": [{"buildId": "12345"}]}'
         mock_resp_builds.__enter__.return_value = mock_resp_builds
 
-        # 2. Test list_artifacts / find_matching_artifact
         mock_resp_arts = MagicMock()
         mock_resp_arts.read.return_value = b'{"artifacts": [{"name": "sdk-repo-darwin_aarch64-emulator-12345.zip"}]}'
         mock_resp_arts.__enter__.return_value = mock_resp_arts

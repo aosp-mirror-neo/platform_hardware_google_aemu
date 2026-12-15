@@ -40,15 +40,23 @@ from clients.chat_service import (
 )
 from clients.f1_sql_client import FakeF1SqlClient, ProdF1SqlClient
 from core.context import (
+    ActorKind,
+    ActorPolicy,
     AppConfig,
+    CredentialProbeRoots,
     ExecutionContext,
     FakeServiceFactory,
     HOST_LINUX_X64,
     HOST_MAC_ARM64,
     HOST_MAC_X64,
     HOST_WINDOWS_X64,
+    HostUidClassification,
+    PrePushHook,
+    PrincipalResolution,
     ProdServiceFactory,
+    SERVICE_ACTOR_POLICY,
     ServiceContainer,
+    StateGateMode,
     detect_host_platform,
 )
 from core.errors import ExecutionError, UsageError
@@ -101,7 +109,6 @@ class ContextTest(unittest.TestCase):
             self.assertTrue(cfg.json_mode)
             self.assertTrue(cfg.verbose)
 
-            # Corrupt JSON falls back cleanly without crashing
             cfg_file.write_text("{not valid json", encoding="utf-8")
             fallback_cfg = AppConfig.from_environment(config_file=cfg_file)
             self.assertEqual(fallback_cfg.source_directories, {})
@@ -122,12 +129,10 @@ class ContextTest(unittest.TestCase):
         self.assertIs(first, second)
         self.assertEqual(call_count, 1)
 
-        # Missing service raises ExecutionError with available service list
         with self.assertRaises(ExecutionError) as missing_err:
             container.resolve("unknown_service")
         self.assertIn("my_client", missing_err.exception.message)
 
-        # Circular dependency detection
         container.register_factory("svc_a", lambda c: c.resolve("svc_b"))
         container.register_factory("svc_b", lambda c: c.resolve("svc_a"))
         with self.assertRaises(ExecutionError) as cycle_err:
@@ -199,6 +204,174 @@ class ContextTest(unittest.TestCase):
                 _ = prod_ctx.fake_agent_runtime_service
             with self.assertRaises(ExecutionError):
                 _ = prod_ctx.fake_chat_service
+
+    def test_actor_policy_exports_factory_forwarding_and_with_flags(
+        self,
+    ) -> None:
+        self.assertIsNotNone(HostUidClassification.VERIFIED_UNPRIVILEGED_HUMAN)
+        self.assertIsNotNone(PrincipalResolution)
+        self.assertIsNotNone(CredentialProbeRoots)
+        self.assertIsNotNone(PrePushHook)
+
+        with tempfile.TemporaryDirectory(prefix="emu_pol_ctx_") as tmp_dir:
+            hook_calls: list[str] = []
+
+            def _pre_push(inv, pol, *, cwd=None) -> None:
+                del cwd
+                hook_calls.append(f"{inv.subcommand}:{pol.state_gate_mode.value}")
+
+            human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            prod_factory = ProdServiceFactory(
+                record_events=True,
+                extra_factories={"custom_dep": lambda _c: {"ok": 42}},
+                actor_policy=human,
+                pre_push_hook=_pre_push,
+            )
+            self.assertIs(prod_factory.actor_policy, human)
+            self.assertIs(prod_factory.pre_push_hook, _pre_push)
+
+            enforced_policy = human.with_overrides(
+                enforce_formal_state_gate=True
+            )
+            rebound = prod_factory.with_actor_policy(enforced_policy)
+            rebound_container = rebound.create_container(
+                AppConfig.for_testing(tmp_dir)
+            )
+            self.assertEqual(
+                rebound_container.resolve(SERVICE_ACTOR_POLICY),
+                enforced_policy,
+            )
+            self.assertEqual(rebound_container.resolve("custom_dep"), {"ok": 42})
+            self.assertIs(rebound.pre_push_hook, _pre_push)
+            self.assertEqual(
+                rebound_container.resolve("git_service").actor_policy,
+                enforced_policy,
+            )
+            self.assertIs(
+                rebound_container.resolve("git_service").pre_push_hook,
+                _pre_push,
+            )
+            self.assertEqual(
+                rebound_container.resolve("chat_service").actor_policy,
+                enforced_policy,
+            )
+
+            prod_ctx = ExecutionContext(
+                config=AppConfig.for_testing(tmp_dir),
+                factory=prod_factory,
+            )
+            self.assertEqual(
+                prod_ctx.actor_policy.state_gate_mode, StateGateMode.ADVISORY
+            )
+            same_pol = prod_ctx.with_flags(verbose=True)
+            self.assertIs(same_pol.services, prod_ctx.services)
+            self.assertIs(same_pol.factory, prod_ctx.factory)
+
+            strict_ctx = prod_ctx.with_flags(enforce_formal_state_gate=True)
+            self.assertTrue(strict_ctx.config.enforce_formal_state_gate)
+            self.assertEqual(
+                strict_ctx.actor_policy.state_gate_mode, StateGateMode.ENFORCE
+            )
+            self.assertFalse(strict_ctx.actor_policy.can_mutate_remote)
+            self.assertEqual(strict_ctx.services.resolve("custom_dep"), {"ok": 42})
+            self.assertEqual(
+                strict_ctx.services.resolve(SERVICE_ACTOR_POLICY).state_gate_mode,
+                StateGateMode.ENFORCE,
+            )
+            self.assertIs(strict_ctx.git_service.pre_push_hook, _pre_push)
+            self.assertEqual(
+                strict_ctx.chat_service.actor_policy.state_gate_mode,
+                StateGateMode.ENFORCE,
+            )
+            from core.events import StepStarted
+
+            strict_ctx.event_bus.publish(StepStarted(step_name="probe"))
+            self.assertEqual(len(strict_ctx.event_bus.recorded_events()), 1)
+            self.assertEqual(hook_calls, [])
+
+            with self.assertRaises(UsageError):
+                ExecutionContext.create_default(
+                    factory=prod_factory,
+                    pre_push_hook=_pre_push,
+                )
+
+            parent_container = ServiceContainer()
+            parent_container.register_instance(SERVICE_ACTOR_POLICY, human)
+            narrowed_ctx = ExecutionContext(
+                config=AppConfig.for_testing(
+                    tmp_dir, enforce_formal_state_gate=True
+                ),
+                services=parent_container,
+            )
+            self.assertEqual(
+                parent_container.resolve(SERVICE_ACTOR_POLICY).state_gate_mode,
+                StateGateMode.ADVISORY,
+            )
+            self.assertEqual(
+                narrowed_ctx.services.resolve(
+                    SERVICE_ACTOR_POLICY
+                ).state_gate_mode,
+                StateGateMode.ENFORCE,
+            )
+            standalone_ctx = ExecutionContext(
+                config=AppConfig.for_testing(tmp_dir),
+                services=parent_container,
+            )
+            tightened = standalone_ctx.with_flags(
+                enforce_formal_state_gate=True
+            )
+            self.assertEqual(
+                tightened.services.resolve(SERVICE_ACTOR_POLICY).state_gate_mode,
+                StateGateMode.ENFORCE,
+            )
+            self.assertEqual(
+                standalone_ctx.services.resolve(
+                    SERVICE_ACTOR_POLICY
+                ).state_gate_mode,
+                StateGateMode.ADVISORY,
+            )
+
+            with self.assertRaises(UsageError):
+                strict_ctx.with_flags(enforce_formal_state_gate=False)
+
+            default_ctx = ExecutionContext.create_default(
+                enforce_formal_state_gate=True,
+                actor_policy=human,
+                pre_push_hook=_pre_push,
+            )
+            self.assertEqual(
+                default_ctx.actor_policy.state_gate_mode, StateGateMode.ENFORCE
+            )
+
+            test_ctx = ExecutionContext.for_testing(tmp_dir)
+            self.assertEqual(
+                test_ctx.actor_policy.actor_kind, ActorKind.HUMAN
+            )
+            self.assertEqual(
+                test_ctx.actor_policy.state_gate_mode, StateGateMode.ADVISORY
+            )
+            test_strict = test_ctx.with_flags(enforce_formal_state_gate=True)
+            self.assertEqual(
+                test_strict.actor_policy.state_gate_mode, StateGateMode.ENFORCE
+            )
+            self.assertIs(
+                test_strict.fake_process_runner, test_ctx.fake_process_runner
+            )
+            self.assertIs(test_strict.event_bus, test_ctx.event_bus)
+            self.assertEqual(
+                test_strict.services.resolve(SERVICE_ACTOR_POLICY).state_gate_mode,
+                StateGateMode.ENFORCE,
+            )
+            auto_ctx = ExecutionContext.for_testing(
+                tmp_dir,
+                actor_policy=ActorPolicy.for_testing(
+                    actor_kind=ActorKind.GROUP_AGENT
+                ),
+            )
+            self.assertTrue(auto_ctx.actor_policy.can_mutate_remote)
+            self.assertEqual(
+                auto_ctx.actor_policy.state_gate_mode, StateGateMode.ENFORCE
+            )
 
 
 if __name__ == "__main__":

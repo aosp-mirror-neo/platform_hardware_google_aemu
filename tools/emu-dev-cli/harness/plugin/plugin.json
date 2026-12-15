@@ -6,13 +6,5 @@
     "name": "Android Emulator Team",
     "email": "adex-team@google.com"
   },
-  "keywords": [
-    "android-emulator",
-    "aemu",
-    "goldfish",
-    "qemu-next",
-    "harness",
-    "workflows"
-  ],
-  "icon": "assets/logo.svg"
+  "logo": "assets/logo.svg"
 }

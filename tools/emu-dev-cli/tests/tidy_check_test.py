@@ -94,7 +94,6 @@ class TidyCheckTest(unittest.TestCase):
                 level=4,
             )
         ]
-        # Without specifying level (None), it should default to level 4
         args = argparse.Namespace(
             target="@goldfish//emulator/libs/async:tidy",
             target_flag=None,
