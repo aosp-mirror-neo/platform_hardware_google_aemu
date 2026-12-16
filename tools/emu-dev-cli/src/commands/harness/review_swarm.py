@@ -59,7 +59,12 @@ from commands.harness.review_history import (
     build_wave_metrics,
     persist_iteration_and_metrics,
 )
-from commands.harness.review_swarm_artifacts import write_review_swarm_verdict_artifacts
+from commands.harness.review_swarm_artifacts import (
+    generate_run_workflow_script,
+    shared_workflow_script_path,
+    write_review_swarm_verdict_artifacts,
+    write_static_workflow_script,
+)
 from commands.harness.review_swarm_status import (
     REVIEW_SWARM_SUBDIR,
     write_completed_swarm_status,
@@ -315,29 +320,6 @@ def build_specialist_prompts(
     return prompts
 
 
-def generate_run_workflow_script(
-    manifest_path: Path,
-    output_dir: Path,
-    cache_root: Optional[Path] = None,
-    verdict_filename: Optional[str] = None,
-) -> str:
-    """Generates a single-wave 8-agent `run_workflow` Python script with atomic output writes."""
-    repo_src_dir = Path(__file__).resolve().parents[2]
-    resolved_cache = cache_root if cache_root is not None else output_dir.parent
-    resolved_verdict = (
-        verdict_filename
-        if verdict_filename is not None
-        else resolve_expected_review_verdict_filename()
-    )
-    return WORKFLOW_SCRIPT_TEMPLATE.format(
-        repo_src_dir=repr(str(repo_src_dir)),
-        manifest_path=repr(str(manifest_path)),
-        output_dir=repr(str(output_dir)),
-        cache_root=repr(str(resolved_cache)),
-        verdict_filename_expr=repr(resolved_verdict),
-    )
-
-
 def _resolve_target_manifest(
     cl: Optional[str],
     commit: Optional[str],
@@ -372,24 +354,33 @@ def _write_bundle_artifacts(
     specialists: List[Dict[str, Any]],
     *,
     verdict_filename: Optional[str] = None,
-) -> Dict[str, str]:
-    """Atomically writes `diff_manifest.json`, `run_review_swarm_workflow.py`, and `swarm_workers.json`."""
+) -> Dict[str, Any]:
+    """Atomically writes `diff_manifest.json`, the shared workflow script, and `swarm_workers.json`."""
+    resolved_verdict = (
+        verdict_filename
+        if verdict_filename is not None
+        else resolve_expected_review_verdict_filename()
+    )
     manifest_path = base_out / "diff_manifest.json"
-    workflow_script_path = base_out / "run_review_swarm_workflow.py"
+    workflow_script_path = shared_workflow_script_path(
+        effective_root,
+        resolved_verdict,
+    )
     swarm_briefs_path = base_out / "swarm_workers.json"
+    workflow_args = {
+        "manifest_path": str(manifest_path),
+        "output_dir": str(base_out),
+        "cache_root": str(effective_root),
+    }
 
     atomic_write_text(
         manifest_path,
         json.dumps(target_manifest, indent=2, ensure_ascii=False) + "\n",
     )
-    atomic_write_text(
+    write_static_workflow_script(
         workflow_script_path,
-        generate_run_workflow_script(
-            manifest_path,
-            base_out,
-            cache_root=effective_root,
-            verdict_filename=verdict_filename,
-        ),
+        effective_root,
+        resolved_verdict,
     )
     swarm_workers = [
         {
@@ -409,6 +400,7 @@ def _write_bundle_artifacts(
     return {
         "manifest_path": str(manifest_path),
         "workflow_script_path": str(workflow_script_path),
+        "workflow_args": workflow_args,
         "swarm_briefs_path": str(swarm_briefs_path),
         "swarm_status_path": str(status_path),
     }

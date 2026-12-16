@@ -21,6 +21,7 @@ from typing import Any, Dict, Optional
 
 from commands.harness.review_swarm import prepare_review_swarm_bundle
 from commands.harness.review_swarm_cli import attach_cli_aggregation
+from commands.harness.upload_review_payload import format_run_workflow_call
 from core.actor_policy import ActorPolicy
 from lib.output import print_result
 
@@ -55,6 +56,10 @@ def run_harness_review_swarm(
             force_full=force_full,
             actor_policy=actor_policy,
         )
+        run_workflow_call = format_run_workflow_call(
+            bundle["workflow_script_path"],
+            bundle["workflow_args"],
+        )
         result_payload: Dict[str, Any] = {
             "status": "success",
             "action": "harness review-swarm",
@@ -63,8 +68,10 @@ def run_harness_review_swarm(
                 f"{bundle['review_scope']} review swarm "
                 f"(round {bundle['round_number']}, {mode}) for "
                 f"{bundle['target_type']} {bundle['target_id']} -> "
-                f"{bundle['workflow_script_path']}"
+                f"{bundle['output_dir']} "
+                f"(script: {bundle['workflow_script_path']})"
             ),
+            "run_workflow_call": run_workflow_call,
             **bundle,
         }
         if agg_from:

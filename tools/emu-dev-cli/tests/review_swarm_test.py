@@ -185,6 +185,121 @@ class ReviewSwarmTest(unittest.TestCase):
         script_text = Path(bundle["workflow_script_path"]).read_text(encoding="utf-8")
         self.assertIn("MAX_SWARM_CONCURRENCY", script_text)
         self.assertIn("filter_and_aggregate_findings", script_text)
+        self.assertEqual(
+            bundle["workflow_args"],
+            {
+                "manifest_path": bundle["manifest_path"],
+                "output_dir": bundle["output_dir"],
+                "cache_root": str(self.base_path / "harness" / "review-swarm"),
+            },
+        )
+
+    def test_workflow_script_is_shared_and_invariant_across_targets(self) -> None:
+        cache_root = self.base_path / "shared_cache"
+        base_target = {
+            "target_type": "gerrit_cl",
+            "project": "platform/hardware/google/aemu",
+            "branch": "studio-main",
+            "subject": "feat(net): Add client request helper",
+            "commit_message": "feat(net): Add client request helper\n\nBug: 485291270\n",
+            "bug_ids": ["485291270"],
+            "files": ["emulator/net/client.cc"],
+            "diff_text": "",
+            "changed_lines_by_file": {"emulator/net/client.cc": [11]},
+        }
+        first = prepare_review_swarm_bundle(
+            mode="workflow",
+            cache_root=cache_root,
+            preloaded_target={**base_target, "target_id": "43137255", "current_revision": "aaa1111"},
+        )
+        second = prepare_review_swarm_bundle(
+            mode="workflow",
+            cache_root=cache_root,
+            output_dir=cache_root / "rev_测试_🚀_é",
+            preloaded_target={**base_target, "target_id": "43137256", "current_revision": "bbb2222"},
+        )
+        expected_script = Path(first["workflow_script_path"])
+        self.assertEqual(expected_script.parent, cache_root)
+        self.assertRegex(expected_script.name, r"^run_review_swarm_workflow_[0-9a-f]{12}\.py$")
+        self.assertEqual(second["workflow_script_path"], str(expected_script))
+        self.assertNotEqual(first["workflow_args"], second["workflow_args"])
+        script_src = expected_script.read_text(encoding="utf-8")
+        self.assertNotIn("aaa1111", script_src)
+        self.assertNotIn("rev_测试_🚀_é", script_src)
+        self.assertEqual(second["workflow_args"]["output_dir"], str(cache_root / "rev_测试_🚀_é"))
+
+        import asyncio
+        indented = "\n".join(f"    {line}" for line in script_src.splitlines())
+        for bad_args in ({}, {"manifest_path": "   ", "output_dir": 123}):
+            ns: dict[str, object] = {"args": bad_args}
+            exec(compile(f"async def _run_wf():\n{indented}\n", "wf_bad_args.py", "exec"), ns)
+            with self.assertRaisesRegex(ValueError, "manifest_path, output_dir, cache_root"):
+                asyncio.run(ns["_run_wf"]())  # type: ignore[arg-type]
+
+        # Mismatched manifest_path vs output_dir must fail closed so a clean
+        # manifest cannot stamp a different commit's output directory.
+        mismatched_manifest_ns: dict[str, object] = {
+            "args": {
+                "manifest_path": first["manifest_path"],
+                "output_dir": second["output_dir"],
+                "cache_root": str(cache_root),
+            }
+        }
+        exec(
+            compile(f"async def _run_wf():\n{indented}\n", "wf_bad_manifest.py", "exec"),
+            mismatched_manifest_ns,
+        )
+        with self.assertRaisesRegex(ValueError, "does not match output_dir"):
+            asyncio.run(mismatched_manifest_ns["_run_wf"]())  # type: ignore[arg-type]
+
+        # Mismatched cache_root vs the script's baked effective_root must fail closed.
+        mismatched_cache_ns: dict[str, object] = {
+            "args": {
+                "manifest_path": second["manifest_path"],
+                "output_dir": second["output_dir"],
+                "cache_root": str(self.base_path / "other_cache"),
+            }
+        }
+        exec(
+            compile(f"async def _run_wf():\n{indented}\n", "wf_bad_cache.py", "exec"),
+            mismatched_cache_ns,
+        )
+        with self.assertRaisesRegex(ValueError, "does not match this script's cache root"):
+            asyncio.run(mismatched_cache_ns["_run_wf"]())  # type: ignore[arg-type]
+
+        # Distinct actor policies sharing the same cache_root get distinct
+        # static scripts so verdict_filename routing never clobbers across tiers.
+        human_bundle = prepare_review_swarm_bundle(
+            mode="workflow",
+            cache_root=cache_root,
+            preloaded_target={**base_target, "target_id": "43137257", "current_revision": "ccc3333"},
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN),
+        )
+        auto_bundle = prepare_review_swarm_bundle(
+            mode="workflow",
+            cache_root=cache_root,
+            preloaded_target={**base_target, "target_id": "43137258", "current_revision": "ddd4444"},
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+        )
+        self.assertNotEqual(human_bundle["workflow_script_path"], auto_bundle["workflow_script_path"])
+        self.assertIn(
+            "verdict_filename='local_review_verdict.json'",
+            Path(human_bundle["workflow_script_path"]).read_text(encoding="utf-8"),
+        )
+        self.assertIn(
+            "verdict_filename='gerrit_review_payload.json'",
+            Path(auto_bundle["workflow_script_path"]).read_text(encoding="utf-8"),
+        )
+
+        from types import MappingProxyType
+        from commands.harness.upload_review_payload import verify_cached_review_payload
+        allowed, msg = verify_cached_review_payload(
+            {**second, "workflow_args": MappingProxyType(second["workflow_args"])},
+            cache_root,
+            allow_findings=False,
+        )
+        self.assertFalse(allowed)
+        self.assertIn("rev_测试_🚀_é", msg)
 
     def test_filter_and_aggregate_drops_out_of_diff_and_duplicates(self) -> None:
         aggregated = filter_and_aggregate_findings(
@@ -249,7 +364,7 @@ class ReviewSwarmTest(unittest.TestCase):
         win_cmd = f'cd /d "{repo_dir}" & repo.cmd upload --cbr -y .'
         verdict = evaluate_upload_command(win_cmd, review_swarm_cache_root=cache_root)
         self.assertFalse(verdict[0])  # type: ignore[index]
-        head_out_dir = next(cache_root.iterdir())
+        head_out_dir = next(p for p in cache_root.iterdir() if p.is_dir())
         expected_verdict = resolve_expected_review_verdict_filename()
         (head_out_dir / expected_verdict).write_text(
             json.dumps({
@@ -302,7 +417,7 @@ class ReviewSwarmTest(unittest.TestCase):
             review_swarm_cache_root=cache_root,
         )
         self.assertFalse(first_verdict[0])  # type: ignore[index]
-        head_out_dir = next(cache_root.iterdir())
+        head_out_dir = next(p for p in cache_root.iterdir() if p.is_dir())
         (head_out_dir / resolve_expected_review_verdict_filename()).write_text(
             "{truncated", encoding="utf-8")
         corrupt_verdict = evaluate_upload_command(
@@ -378,8 +493,27 @@ class ReviewSwarmTest(unittest.TestCase):
             )
         self.assertEqual(res.get("status"), "success")
         buf.flush()
-        self.assertIn("cli_测试_🚀_é", buf.buffer.getvalue().decode("utf-8", errors="replace"))
-        wf_src = (self.base_path / "cli_测试_🚀_é" / "run_review_swarm_workflow.py").read_text(encoding="utf-8")
+        rendered_stdout = buf.buffer.getvalue().decode("utf-8", errors="replace")
+        self.assertIn("cli_测试_🚀_é", rendered_stdout)
+        from commands.harness.upload_review_payload import format_run_workflow_call
+        expected_call = format_run_workflow_call(
+            res["workflow_script_path"],
+            res["workflow_args"],
+        )
+        self.assertEqual(res.get("run_workflow_call"), expected_call)
+        self.assertIn("run_workflow_call:", rendered_stdout)
+        self.assertIn("Args=", rendered_stdout)
+        self.assertIn("cache_root", rendered_stdout)
+        self.assertIn(expected_call, rendered_stdout)
+        expected_out = self.base_path / "cli_测试_🚀_é"
+        self.assertEqual(
+            res["workflow_args"]["output_dir"],
+            str(expected_out),
+        )
+        script_path = Path(res["workflow_script_path"])
+        self.assertEqual(script_path.parent, self.base_path / "harness" / "review-swarm")
+        self.assertRegex(script_path.name, r"^run_review_swarm_workflow_[0-9a-f]{12}\.py$")
+        wf_src = script_path.read_text(encoding="utf-8")
         wf_code = compile(wf_src, "<wf>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
         self.assertTrue([c.encode("utf-8") for c in wf_code.co_consts if isinstance(c, str)])
 
@@ -499,7 +633,7 @@ class ReviewSwarmTest(unittest.TestCase):
         )
         self.assertIsNotNone(first_verdict)
         self.assertFalse(first_verdict[0])  # type: ignore[index]
-        head_out_dir = next(cache_root.iterdir())
+        head_out_dir = next(p for p in cache_root.iterdir() if p.is_dir())
         (head_out_dir /
          resolve_expected_review_verdict_filename(actor_policy)).write_text(
              json.dumps({
@@ -592,7 +726,7 @@ class ReviewSwarmTest(unittest.TestCase):
         )
         self.assertIsNotNone(first_verdict)
         self.assertFalse(first_verdict[0])  # type: ignore[index]
-        head_out_dir = next(cache_root.iterdir())
+        head_out_dir = next(p for p in cache_root.iterdir() if p.is_dir())
 
         agg_warn = filter_and_aggregate_findings(
             [
@@ -2056,7 +2190,7 @@ class ReviewSwarmTest(unittest.TestCase):
                     actor_policy=policy,
                 )
                 self.assertFalse(first[0])  # type: ignore[index]
-                head_dir = next(cache_root.iterdir())
+                head_dir = next(p for p in cache_root.iterdir() if p.is_dir())
                 (head_dir / stale_file).write_text(
                     json.dumps({
                         "notify": "OWNER",
@@ -2225,7 +2359,7 @@ class ReviewSwarmTest(unittest.TestCase):
                         return_value=auto_host):
             self._seed_clean_head_review_cache(
                 repo_dir, cache_root, actor_policy=human)
-        head_out_dir = next(cache_root.iterdir())
+        head_out_dir = next(p for p in cache_root.iterdir() if p.is_dir())
         self.assertTrue((head_out_dir / "local_review_verdict.json").is_file())
         self.assertFalse(
             (head_out_dir / "gerrit_review_payload.json").exists())

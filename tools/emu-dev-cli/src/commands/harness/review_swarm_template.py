@@ -183,6 +183,7 @@ from commands.harness.review_swarm_cli import (
     prepare_stage2_candidates,
 )
 from commands.harness.review_swarm_status import (
+    DIFF_MANIFEST_FILENAME,
     record_specialist_completion,
     write_auditing_swarm_status,
 )
@@ -202,9 +203,49 @@ try:
 except ImportError:
     _adv_parallel = None
 
-MANIFEST_PATH = Path({manifest_path})
-OUTPUT_DIR = Path({output_dir})
-CACHE_ROOT = Path({cache_root})
+_REQUIRED_WORKFLOW_ARGS = ("manifest_path", "output_dir", "cache_root")
+_invalid_args = [
+    key
+    for key in _REQUIRED_WORKFLOW_ARGS
+    if not isinstance(args.get(key), str) or not args[key].strip()
+]
+if _invalid_args:
+    _received_keys = sorted(str(key) for key in args.keys())
+    raise ValueError(
+        "Failed to start review-swarm workflow: missing or invalid "
+        "run_workflow Args keys: "
+        + ", ".join(_invalid_args)
+        + " (expected non-empty path strings for "
+        + ", ".join(_REQUIRED_WORKFLOW_ARGS)
+        + "; received keys: "
+        + repr(_received_keys)
+        + "). Pass the `workflow_args` dict returned by "
+        "`aemu_prepare_review_swarm` (or `emu-dev-cli harness review-swarm`)."
+    )
+EXPECTED_CACHE_ROOT = Path({expected_cache_root})
+MANIFEST_PATH = Path(args["manifest_path"])
+OUTPUT_DIR = Path(args["output_dir"])
+CACHE_ROOT = Path(args["cache_root"])
+_expected_manifest = (OUTPUT_DIR / DIFF_MANIFEST_FILENAME).resolve(strict=False)
+if MANIFEST_PATH.resolve(strict=False) != _expected_manifest:
+    raise ValueError(
+        "Failed to start review-swarm workflow: mismatched run_workflow Args: "
+        f"manifest_path={{str(MANIFEST_PATH)!r}} does not match "
+        f"output_dir={{str(OUTPUT_DIR)!r}} (expected "
+        f"{{str(_expected_manifest)!r}}). Pass the matching `workflow_args` "
+        "dict returned by `aemu_prepare_review_swarm` (or "
+        "`emu-dev-cli harness review-swarm`) without mixing paths across "
+        "targets."
+    )
+_expected_cache_root = EXPECTED_CACHE_ROOT.resolve(strict=False)
+if CACHE_ROOT.resolve(strict=False) != _expected_cache_root:
+    raise ValueError(
+        "Failed to start review-swarm workflow: mismatched run_workflow Args: "
+        f"cache_root={{str(CACHE_ROOT)!r}} does not match this script's "
+        f"cache root {{str(_expected_cache_root)!r}}. Use the "
+        "`workflow_script_path` and `workflow_args` returned together by "
+        "`aemu_prepare_review_swarm` (or `emu-dev-cli harness review-swarm`)."
+    )
 
 manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
 specialists = build_specialist_prompts(manifest)
