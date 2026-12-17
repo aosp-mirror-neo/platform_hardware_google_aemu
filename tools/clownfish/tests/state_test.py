@@ -123,6 +123,28 @@ class EmulatorStateTest(unittest.TestCase):
         self.assertEqual(state.clipboard_text, "snapshot-clip")
         self.assertEqual(state.posture, 1)
 
+    def test_update_location_signal_enabled_preserves_unset(self) -> None:
+        state = EmulatorState(preset="phone")
+        self.assertTrue(state.gps_signal_enabled)
+
+        # Updating coordinates without signal_enabled preserves the on state.
+        state.update_location(latitude=37.4220, longitude=-122.0840)
+        self.assertTrue(state.gps_signal_enabled)
+
+        state.update_location(signal_enabled=False)
+        self.assertFalse(state.gps_signal_enabled)
+
+        # Updating coordinates without signal_enabled preserves the off state.
+        state.update_location(latitude=52.3676, longitude=4.9041)
+        self.assertFalse(state.gps_signal_enabled)
+
+        state.update_location(signal_enabled=True)
+        self.assertTrue(state.gps_signal_enabled)
+
+        # Updating coordinates without signal_enabled preserves re-enabled on state.
+        state.update_location(latitude=52.3680, longitude=4.9045)
+        self.assertTrue(state.gps_signal_enabled)
+
     def test_advance_frame_increments_sequence_and_notifies(self) -> None:
         state = EmulatorState(preset="phone")
         initial_seq = state.frame_seq

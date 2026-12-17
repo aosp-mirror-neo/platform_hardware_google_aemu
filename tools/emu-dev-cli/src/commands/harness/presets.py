@@ -28,8 +28,8 @@ HARNESS_SWARM_PRESETS: List[Dict[str, str]] = [
         ),
         "prompt": (
             "Run `emu-dev-cli harness review-swarm` (or `aemu_prepare_review_swarm`) on the "
-            "target CL/commit, then execute the generated `run_review_swarm_workflow.py` via "
-            "`run_workflow` to fan out all 8 review specialists (`aemu-code-reviewer`) in parallel "
+            "target CL/commit, then execute the shared `run_review_swarm_workflow.py` via "
+            "`run_workflow(ScriptPath=workflow_script_path, Args=workflow_args)` to fan out all 8 review specialists (`aemu-code-reviewer`) in parallel "
             "and synthesize a diff-bounded report with `Reuse audit: N abstractions checked, "
             "M duplicates` and `Error-message audit: N sites checked, M findings`."
         ),

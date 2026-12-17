@@ -126,7 +126,7 @@ def _audit_upload_targets(
                 f"{type(exc).__name__}: {exc}. "
                 f'Call `aemu_prepare_review_swarm(target="{commit_rev}", '
                 f'repo_dir="{repo_dir}")` and execute '
-                "`run_workflow(ScriptPath=...)` before uploading.",
+                "`run_workflow(ScriptPath=..., Args=...)` before uploading.",
             )
         allowed, msg = verify_cached_review_payload(
             bundle,
