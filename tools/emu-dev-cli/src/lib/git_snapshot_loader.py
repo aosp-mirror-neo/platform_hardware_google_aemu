@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
@@ -51,9 +51,12 @@ class GitRefSnapshot:
     symbolic_refs: Mapping[str, str]
     loose_refs: frozenset[str]
     packed_refs: Mapping[str, str]
-    peeled_tags: Mapping[str, str] = MappingProxyType({})
-    heads_view: Mapping[str, str] = MappingProxyType({})
-    remotes_view: Mapping[str, str] = MappingProxyType({})
+    peeled_tags: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
+    heads_view: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
+    remotes_view: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
     used_for_each_ref_fallback: bool = False
 
     @property

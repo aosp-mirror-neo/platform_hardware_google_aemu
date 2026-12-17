@@ -26,7 +26,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Mapping, Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any, Final
 
@@ -77,7 +77,8 @@ class MarkerExtractionResult:
     """Extracted module-level ratchet markers and any parse/type errors."""
 
     markers: ModulePolicyMarkers
-    lines: Mapping[str, int] = MappingProxyType({})
+    lines: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}))
     errors: tuple[PolicyEvalError, ...] = ()
 
     def __post_init__(self) -> None:

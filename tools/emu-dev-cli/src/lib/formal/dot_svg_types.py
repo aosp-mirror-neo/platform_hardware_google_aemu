@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 from types import MappingProxyType
 from typing import Final
@@ -82,7 +82,7 @@ class DotNode:
     node_id: str
     label: str
     is_initial: bool = False
-    attributes: Mapping[str, str] = _EMPTY_ATTRS
+    attributes: Mapping[str, str] = field(default_factory=lambda: _EMPTY_ATTRS)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "node_id", str(self.node_id))
@@ -98,7 +98,7 @@ class DotEdge:
     source: str
     target: str
     label: str = ""
-    attributes: Mapping[str, str] = _EMPTY_ATTRS
+    attributes: Mapping[str, str] = field(default_factory=lambda: _EMPTY_ATTRS)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "source", str(self.source))
@@ -118,7 +118,7 @@ class DotGraph:
     nodes: tuple[DotNode, ...] = ()
     edges: tuple[DotEdge, ...] = ()
     initial_ids: frozenset[str] = frozenset()
-    attributes: Mapping[str, str] = _EMPTY_ATTRS
+    attributes: Mapping[str, str] = field(default_factory=lambda: _EMPTY_ATTRS)
     rank_groups: tuple[tuple[str, ...], ...] = ()
 
     def __post_init__(self) -> None:

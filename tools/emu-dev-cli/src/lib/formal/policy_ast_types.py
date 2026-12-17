@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import ast
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import threading
 from types import MappingProxyType
 from typing import Any, Final
@@ -89,7 +89,8 @@ class PolicyRecordCall:
 
     name: str
     args: tuple[Any, ...] = ()
-    kwargs: Mapping[str, Any] = MappingProxyType({})
+    kwargs: Mapping[str, Any] = field(
+        default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "args", tuple(self.args))
@@ -120,7 +121,8 @@ class ManifestAstResult:
     """Extracted constant glob sets parsed strictly from `manifest.py` AST."""
 
     globs: Mapping[str, frozenset[str]]
-    lines: Mapping[str, int] = MappingProxyType({})
+    lines: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}))
     errors: tuple[PolicyEvalError, ...] = ()
 
     def __post_init__(self) -> None:
@@ -190,19 +192,25 @@ class BuildBazelAnchors:
     mutated_anchors: tuple[tuple[str, int, str], ...] = ()
     duplicate_all_tests: bool = False
     duplicate_py_test_comp: bool = False
-    lines: Mapping[str, int] = MappingProxyType({})
+    lines: Mapping[str, int] = field(
+        default_factory=lambda: MappingProxyType({}))
     errors: tuple[PolicyEvalError, ...] = ()
     py_test_names: frozenset[str] = frozenset()
     all_tests_comp_ast: str | None = None
-    all_tests_locked_kwargs: Mapping[str, str] = MappingProxyType({})
-    py_test_comp_locked_kwargs: Mapping[str, str] = MappingProxyType({})
-    py_test_locked_kwargs: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+    all_tests_locked_kwargs: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
+    py_test_comp_locked_kwargs: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
+    py_test_locked_kwargs: Mapping[str, Mapping[str, str]] = field(
+        default_factory=lambda: MappingProxyType({}))
     py_test_kwargs_unpack: frozenset[str] = frozenset()
     duplicate_py_tests: frozenset[str] = frozenset()
-    js_test_locked_kwargs: Mapping[str, Mapping[str, str]] = MappingProxyType({})
+    js_test_locked_kwargs: Mapping[str, Mapping[str, str]] = field(
+        default_factory=lambda: MappingProxyType({}))
     js_test_kwargs_unpack: frozenset[str] = frozenset()
     duplicate_js_tests: frozenset[str] = frozenset()
-    locked_kwarg_helpers: Mapping[str, str] = MappingProxyType({})
+    locked_kwarg_helpers: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         for attr in _BUILD_ANCHOR_SET_FIELDS:
@@ -268,7 +276,8 @@ class RatchetDiffSnapshot:
 
     pre_texts: Mapping[str, str]
     post_texts: Mapping[str, str]
-    renamed_paths: Mapping[str, str] = MappingProxyType({})
+    renamed_paths: Mapping[str, str] = field(
+        default_factory=lambda: MappingProxyType({}))
     deleted_paths: frozenset[str] = frozenset()
     protected_boundary_globs: frozenset[str] = frozenset()
     extra_retired_paths: frozenset[str] = frozenset()
