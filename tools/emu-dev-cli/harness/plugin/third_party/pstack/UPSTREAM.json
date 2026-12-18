@@ -295,10 +295,10 @@
       "bundled_snake_dir": "statechart",
       "frontmatter_kebab_name": "statechart",
       "provenance_mode": "aemu_adapted",
-      "bundle_sha256": "7da4a80e41a7a17cd29f627b98fe2822544b723958a338488726d8b096db114e",
+      "bundle_sha256": "ab062d52f038681254cf5ce7824f6cb990da6400e069da8c28f57600cacfd978",
       "files": {
         "skills/statechart/SKILL.md": "59e3eec6cefe99fa07ef93a053ea3007fe412289bd78c9c5e6cd5252c5fd0a0a",
-        "skills/statechart/references/formal-engines-and-mapping.md": "d7935e9ebaa52aadc76e5f5963c2f560b13e240eb09dfa5f8df55157552eacfa",
+        "skills/statechart/references/formal-engines-and-mapping.md": "5503b3d0baf838d77e0b7b6b7bd3861adf665cd082a941d2a510550d09125ef7",
         "skills/statechart/references/render.md": "8cca446eb0c8f87f2ef7b97c4b149f59aacdc153134b4217c4bcde09b10ac3c4"
       }
     },

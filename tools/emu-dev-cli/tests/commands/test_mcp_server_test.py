@@ -54,6 +54,7 @@ from commands.mcp import (
     protocol_stdio,
 )
 from commands.mcp.arguments import ToolArgumentParser, build_argv, json_type_name, tool_parameters
+from core.actor_policy import ActorKind, ActorPolicy, ERROR_CODE_POLICY_DENIED
 from core.command import META_KEY_ALREADY_RENDERED, Command, CommandResult, bind_command
 from core.context import ExecutionContext
 from core.dispatcher import CliDispatcher, OutputRenderer
@@ -143,8 +144,10 @@ def _by_id(messages: list[dict[str, Any]]) -> dict[Any, dict[str, Any]]:
     return {m["id"]: m for m in messages if m.get("id") is not None}
 
 
-def _context(root: str) -> ExecutionContext:
-    return ExecutionContext.for_testing(root)
+def _context(
+    root: str, *, actor_policy: ActorPolicy | None = None
+) -> ExecutionContext:
+    return ExecutionContext.for_testing(root, actor_policy=actor_policy)
 
 
 class EchoCommand(Command[argparse.Namespace, dict[str, Any]]):
@@ -796,8 +799,9 @@ class McpToolCallTest(unittest.TestCase):
             labels={"Presubmit-Verified": 2},
         )
         gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+        autonomous = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
         with tempfile.TemporaryDirectory() as tmp:
-            ctx = _context(tmp)
+            ctx = _context(tmp, actor_policy=autonomous)
             ctx.fake_process_runner.register_prefix(
                 [gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"],
                 ProcessResult(args=(gob_curl,), returncode=0, stdout=")]}'\n" + json.dumps(detail)),
@@ -810,6 +814,93 @@ class McpToolCallTest(unittest.TestCase):
             sent = ctx.fake_chat_service.sent_dms
             self.assertEqual(len(sent), 1)
             self.assertIn(UNICODE_TEXT, sent[0].message)
+
+    def test_actor_policy_blocks_remote_mutations_and_allows_passive_watch_over_mcp(
+        self,
+    ) -> None:
+        gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+        detail = stack_change(43386500, labels={"Presubmit-Verified": 2})
+        unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True
+        )
+        ambiguous = ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)
+        failed_role = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False
+        )
+        for label, policy in (
+            ("human", unlocked_human),
+            ("human_locked", locked_human),
+            ("ambiguous", ambiguous),
+            ("failed_role", failed_role),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                ctx = _context(tmp, actor_policy=policy)
+                ctx.fake_process_runner.register_prefix(
+                    [gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"],
+                    ProcessResult(
+                        args=(gob_curl,),
+                        returncode=0,
+                        stdout=")]}'\n" + json.dumps([detail]),
+                    ),
+                )
+                blocked_tools: list[tuple[str, dict[str, object]]] = [
+                    ("gerrit_ping_for_review", {"cl": "43386500", "to": "joshuaduong"}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "once": True, "no_rebase": False}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "ping": ["joshuaduong"]}),
+                    ("gerrit_stack_watch", {"cl": "43386500", "ping_reviewers": True}),
+                ]
+                if not policy.can_review_gerrit:
+                    blocked_tools.insert(
+                        0, ("gerrit_reply", {"cl": "43386500", "message": "Done."})
+                    )
+                for tool_name, args in blocked_tools:
+                    messages = run_session(
+                        _initialize(),
+                        _call(2, tool_name, args),
+                        tools=build_tool_catalog(),
+                        ctx=ctx,
+                    )
+                    res = _tool_result(messages, 2)
+                    self.assertTrue(res["isError"], (label, tool_name, res))
+                    self.assertIn(ERROR_CODE_POLICY_DENIED, json.dumps(res))
+
+                passive_msgs = run_session(
+                    _initialize(),
+                    _call(3, "gerrit_stack_watch", {"cl": "43386500", "once": True, "no_rebase": True}),
+                    tools=build_tool_catalog(),
+                    ctx=ctx,
+                )
+                passive_res = _tool_result(passive_msgs, 3)
+                self.assertFalse(passive_res["isError"], passive_res)
+                self.assertEqual(ctx.fake_chat_service.sent_dms, [])
+
+        # Unlocked verified HUMAN is allowed interactive gerrit_reply (notify=OWNER).
+        from lib.gerrit_api import GerritClient
+
+        posted_calls: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+        orig_request_json = GerritClient._request_json
+
+        def _fake_post_json(self: Any, *args: Any, **kwargs: Any) -> dict[str, Any]:
+            del self
+            posted_calls.append((args, kwargs))
+            return {}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ctx = _context(tmp, actor_policy=unlocked_human)
+            GerritClient._request_json = _fake_post_json  # type: ignore[method-assign]
+            try:
+                messages = run_session(
+                    _initialize(),
+                    _call(2, "gerrit_reply", {"cl": "43386500", "message": "Done."}),
+                    tools=build_tool_catalog(),
+                    ctx=ctx,
+                )
+            finally:
+                GerritClient._request_json = orig_request_json  # type: ignore[method-assign]
+            reply_res = _tool_result(messages, 2)
+            self.assertFalse(reply_res["isError"], reply_res)
+            self.assertEqual(len(posted_calls), 1)
 
 
 class McpCancellationTest(unittest.TestCase):
@@ -890,7 +981,10 @@ class McpCancellationTest(unittest.TestCase):
         polled = threading.Event()
         gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
         detail = stack_change(43386500, labels={"Presubmit-Verified": 0})
-        ctx = _context(self._tmp.name)
+        ctx = _context(
+            self._tmp.name,
+            actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+        )
 
         def on_poll(call: Any) -> ProcessResult:
             polled.set()

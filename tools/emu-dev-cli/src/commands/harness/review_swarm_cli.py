@@ -39,42 +39,28 @@ from commands.harness.review_history import (
     build_wave_metrics,
     persist_iteration_and_metrics,
 )
+from commands.harness.review_swarm_artifacts import (
+    REPORT_MD_FILENAME,
+    write_review_swarm_verdict_artifacts,
+)
 from commands.harness.review_swarm_status import (
     GERRIT_REVIEW_PAYLOAD_FILENAME as GERRIT_PAYLOAD_FILENAME,
     REVIEW_SWARM_SUBDIR,
     write_completed_swarm_status,
 )
-from commands.harness.review_targets import atomic_write_text
+from commands.harness.review_targets import build_swarm_target_dir_name
+from core.actor_policy import (
+    ActorPolicy,
+    REVIEW_VERDICT_GERRIT_FILENAME,
+    resolve_expected_review_verdict_filename,
+)
 from lib.formal.receipt_schema import sanitize_target_id
 from lib.formal.stage0_tree_checks_candidates import (
     IndexedBlockingCandidate,
     index_specialist_output_candidates,
 )
 
-REPORT_MD_FILENAME: Final[str] = "review_swarm_report.md"
 JSON_INDENT_SPACES: Final[int] = 2
-
-
-def _write_report_and_payload(
-    target_dir: Path,
-    markdown_report: str,
-    gerrit_payload: Mapping[str, Any],
-    *,
-    payload_text: str | None = None,
-) -> tuple[Path, Path, str]:
-    """Atomically writes markdown report and Gerrit review payload to `target_dir`."""
-    target_dir.mkdir(parents=True, exist_ok=True)
-    report_md_path = target_dir / REPORT_MD_FILENAME
-    gerrit_json_path = target_dir / GERRIT_PAYLOAD_FILENAME
-    serialized = (
-        payload_text if payload_text is not None else json.dumps(
-            gerrit_payload,
-            indent=JSON_INDENT_SPACES,
-            ensure_ascii=False,
-        ) + "\n")
-    atomic_write_text(report_md_path, markdown_report)
-    atomic_write_text(gerrit_json_path, serialized)
-    return report_md_path, gerrit_json_path, serialized
 
 
 def persist_cli_aggregated_artifacts(
@@ -83,6 +69,8 @@ def persist_cli_aggregated_artifacts(
     raw_outputs: list[dict[str, Any]],
     aggregated: dict[str, Any],
     metrics: dict[str, Any],
+    *,
+    actor_policy: ActorPolicy | None = None,
 ) -> None:
     """Writes report/payload artifacts and persists round history and telemetry."""
     raw_out = result_payload.get("output_dir")
@@ -97,27 +85,35 @@ def persist_cli_aggregated_artifacts(
             "or Path and retry."
         )
     out_dir_path = Path(out_dir_str)
-    report_md_path, gerrit_json_path, payload_text = _write_report_and_payload(
-        out_dir_path,
-        aggregated["markdown_report"],
-        aggregated["gerrit_review_payload"],
-    )
-
+    verdict_filename = resolve_expected_review_verdict_filename(actor_policy)
     cache_root = get_harness_base_dir() / REVIEW_SWARM_SUBDIR
-    safe_id = sanitize_target_id(str(result_payload.get("target_id") or "HEAD"))
+    safe_id = build_swarm_target_dir_name(
+        str(result_payload.get("target_id") or "HEAD"),
+        target_type=(
+            result_payload.get("target_type") or manifest.get("target_type")
+        ),
+        current_revision=(
+            result_payload.get("current_revision")
+            or manifest.get("current_revision")
+        ),
+    )
     default_cache_out = cache_root / safe_id
-    if out_dir_path.resolve() != default_cache_out.resolve():
-        _write_report_and_payload(
-            default_cache_out,
-            aggregated["markdown_report"],
-            aggregated["gerrit_review_payload"],
-            payload_text=payload_text,
+    report_md_path, verdict_json_path, verdict_filename = (
+        write_review_swarm_verdict_artifacts(
+            out_dir_path,
+            aggregated,
+            verdict_filename=verdict_filename,
+            mirror_dir=default_cache_out,
         )
+    )
 
     metrics_path = persist_iteration_and_metrics(
         out_dir_path, cache_root, manifest, raw_outputs, aggregated, metrics)
     result_payload["report_md_path"] = str(report_md_path)
-    result_payload["gerrit_json_path"] = str(gerrit_json_path)
+    result_payload["verdict_filename"] = verdict_filename
+    result_payload["verdict_json_path"] = str(verdict_json_path)
+    if verdict_filename == REVIEW_VERDICT_GERRIT_FILENAME:
+        result_payload["gerrit_json_path"] = str(verdict_json_path)
     result_payload["metrics_path"] = str(metrics_path)
 
 
@@ -125,6 +121,8 @@ def attach_cli_aggregation(
     result_payload: dict[str, Any],
     agg_from: str,
     changed_lines: dict[str, Any],
+    *,
+    actor_policy: ActorPolicy | None = None,
 ) -> None:
     """Loads specialist outputs from `agg_from`, writes artifacts, and attaches results."""
     raw_outputs = json.loads(Path(agg_from).read_text(encoding="utf-8"))
@@ -166,7 +164,13 @@ def attach_cli_aggregation(
     )
     if str(result_payload.get("output_dir") or "").strip():
         persist_cli_aggregated_artifacts(
-            result_payload, manifest, raw_outputs, aggregated, metrics)
+            result_payload,
+            manifest,
+            raw_outputs,
+            aggregated,
+            metrics,
+            actor_policy=actor_policy,
+        )
     result_payload["aggregated"] = aggregated
     result_payload["summary"] = (
         f"Aggregated {aggregated['total_findings']} diff-bounded finding(s) | "
@@ -223,6 +227,9 @@ def finalize_swarm_wave(
     aggregated: dict[str, Any],
     stage2_counts: Mapping[str, int],
     wall_clock_sec: float,
+    *,
+    verdict_filename: str | None = None,
+    actor_policy: ActorPolicy | None = None,
 ) -> tuple[Path, Path, Path, dict[str, Any]]:
     """Renders markdown once with telemetry, writes artifacts, and records history."""
     final_funnel = build_stage_funnel(
@@ -242,15 +249,16 @@ def finalize_swarm_wave(
         dropped_duplicates=aggregated["dropped_duplicates"],
         metrics=metrics,
     )
-    report_md_path, gerrit_json_path, _ = _write_report_and_payload(
+    report_md_path, verdict_json_path, _ = write_review_swarm_verdict_artifacts(
         output_dir,
-        aggregated["markdown_report"],
-        aggregated["gerrit_review_payload"],
+        aggregated,
+        verdict_filename=verdict_filename,
+        actor_policy=actor_policy,
     )
     metrics_path = persist_iteration_and_metrics(
         output_dir, cache_root, manifest, raw_results, aggregated, metrics)
     write_completed_swarm_status(output_dir, status_doc, aggregated, metrics)
-    return report_md_path, gerrit_json_path, metrics_path, metrics
+    return report_md_path, verdict_json_path, metrics_path, metrics
 
 
 __all__ = [

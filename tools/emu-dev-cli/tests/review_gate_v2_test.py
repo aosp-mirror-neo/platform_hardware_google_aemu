@@ -39,6 +39,7 @@ from commands.harness.review_aggregation import (
 )
 from commands.harness.review_history import load_recent_swarm_metrics
 from commands.harness.review_swarm import prepare_review_swarm_bundle
+from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
 from lib.commit_file_provider import (
     CommitFileProviderError,
     GitBlobCommitFileProvider,
@@ -612,11 +613,16 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
                 cwd=repo.path,
                 check=True,
             )
+            advisory_policy = ActorPolicy.for_testing(
+                actor_kind=ActorKind.HUMAN,
+                state_gate_mode=StateGateMode.ADVISORY,
+            )
             with mock.patch.dict(os.environ, {"AEMU_STAGE0_ONLY_MAX_CODE_LINES": "1"}):
                 del_bundle = prepare_review_swarm_bundle(
                     commit="HEAD",
                     repo_dir=repo.path,
                     cache_root=self.base_path / "del_cache_1",
+                    actor_policy=advisory_policy,
                 )
             self.assertEqual(del_bundle["code_lines_changed"], 5)
             self.assertEqual(del_bundle["risk_tier"], "lite")
@@ -722,6 +728,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
 
             indented = "\n".join(f"    {line}" for line in script_src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _name: None,
@@ -808,6 +815,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
             script_src = Path(bundle["workflow_script_path"]).read_text(encoding="utf-8")
             indented = "\n".join(f"    {line}" for line in script_src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _name: None,
@@ -819,7 +827,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
 
             self.assertTrue(any("Stage 2 verifier failed" in m for m in logged))
             payload = json.loads(
-                (Path(bundle["output_dir"]) / "gerrit_review_payload.json").read_text(encoding="utf-8")
+                (Path(bundle["output_dir"]) / bundle["verdict_filename"]).read_text(encoding="utf-8")
             )
             self.assertIn("guard.cc", payload["comments"])
             self.assertEqual(payload["comments"]["guard.cc"][0]["side"], "PARENT")
@@ -1095,6 +1103,7 @@ class ReviewGateV2IntegrationTest(unittest.TestCase):
             src = Path(bundle["workflow_script_path"]).read_text(encoding="utf-8")
             indented = "\n".join(f"    {ln}" for ln in src.splitlines())
             ns: dict[str, Any] = {
+                "args": bundle["workflow_args"],
                 "agent": _fake_agent,
                 "parallel": _fake_parallel,
                 "phase": lambda _n: None,

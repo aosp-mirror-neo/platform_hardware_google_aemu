@@ -32,6 +32,7 @@ import urllib.error
 import urllib.request
 
 from clients.agent_runtime_service import FakeAgentRuntimeService, ProdAgentRuntimeService
+from core.errors import AuthError, FormalGateError
 from core.process import FakeProcessRunner
 from core.web import (
     AgentProxy,
@@ -373,6 +374,34 @@ class JsonRequestHandlerAndServerLifecycleTest(unittest.TestCase):
             ),
         )
         router.add_get("/api/ping", lambda h, r: h.send_json({"pong": r.query_str("echo")}))
+        router.add_get(
+            "/api/auth-denied",
+            lambda _h, _r: (_ for _ in ()).throw(
+                AuthError(
+                    "blocked auth",
+                    error_code="ACTOR_POLICY_DENIED",
+                    remediation="use role agent",
+                )
+            ),
+        )
+        router.add_get(
+            "/api/formal-gated",
+            lambda _h, _r: (_ for _ in ()).throw(
+                FormalGateError(
+                    "blocked gate",
+                    error_code="ACTOR_POLICY_DENIED",
+                    remediation="run verification",
+                )
+            ),
+        )
+        router.add_get(
+            "/api/bad-value",
+            lambda _h, _r: (_ for _ in ()).throw(ValueError("bad query")),
+        )
+        router.add_get(
+            "/api/boom",
+            lambda _h, _r: (_ for _ in ()).throw(RuntimeError("internal boom")),
+        )
         router.add_post("/api/echo", lambda h, r: h.send_json({"got": dict(r.body)}))
 
         class TestHandler(JsonRequestHandler):
@@ -523,6 +552,31 @@ class JsonRequestHandlerAndServerLifecycleTest(unittest.TestCase):
                 urllib.request.urlopen(opt_req, timeout=5)
             self.assertEqual(opt_ctx.exception.code, 403)
             opt_ctx.exception.close()
+
+            for path, expected_msg, expected_rem in (
+                ("/api/auth-denied", "blocked auth", "use role agent"),
+                ("/api/formal-gated", "blocked gate", "run verification"),
+            ):
+                get_req = urllib.request.Request(
+                    f"{base}{path}", headers={UI_TOKEN_HEADER: "tok-123"}
+                )
+                with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                    urllib.request.urlopen(get_req, timeout=5)
+                self.assertEqual(err_ctx.exception.code, 403)
+                err_body = json.loads(err_ctx.exception.read().decode("utf-8"))
+                err_ctx.exception.close()
+                self.assertEqual(err_body["error"], expected_msg)
+                self.assertEqual(err_body["error_code"], "ACTOR_POLICY_DENIED")
+                self.assertEqual(err_body["remediation"], expected_rem)
+
+            for path, expected_code in (("/api/bad-value", 400), ("/api/boom", 500)):
+                get_req = urllib.request.Request(
+                    f"{base}{path}", headers={UI_TOKEN_HEADER: "tok-123"}
+                )
+                with self.assertRaises(urllib.error.HTTPError) as err_ctx:
+                    urllib.request.urlopen(get_req, timeout=5)
+                self.assertEqual(err_ctx.exception.code, expected_code)
+                err_ctx.exception.close()
         finally:
             httpd.shutdown()
             httpd.server_close()

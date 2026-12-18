@@ -42,6 +42,7 @@ class SetupOptions:
     skip_gcs: bool = False
     skip_deploy: bool = False
     skip_gerrit_watcher: bool = False
+    skip_setup_script: bool = False
     update_hub: bool = False
     clone_memory: bool = False
     clone_memory_from: str | None = None
@@ -229,6 +230,122 @@ def build_legacy_authorized_group_csv(
         if token not in entries:
             entries.append(token)
     return ",".join(entries)
+
+
+def _stock_manual_action(
+    title: str, action: str, mask_field: str
+) -> ManualAction:
+    return ManualAction(
+        title=title,
+        summary=(
+            f"Roster has no fleet.setup.blueprint_patch_target; {action} "
+            f"via otto_blueprint.deploy(..., update_mask=[{mask_field!r}])."
+        ),
+    )
+
+
+def build_otto_patch_command(
+    blaze_cmd: str,
+    roster: OttoRoster,
+    agent: AgentEntry,
+    *,
+    has_stored_audience: bool,
+    attach_gerrit_sidecar: bool,
+    attach_setup_script: bool,
+    dry_run: bool,
+    stock_target: str,
+) -> tuple[list[str], list[ManualAction]]:
+    """Builds the narrow-mask Otto blueprint patch command (never force-renews)."""
+    setup_cfg = roster.fleet.setup
+    mdb_groups, mdb_users = build_team_principals(agent, roster)
+    skills = roster.merged_skills(agent)
+    manual_actions: list[ManualAction] = []
+
+    if setup_cfg.blueprint_patch_target:
+        cmd = [
+            blaze_cmd,
+            "run",
+            setup_cfg.blueprint_patch_target,
+            "--",
+            f"--identity={agent.ldap}",
+            f"--display_name={agent.name}",
+        ]
+        for grp in mdb_groups:
+            cmd.append(f"--add_team_group={grp}")
+        for user in mdb_users:
+            cmd.append(f"--add_team_user={user}")
+        if not has_stored_audience:
+            cmd.append("--default_audience=CONTACTS_ONLY")
+        if agent.mention_only is True:
+            cmd.append("--only_reply_when_mentioned=true")
+            cmd.append("--filter_by_gchat_notification_settings=true")
+            for arm in setup_cfg.mention_only_forced_arms:
+                cmd.append(f"--add_forced_arm={arm}")
+        elif agent.mention_only is False:
+            cmd.append("--only_reply_when_mentioned=false")
+        if attach_gerrit_sidecar and setup_cfg.gerrit_sidecar_path:
+            cmd.append(f"--add_custom_sidecar={setup_cfg.gerrit_sidecar_path}")
+        if attach_setup_script and setup_cfg.capsule_bootstrap_script:
+            cmd.append(
+                f"--capsule_bootstrap_script={setup_cfg.capsule_bootstrap_script}"
+            )
+        for skill in skills:
+            cmd.append(f"--add_skill={skill}")
+        if dry_run:
+            cmd.append("--dry_run")
+        return cmd, manual_actions
+
+    auth_csv = build_legacy_authorized_group_csv(mdb_groups, mdb_users)
+    cmd = [
+        blaze_cmd,
+        "run",
+        stock_target,
+        "--",
+        f"--identity={agent.ldap}",
+        f"--display_name={agent.name}",
+        f"--authorized_group={auth_csv}",
+    ]
+    if agent.mention_only is True:
+        cmd.append("--only_reply_when_mentioned=true")
+        if setup_cfg.mention_only_forced_arms:
+            cmd.append(f"--forced_arms={','.join(setup_cfg.mention_only_forced_arms)}")
+        manual_actions.append(
+            _stock_manual_action(
+                "Set gchat_config.filter_by_gchat_notification_settings",
+                "set gchat_config.filter_by_gchat_notification_settings=true",
+                "gchat_config",
+            )
+        )
+    elif agent.mention_only is False:
+        cmd.append("--only_reply_when_mentioned=false")
+    if attach_gerrit_sidecar and setup_cfg.gerrit_sidecar_path:
+        manual_actions.append(
+            _stock_manual_action(
+                "Attach Gerrit watcher sidecar",
+                f"merge Sidecar(path={setup_cfg.gerrit_sidecar_path!r}) into stored custom_sidecars",
+                "custom_sidecars",
+            )
+        )
+    if attach_setup_script and setup_cfg.capsule_bootstrap_script:
+        manual_actions.append(
+            _stock_manual_action(
+                "Attach capsule bootstrap setup_script",
+                f"merge capsule bootstrap script {setup_cfg.capsule_bootstrap_script!r} into stored setup_script",
+                "setup_script",
+            )
+        )
+    if skills:
+        skill_list = ", ".join(repr(skill) for skill in skills)
+        manual_actions.append(
+            _stock_manual_action(
+                "Attach Otto skills",
+                f"merge skills [{skill_list}] into stored skills",
+                "skills",
+            )
+        )
+    if dry_run:
+        cmd.append("--dry_run")
+    return cmd, manual_actions
 
 
 def build_source_precheck_comment(

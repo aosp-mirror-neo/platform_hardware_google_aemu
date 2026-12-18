@@ -101,7 +101,8 @@ class LanguageTokenNormalizer:
         default_factory=YamlIndentationNormalizer)
     clike_normalizer: CLikeLexicalNormalizer = field(
         default_factory=CLikeLexicalNormalizer)
-    extension_to_language: Mapping[str, str] = SUPPORTED_EXTENSION_TO_LANGUAGE
+    extension_to_language: Mapping[str, str] = field(
+        default_factory=lambda: SUPPORTED_EXTENSION_TO_LANGUAGE)
 
     def __post_init__(self) -> None:
         validate_max_bytes(self.default_max_bytes)

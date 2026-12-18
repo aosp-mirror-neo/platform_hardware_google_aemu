@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Mapping, Sequence, Set as AbstractSet
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Final
 
@@ -52,7 +52,8 @@ class CompanionSpecBundle:
     companion_next_op: str
     progress_ops: Mapping[str, str]
     disjunct_to_progress: Mapping[str, str]
-    var_progress_ops: Mapping[tuple[str, str], str] = MappingProxyType({})
+    var_progress_ops: Mapping[tuple[str, str], str] = field(
+        default_factory=lambda: MappingProxyType({}))
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "progress_ops",

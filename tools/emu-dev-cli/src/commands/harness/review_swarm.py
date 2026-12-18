@@ -59,8 +59,13 @@ from commands.harness.review_history import (
     build_wave_metrics,
     persist_iteration_and_metrics,
 )
+from commands.harness.review_swarm_artifacts import (
+    generate_run_workflow_script,
+    shared_workflow_script_path,
+    write_review_swarm_verdict_artifacts,
+    write_static_workflow_script,
+)
 from commands.harness.review_swarm_status import (
-    GERRIT_REVIEW_PAYLOAD_FILENAME,
     REVIEW_SWARM_SUBDIR,
     write_completed_swarm_status,
     write_initial_swarm_status,
@@ -77,6 +82,7 @@ from commands.harness.review_targets import (
     COMMIT_MSG_FILE,
     DEFAULT_GERRIT_HOST,
     atomic_write_text,
+    build_swarm_target_dir_name,
     extract_bug_ids_from_commit_msg,
     fetch_gerrit_cl_target,
     fetch_git_commit_target,
@@ -84,6 +90,11 @@ from commands.harness.review_targets import (
     parse_unified_diff_changed_lines,
     resolve_git_repo_dir,
     serialize_changed_lines,
+)
+from core.actor_policy import (
+    ActorPolicy,
+    resolve_actor_policy,
+    resolve_expected_review_verdict_filename,
 )
 from lib.commit_dialect_inputs import (
     expand_repo_path,
@@ -119,11 +130,14 @@ REVIEW_SWARM_SPECIALISTS: List[Dict[str, str]] = [
         "model": "inherit",
         "workflow_mapping": "review-duplication",
         "focus": (
-            "Enumerate every new class, helper, parser, server, client, or `Fake*` test double in "
-            "the diff (production and test code included) and check `//emulator/libs/*` "
+            "Enumerate every new class, helper, parser, server, client, QOM type, or `Fake*` "
+            "test double in the diff (production and test code included) and check "
+            "`//emulator/libs/*` "
             f"({_REUSABLE_LIBS_PROMPT_LIST}), "
-            "`aemu`, and Abseil for existing implementations. Set `checked_count` to the number of "
-            "new abstractions audited and `duplicate_count` to the number of duplicates found."
+            "`aemu`, Abseil, `third_party/qemu` base classes (e.g., `TYPE_VIRTIO_INPUT_HID`), "
+            "and sibling plugin devices for existing implementations. Set `checked_count` to "
+            "the number of new abstractions audited and `duplicate_count` to the number of "
+            "duplicates found."
         ),
     },
     {
@@ -139,16 +153,20 @@ REVIEW_SWARM_SPECIALISTS: List[Dict[str, str]] = [
     },
     {
         "name": "control-flow-auditor",
-        "role": "Control-Flow & Logic Auditor",
-        "model": "flash",
+        "role": "Control-Flow, Contracts & QEMU Parity Auditor",
+        "model": "inherit",
         "workflow_mapping": "review-control-flow",
         "focus": (
             "Audit added/modified code for (1) functional logic, off-by-one, wrong state-machine "
-            "transitions, wrong API/caller contracts, and broken `BUILD.bazel` target dependencies "
-            "(use category `logic`, `contracts`, or `build` and `severity: \"blocking\"` for verified "
-            "defects), and (2) control-flow complexity (`review-control-flow`: 3+ levels of nested "
-            "conditionals/loops, missing early-return guard clauses, complex compound boolean "
-            "expressions; use category `complexity` and `severity: \"warning\"` or `\"nit\"`)."
+            "transitions, wrong API/caller contracts, broken `BUILD.bazel` target dependencies, "
+            "and QEMU/VirtIO device parity (missing `QemuInputHandler` HMP/QMP/VNC wiring across "
+            "x86_64/ARM64, advertised `EV_*` capability without a handler, missing `runstate_get()` "
+            "pause guard or `active_generation` reset resync, and silent cross-device snapshot load "
+            "mismatches; use category `logic`, `contracts`, or `build` and `severity: \"blocking\"` "
+            "for verified defects), and (2) control-flow complexity (`review-control-flow`: 3+ "
+            "levels of nested conditionals/loops, missing early-return guard clauses, complex "
+            "compound boolean expressions; use category `complexity` and `severity: \"warning\"` "
+            "or `\"nit\"`)."
         ),
     },
     {
@@ -302,22 +320,6 @@ def build_specialist_prompts(
     return prompts
 
 
-def generate_run_workflow_script(
-    manifest_path: Path,
-    output_dir: Path,
-    cache_root: Optional[Path] = None,
-) -> str:
-    """Generates a single-wave 8-agent `run_workflow` Python script with atomic output writes."""
-    repo_src_dir = Path(__file__).resolve().parents[2]
-    resolved_cache = cache_root if cache_root is not None else output_dir.parent
-    return WORKFLOW_SCRIPT_TEMPLATE.format(
-        repo_src_dir=repr(str(repo_src_dir)),
-        manifest_path=repr(str(manifest_path)),
-        output_dir=repr(str(output_dir)),
-        cache_root=repr(str(resolved_cache)),
-    )
-
-
 def _resolve_target_manifest(
     cl: Optional[str],
     commit: Optional[str],
@@ -350,19 +352,35 @@ def _write_bundle_artifacts(
     effective_root: Path,
     target_manifest: Dict[str, Any],
     specialists: List[Dict[str, Any]],
-) -> Dict[str, str]:
-    """Atomically writes `diff_manifest.json`, `run_review_swarm_workflow.py`, and `swarm_workers.json`."""
+    *,
+    verdict_filename: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Atomically writes `diff_manifest.json`, the shared workflow script, and `swarm_workers.json`."""
+    resolved_verdict = (
+        verdict_filename
+        if verdict_filename is not None
+        else resolve_expected_review_verdict_filename()
+    )
     manifest_path = base_out / "diff_manifest.json"
-    workflow_script_path = base_out / "run_review_swarm_workflow.py"
+    workflow_script_path = shared_workflow_script_path(
+        effective_root,
+        resolved_verdict,
+    )
     swarm_briefs_path = base_out / "swarm_workers.json"
+    workflow_args = {
+        "manifest_path": str(manifest_path),
+        "output_dir": str(base_out),
+        "cache_root": str(effective_root),
+    }
 
     atomic_write_text(
         manifest_path,
         json.dumps(target_manifest, indent=2, ensure_ascii=False) + "\n",
     )
-    atomic_write_text(
+    write_static_workflow_script(
         workflow_script_path,
-        generate_run_workflow_script(manifest_path, base_out, cache_root=effective_root),
+        effective_root,
+        resolved_verdict,
     )
     swarm_workers = [
         {
@@ -382,6 +400,7 @@ def _write_bundle_artifacts(
     return {
         "manifest_path": str(manifest_path),
         "workflow_script_path": str(workflow_script_path),
+        "workflow_args": workflow_args,
         "swarm_briefs_path": str(swarm_briefs_path),
         "swarm_status_path": str(status_path),
     }
@@ -398,8 +417,12 @@ def prepare_review_swarm_bundle(
     branch_hint: Optional[str] = None,
     target: Optional[str] = None,
     force_full: bool = False,
+    actor_policy: Optional[ActorPolicy] = None,
 ) -> Dict[str, Any]:
     """Prepares the diff manifest, specialist prompts, and `run_workflow` script."""
+    policy = actor_policy if actor_policy is not None else resolve_actor_policy()
+    policy.validate_no_gate_bypass()
+    verdict_filename = resolve_expected_review_verdict_filename(policy)
     explicit_repo = optional_repo_path(repo_dir)
     manifest_repo_arg = (
         expand_repo_path(explicit_repo, resolve=False)
@@ -415,11 +438,10 @@ def prepare_review_swarm_bundle(
         branch_hint=branch_hint,
     )
     target_id = str(raw_manifest.get("target_id") or "HEAD")
-    rev_id = str(raw_manifest.get("current_revision") or "").strip()
-    safe_id = (
-        f"{sanitize_target_id(target_id)}_{sanitize_target_id(rev_id)}"
-        if raw_manifest.get("target_type") == "gerrit_cl" and rev_id
-        else sanitize_target_id(target_id)
+    safe_id = build_swarm_target_dir_name(
+        target_id,
+        target_type=raw_manifest.get("target_type"),
+        current_revision=raw_manifest.get("current_revision"),
     )
     effective_root = cache_root if cache_root is not None else (get_harness_base_dir() / REVIEW_SWARM_SUBDIR)
     target_manifest = apply_incremental_history(raw_manifest, effective_root, force_full=force_full)
@@ -449,10 +471,16 @@ def prepare_review_swarm_bundle(
     base_out.mkdir(parents=True, exist_ok=True)
 
     specialists = build_specialist_prompts(target_manifest, repo_dir=stage_repo_dir)
-    paths = _write_bundle_artifacts(base_out, effective_root, target_manifest, specialists)
+    paths = _write_bundle_artifacts(
+        base_out,
+        effective_root,
+        target_manifest,
+        specialists,
+        verdict_filename=verdict_filename,
+    )
     if (
         tier_info["risk_tier"] in ("stage0_only", "stage0_blocked")
-        and not (base_out / GERRIT_REVIEW_PAYLOAD_FILENAME).is_file()
+        and not (base_out / verdict_filename).is_file()
     ):
         stage0_outputs = tier_info["stage0_outputs"]
         stage0_metrics = build_wave_metrics(target_manifest, stage0_outputs, 0.01)
@@ -462,10 +490,10 @@ def prepare_review_swarm_bundle(
             metrics=stage0_metrics,
             removed_lines_by_file=resolve_manifest_removed_lines(target_manifest),
         )
-        atomic_write_text(base_out / "review_swarm_report.md", aggregated["markdown_report"])
-        atomic_write_text(
-            base_out / GERRIT_REVIEW_PAYLOAD_FILENAME,
-            json.dumps(aggregated["gerrit_review_payload"], indent=2, ensure_ascii=False) + "\n",
+        write_review_swarm_verdict_artifacts(
+            base_out,
+            aggregated,
+            verdict_filename=verdict_filename,
         )
         if target_manifest.get("review_scope") != "incremental":
             persist_iteration_and_metrics(
@@ -487,6 +515,7 @@ def prepare_review_swarm_bundle(
         "changed_lines_by_file": target_manifest.get("changed_lines_by_file") or {},
         "removed_lines_by_file": target_manifest.get("removed_lines_by_file") or {},
         "specialist_count": len(specialists), "specialists": spec_meta,
+        "verdict_filename": verdict_filename,
         **paths, "output_dir": str(base_out),
     }
 

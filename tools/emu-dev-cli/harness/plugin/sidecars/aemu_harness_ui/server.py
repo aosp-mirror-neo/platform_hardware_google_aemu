@@ -153,6 +153,7 @@ def _load_understand_prove_presenter() -> Optional[ModuleType]:
         return None
 
 
+core_actor_policy = _import_src_module("core.actor_policy")
 core_web = _import_src_module("core.web")
 workflow_state_summary = _import_src_module("lib.workflow_state_summary")
 commit_dialects = _import_src_module("lib.commit_dialects")
@@ -399,15 +400,53 @@ def _run_sidecar_agentapi(args: List[str], project_id: Optional[str] = None) -> 
     return json.loads(out) if out else {}
 
 
-_INDEX_HTML_PATH: Path = Path(__file__).with_name("index.html")
+INDEX_HTML_PATH: Path = Path(__file__).with_name("index.html")
 
 
-def _render_harness_index_html() -> str:
-    """Loads `index.html`, inlines `preload.js`, and injects the tab."""
-    html = core_web.render_html_shell(
-        _INDEX_HTML_PATH,
-        inline_preload=True,
-        inline_preview_sandbox=False,
+def build_actor_policy_context(actor_policy: Any = None) -> Dict[str, Any]:
+    """Returns ActorPolicy-derived verdict filename, workflow, and gating flags."""
+    policy = (
+        actor_policy
+        if actor_policy is not None
+        else core_actor_policy.resolve_actor_policy()
+    )
+    verdict_filename = core_actor_policy.resolve_expected_review_verdict_filename(policy)
+    can_mutate_remote = bool(policy.can_mutate_remote)
+    can_review_gerrit = bool(policy.can_review_gerrit)
+    wf_name = core_actor_policy.resolve_address_review_workflow_name(policy)
+    wf_label = (
+        "💬 Address Gerrit Review" if can_review_gerrit else "💬 Address Review (Local)"
+    )
+    return {
+        "actor_kind": policy.actor_kind.value,
+        "state_gate_mode": policy.state_gate_mode.value,
+        "can_mutate_remote": can_mutate_remote,
+        "can_review_gerrit": can_review_gerrit,
+        "allow_remote_gerrit_staging": can_mutate_remote,
+        "verdict_filename": verdict_filename,
+        "address_review_workflow": wf_name,
+        "address_review_label": wf_label,
+    }
+
+
+def _render_harness_index_html(actor_policy: Any = None) -> str:
+    """Loads `index.html`, inlines `preload.js` and `ActorPolicy`, and injects the tab."""
+    try:
+        html = core_web.render_html_shell(
+            INDEX_HTML_PATH,
+            inline_preload=True,
+            inline_preview_sandbox=False,
+        )
+    except OSError as exc:
+        raise FileNotFoundError(
+            f"aemu-harness sidecar cannot find '{INDEX_HTML_PATH}': {exc}. "
+            "Re-run 'emu-dev-cli harness install' to restore it."
+        ) from exc
+    policy_ctx = build_actor_policy_context(actor_policy)
+    html = (
+        html.replace("__ACTOR_POLICY_JSON__", json.dumps(policy_ctx))
+        .replace("__ADDRESS_REVIEW_LABEL__", policy_ctx["address_review_label"])
+        .replace("__VERDICT_FILENAME__", policy_ctx["verdict_filename"])
     )
     up = understand_prove_presenter
     return up.inject_understand_prove_tab(html) if up is not None else html
@@ -445,7 +484,9 @@ class HarnessSidecarHandler(JsonRequestHandler):
 
     def handle_get_index(self, _request: WebRequest) -> None:
         """Serves `/` and `/index.html`."""
-        self.send_html(_render_harness_index_html())
+        self.send_html(
+            _render_harness_index_html(getattr(self.server, "actor_policy", None))
+        )
 
     def handle_get_state(self, request: WebRequest) -> None:
         """Serves `GET /api/state`."""
@@ -464,6 +505,9 @@ class HarnessSidecarHandler(JsonRequestHandler):
                 "workflows": list_workflow_sessions(conv_id),
                 "libraries": SIDE_CAR_LIBS_CATALOG,
                 "understand_prove": up_data,
+                "actor_policy": build_actor_policy_context(
+                    getattr(self.server, "actor_policy", None)
+                ),
             }
         )
 

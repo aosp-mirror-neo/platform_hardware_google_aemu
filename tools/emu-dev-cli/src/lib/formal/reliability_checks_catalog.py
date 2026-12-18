@@ -270,6 +270,59 @@ DIFF_TRIGGERED_RELIABILITY_CHECKS: Final[tuple[ReliabilityCheckSpec, ...]] = (
         "over hand-rolled status switch blocks.",
     ),
     ReliabilityCheckSpec(
+        check_id="qemu-virtio-qom-base-reuse", target_specialist=ROLE_DUPLICATION,
+        topic_tag="qemu/qom-base-reuse", category="reuse",
+        file_extensions=_CPP_EXTS,
+        patterns=(r"\bTYPE_VIRTIO_INPUT\b", r"\bVirtIOInputClass\b",
+                  r"\bDEFINE_TYPES\s*\(",
+                  r"\btype_register_static(?:_array)?\s*\(",
+                  r"\bvirtio_pci_types_register\s*\("),
+        question="Check whether a more specific `third_party/qemu` QOM parent "
+        "(e.g., `TYPE_VIRTIO_INPUT_HID` instead of raw `TYPE_VIRTIO_INPUT`) or "
+        "sibling plugin helper already provides lifecycle and subsystem hooks.",
+    ),
+    ReliabilityCheckSpec(
+        check_id="qemu-virtio-capability-parity",
+        target_specialist=ROLE_CONTROL_FLOW,
+        topic_tag="qemu/virtio-parity", category="contracts",
+        file_extensions=_CPP_EXTS,
+        patterns=(r"\bvirtio_input_add_config\s*\(", r"\bQemuInputHandler\b",
+                  r"\bEV_(?:LED|REP|SW)\b"),
+        question="Verify QEMU subsystem parity (HMP/QMP/VNC via "
+        "`QemuInputHandler` on both x86_64 and ARM64 without `i8042`) and "
+        "confirm every advertised `EV_*` capability (e.g., `EV_LED`) has a "
+        "live handler (`handle_status`) or explicit justification.",
+    ),
+    ReliabilityCheckSpec(
+        check_id="qemu-host-inject-lifecycle",
+        target_specialist=ROLE_CONTROL_FLOW,
+        topic_tag="qemu/runstate-lifecycle", category="logic",
+        file_extensions=_CPP_EXTS,
+        patterns=(r"\bvirtio_input_send\s*\(", r"\bvirtio_notify\s*\(",
+                  r"\bchange_active\b"),
+        question="Verify host-to-guest injection guards paused/stopped VMs via "
+        "`runstate_get()`/`runstate_is_running()`, guest reset/S3 resyncs host "
+        "caches (`active_generation`), and virtqueue backpressure/ordering is "
+        "safe under concurrent callers.",
+    ),
+    ReliabilityCheckSpec(
+        check_id="qemu-vmstate-snapshot-compat",
+        target_specialist=ROLE_CONTROL_FLOW,
+        topic_tag="qemu/snapshot-compat", category="contracts",
+        file_extensions=_CPP_EXTS,
+        patterns=(r"\bVMStateDescription\b", r"\bkSnapshotVersionBase\b",
+                  r"\bvirtio_instance_init_common\s*\("),
+        conjunctions=(
+            (r"-device", r"\baddr="),
+            (r"(?:-pci\b|\bintel-hda\b|\bgoldfish_address_space\b)",
+             r"\baddr="),
+        ),
+        question="Check cross-version/cross-device snapshot compatibility: "
+        "confirm old snapshots at the same PCI slot cannot silently load with "
+        "mismatched guest/host config (`virtio_load` tolerates `config_len` "
+        "diffs) without bumping `kSnapshotVersionBase` or VMState versioning.",
+    ),
+    ReliabilityCheckSpec(
         check_id="magic-timeout-retry-loop", target_specialist=ROLE_CONSTANTS,
         topic_tag="style/named-constants", category="constants",
         patterns=(r"\b(?:timeout|deadline|retries|max_attempts)\s*=\s*\d{2,}\b",

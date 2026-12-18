@@ -934,6 +934,130 @@ class HarnessSidecarWorkflowSessionTest(unittest.TestCase):
         self.assertTrue(sessions[0]["is_display_active"])
         self.assertFalse(sessions[0]["is_auto_resumable"])
 
+    def test_sidecar_actor_policy_dynamic_routing(self) -> None:
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        mod = self._load_isolated_sidecar("sidecar_actor_policy_test")
+        for label, policy, exp_verdict, exp_wf, exp_label, exp_remote, exp_rev in (
+            ("human_unlocked_advisory",
+             ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN,
+                                     state_gate_mode=StateGateMode.ADVISORY),
+             "local_review_verdict.json", "address-review",
+             "💬 Address Gerrit Review", False, True),
+            ("human_unlocked_enforce",
+             ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN,
+                                     state_gate_mode=StateGateMode.ENFORCE),
+             "local_review_verdict.json", "address-review",
+             "💬 Address Gerrit Review", False, True),
+            ("human_locked",
+             ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN,
+                                     state_gate_mode=StateGateMode.ADVISORY,
+                                     remote_mutation_disabled=True),
+             "local_review_verdict.json", "address-review-local",
+             "💬 Address Review (Local)", False, False),
+            ("ambiguous",
+             ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS,
+                                     state_gate_mode=StateGateMode.ADVISORY),
+             "local_review_verdict.json", "address-review-local",
+             "💬 Address Review (Local)", False, False),
+            ("autonomous_enforce",
+             ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                                     state_gate_mode=StateGateMode.ENFORCE),
+             "gerrit_review_payload.json", "address-review",
+             "💬 Address Gerrit Review", True, True),
+        ):
+            with self.subTest(case=label):
+                httpd = ThreadingHTTPServer(("127.0.0.1", 0),
+                                            mod.HarnessSidecarHandler)
+                httpd.actor_policy = policy  # type: ignore[attr-defined]
+                threading.Thread(target=httpd.serve_forever,
+                                 daemon=True).start()
+                self.addCleanup(httpd.server_close)
+                self.addCleanup(httpd.shutdown)
+                base = f"http://127.0.0.1:{httpd.server_address[1]}"
+                with mock.patch.object(mod, "UI_TOKEN", TOKEN):
+                    req = urllib.request.Request(
+                        f"{base}/api/state",
+                        headers={"X-Sidecar-Token": TOKEN},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as api_resp:
+                        self.assertEqual(api_resp.status, 200)
+                        state = json.loads(api_resp.read().decode("utf-8"))
+                    ap = state["actor_policy"]
+                    self.assertEqual(ap["verdict_filename"], exp_verdict)
+                    self.assertEqual(ap["address_review_workflow"], exp_wf)
+                    self.assertEqual(ap["address_review_label"], exp_label)
+                    self.assertEqual(ap["can_mutate_remote"], exp_remote)
+                    self.assertEqual(ap["can_review_gerrit"], exp_rev)
+                    self.assertEqual(ap["allow_remote_gerrit_staging"],
+                                     exp_remote)
+
+                    with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+                        html = resp.read().decode("utf-8")
+                    self.assertIn(exp_verdict, html)
+                    self.assertIn(exp_wf, html)
+                    self.assertIn(exp_label, html)
+
+    def test_sidecar_loads_index_html_lazily_and_errors_actionably_when_missing(
+        self,) -> None:
+        sidecar_dir = self.temp_dir / "isolated_sidecar"
+        sidecar_dir.mkdir(parents=True)
+        isolated_server = sidecar_dir / "server.py"
+        shutil.copy2(SIDECAR_SERVER, isolated_server)
+        shutil.copy2(
+            Path(__file__).resolve().parents[1] / "src" / "core" / "web" /
+            "security.py",
+            sidecar_dir / "web_security.py",
+        )
+        (sidecar_dir / "libs_catalog.json").write_text("[]", encoding="utf-8")
+
+        import sys
+
+        before = dict(sys.modules)
+
+        def _restore_sys_modules() -> None:
+            for mod_name in set(sys.modules) - set(before):
+                sys.modules.pop(mod_name, None)
+            sys.modules.update(before)
+
+        self.addCleanup(_restore_sys_modules)
+        spec = importlib.util.spec_from_file_location(
+            "sidecar_missing_index_test",
+            isolated_server,
+        )
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+
+        missing_html = sidecar_dir / "index.html"
+        self.assertEqual(mod.INDEX_HTML_PATH, missing_html)
+        with self.assertRaises(FileNotFoundError) as cm:
+            mod._render_harness_index_html()
+        self.assertIn("emu-dev-cli harness install", str(cm.exception))
+        self.assertIn(str(missing_html), str(cm.exception))
+
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), mod.HarnessSidecarHandler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+
+        with self.assertRaises(urllib.error.HTTPError) as http_err:
+            urllib.request.urlopen(f"{base}/index.html", timeout=5)
+        self.assertEqual(http_err.exception.code, 500)
+        err_payload = json.loads(http_err.exception.read().decode("utf-8"))
+        self.assertIn("emu-dev-cli harness install", err_payload["error"])
+
+        missing_html.write_text(
+            "<html>__VERDICT_FILENAME__|__ADDRESS_REVIEW_LABEL__</html>",
+            encoding="utf-8",
+        )
+        with urllib.request.urlopen(f"{base}/", timeout=5) as ok_resp:
+            self.assertEqual(ok_resp.status, 200)
+            rendered = ok_resp.read().decode("utf-8")
+        self.assertIn("<html>", rendered)
+        self.assertNotIn("__VERDICT_FILENAME__", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

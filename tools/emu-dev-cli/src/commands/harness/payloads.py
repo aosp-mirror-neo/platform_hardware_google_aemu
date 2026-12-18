@@ -43,8 +43,8 @@ def build_harness_uninstall_payload(
         report: Mapping[str, Any]) -> dict[str, Any]:
     """Builds the CLI payload for `emu-dev-cli harness uninstall`."""
     pdir = report["plugin_dir"]
-    msg = (f"Removed aemu-harness plugin from {pdir}"
-           if report.get("removed") else f"No plugin directory found at {pdir}")
+    msg = (f"Removed aemu-harness plugin from {pdir}" if report.get("removed")
+           else f"No plugin directory found at {pdir}")
     return {
         "status": "success",
         "action": "harness uninstall",

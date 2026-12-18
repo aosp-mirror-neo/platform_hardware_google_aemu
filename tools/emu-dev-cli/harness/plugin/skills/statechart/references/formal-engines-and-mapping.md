@@ -30,8 +30,9 @@ exec java -XX:+UseParallelGC -XX:TieredStopAtLevel=1 \
 ```
 
 Export `TLC_BIN="${PLUGIN_DATA}/bin/tlc-shim"`, plus `LEAN_BIN` and `LEAN_PATH`
-pointing at `~/.cache/emu-dev-cli/toolchains/lean-4.33.0-linux/` (`bin/lean` and
-`lib/lean`). Never pass `-XX:+UseZGC` (compiled out of JetBrains Runtime).
+pointing at `~/.cache/emu-dev-cli/toolchains/lean4/lean-4.35.0-linux/`
+(`bin/lean` and `lib/lean`). Never pass `-XX:+UseZGC` (compiled out of JetBrains
+Runtime).
 
 ### Tier 2: Active CitC Workspace Single-Build Solvers
 
@@ -127,6 +128,7 @@ Studio (`tools/adt/idea`, `tools/base`)        | `@UiThread` / `Dispatchers.EDT`
 Studio (`tools/adt/idea`, `tools/base`)        | `DumbService`, `Disposer`, `StateFlow.combine` | TLA+ / TLC       | Bazel JUnit (`TestTimeSource` + `@TestOnly`)
 Studio (`tools/vendor/google`, codecs)         | Pure Kotlin/Java/C++/TS wire codecs            | Lean 4 / Z3      | Bazel JUnit, Vitest, or GTest conformance sweep
 Emulator (`emu-main-next`: `aemu`, `goldfish`) | QEMU BQL, gRPC reactors, `STATE-*.yaml` leases | TLA+ / TLC       | Bazel `unittest` / `GTest` (`--nocache_test_results`)
+Cargo Rust (e.g. `aemu` resource monitor)      | Tokio tasks, signals, child-process state      | TLA+ / TLC       | `emu-dev-cli formal verify-red-green` wrapping `cargo test` (auto-detected `RunnerKind.CARGO`)
 Google3 (`<monorepo>/...`)                        | Distributed leases, retries, quotas            | TLA+ / Z3 / Lean | `blaze-for-agents test`
 
 -   **Android Studio specific invariants**:

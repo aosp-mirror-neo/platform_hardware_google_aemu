@@ -471,6 +471,7 @@ class DeferredSurfacesAndClosureTest(unittest.TestCase):
             "workflows/amend_commit/",
             "workflows/repo_upload/",
             "workflows/address_review/",
+            "workflows/address_review_local/",
             "workflows/review_",
             "workflows/test_driven_bug_fixer/",
             "workflows/human_verify/",

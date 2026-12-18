@@ -31,6 +31,8 @@ def verify_all_fixes(
     queue_file: Path | str,
     test_cmd: str = "",
     timeout: float = 600.0,
+    *,
+    local_only: bool = False,
 ) -> int:
     """Verifies that every unresolved thread has a staged reply and runs the test command."""
     q_path = Path(queue_file)
@@ -51,6 +53,8 @@ def verify_all_fixes(
         repo_str = cl_entry.get("repo_path")
         if repo_str and Path(repo_str).is_dir():
             primary_repo = Path(repo_str)
+        if local_only:
+            continue
         for thread in cl_entry.get("unresolved_threads") or []:
             if thread.get("published"):
                 continue
@@ -100,7 +104,14 @@ def verify_all_fixes(
             )
             return 1
 
-    print("All review comments have staged replies and verification tests passed.")
+    if local_only:
+        print(
+            "Local verification passed (skipped staged-reply check under --local-only)."
+        )
+    else:
+        print(
+            "All review comments have staged replies and verification tests passed."
+        )
     return 0
 
 
@@ -120,11 +131,21 @@ def main() -> int:
         default=600.0,
         help="Timeout in seconds for verification command (default: 600)",
     )
+    parser.add_argument(
+        "--local-only",
+        nargs="?",
+        const="true",
+        default="false",
+        help="Skip requiring staged Gerrit replies (for address-review-local)",
+    )
     args = parser.parse_args()
+    local_only_flag = str(args.local_only).strip().lower() in ("1", "true",
+                                                               "yes")
     return verify_all_fixes(
         queue_file=args.queue_file,
         test_cmd=args.test_cmd,
         timeout=args.timeout,
+        local_only=local_only_flag,
     )
 
 

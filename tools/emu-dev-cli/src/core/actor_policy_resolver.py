@@ -21,7 +21,7 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 import os
 from types import MappingProxyType
-from typing import Final
+from typing import Any, Final, Literal
 
 from core.actor_credentials import (
     CredentialEvidence,
@@ -48,6 +48,68 @@ ERROR_CODE_POLICY_DENIED: Final[str] = "ACTOR_POLICY_DENIED"
 ERROR_CODE_GATE_BYPASS_BLOCKED: Final[str] = "FORMAL_GATE_BYPASS_BLOCKED"
 ERROR_CODE_GIT_POLICY_DENIED: Final[str] = "GIT_POLICY_DENIED"
 ERROR_CODE_PUSH_OPTION_DENIED: Final[str] = "PUSH_OPTION_DENIED"
+
+REVIEW_VERDICT_GERRIT_FILENAME: Final[Literal["gerrit_review_payload.json"]] = (
+    "gerrit_review_payload.json"
+)
+REVIEW_VERDICT_LOCAL_FILENAME: Final[Literal["local_review_verdict.json"]] = (
+    "local_review_verdict.json"
+)
+
+
+def review_verdict_filename_for_actor(
+    can_mutate_remote: bool,
+) -> Literal["local_review_verdict.json", "gerrit_review_payload.json"]:
+    """Returns review verdict filename keyed on `can_mutate_remote`."""
+    return (
+        REVIEW_VERDICT_GERRIT_FILENAME
+        if can_mutate_remote
+        else REVIEW_VERDICT_LOCAL_FILENAME
+    )
+
+
+def address_review_workflow_for_actor(
+    can_review_gerrit: bool,
+) -> Literal["address-review", "address-review-local"]:
+    """Returns `address-review*` workflow name keyed on `can_review_gerrit`."""
+    return "address-review" if can_review_gerrit else "address-review-local"
+
+
+def find_blocked_gate_bypasses(
+    policy: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    skip_review_swarm: bool = False,
+    cli_args: Sequence[str] = (),
+) -> tuple[str, ...]:
+    """Lists active bypass env vars/flags prohibited under `ENFORCE`."""
+    return evaluate_bypass_list(
+        policy.state_gate_mode.value,
+        env=env,
+        skip_review_swarm=skip_review_swarm,
+        cli_args=cli_args,
+    )
+
+
+def validate_no_gate_bypass(
+    policy: Any,
+    *,
+    env: Mapping[str, str] | None = None,
+    skip_review_swarm: bool = False,
+    cli_args: Sequence[str] = (),
+) -> None:
+    """Raises `ExecutionError` if any bypass is active under `ENFORCE`."""
+    blocked = find_blocked_gate_bypasses(
+        policy,
+        env=env,
+        skip_review_swarm=skip_review_swarm,
+        cli_args=cli_args,
+    )
+    raise_if_bypasses_active(
+        policy.actor_kind.value,
+        policy.state_gate_mode.value,
+        blocked,
+    )
 
 TRUTHY_ENV_VALUES: Final[frozenset[str]] = frozenset({"1", "true", "yes", "on"})
 FALSY_ENV_VALUES: Final[frozenset[str]] = frozenset(

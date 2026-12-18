@@ -11,13 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Pure zero-I/O Lean v4.33.0 helper source for `_BvCertEnvCheck.lean`.
+"""Pure zero-I/O Lean v4.33+ helper source for `_BvCertEnvCheck.lean`.
 
 Kernel `addDeclCore` checks verify `certExpr` string-literal equality, axiom
 shape, and `checkClosure` safety; `verifyBVExpr` is re-evaluated via
 `Lean.addAndCompile` (bounded by `maxHeartbeats`/`maxRecDepth` in
 `Core.Context.options`) and `evalConst Bool` (IR interpreter), because
-`bitblast`/`relabelNat`/`LRAT.check` use `opaque` constants in Lean v4.33.
+`bitblast`/`relabelNat`/`LRAT.check` use `opaque` constants in Lean v4.33+.
 """
 
 from __future__ import annotations
@@ -35,7 +35,7 @@ def lean_bv_cert_helper_lines(
     inc_tag: str,
     fail_tag: str,
 ) -> tuple[str, ...]:
-    """Returns Lean v4.33.0 helper declarations for `_BvCertEnvCheck.lean`."""
+    """Returns Lean v4.33+ helper declarations for `_BvCertEnvCheck.lean`."""
     return (
         "private def isStdAxiom (nameStr : String) : Bool :=",
         '  nameStr == "propext" ||',

@@ -42,6 +42,18 @@ from commands.gerrit.ai_analysis import (
     resolve_local_repo_root,
 )
 from commands.gerrit.ui_server import GerritUIService
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    ERROR_CODE_POLICY_DENIED,
+    StateGateMode,
+)
+from core.errors import AuthError
+
+_ADVISORY_AGENT_POLICY = ActorPolicy.for_testing(
+    actor_kind=ActorKind.AUTONOMOUS_AGENT,
+    state_gate_mode=StateGateMode.ADVISORY,
+)
 from commands.gerrit.services.diff_parser import (
     AEMU_MAP_BASE_URL,
     build_aemu_map_commit_url,
@@ -622,7 +634,10 @@ setImmediate(() => {
         xssi_payload = ")]}'\n" + json.dumps(raw_patch_diff)
 
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         with patch.object(service.client, "_request_raw", return_value=xssi_payload), patch.object(
             service.client, "get_comment_threads", return_value=[]
@@ -643,7 +658,10 @@ setImmediate(() => {
         from unittest.mock import MagicMock
 
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         seen_calls: list[list[str]] = []
 
@@ -799,7 +817,9 @@ setImmediate(() => {
                     ],
                 },
             )
-            done_read = read_cl_swarm_status(43129850, cache_root=cache_root)
+            done_read = read_cl_swarm_status(43129850,
+                                             cache_root=cache_root,
+                                             allow_alternate=True)
             assert done_read is not None
             self.assertEqual(done_read["state"], "completed")
             self.assertEqual(done_read["total_findings"], 1)
@@ -820,7 +840,9 @@ setImmediate(() => {
                 }),
                 encoding="utf-8",
             )
-            fallback_read = read_cl_swarm_status(43129850, cache_root=cache_root)
+            fallback_read = read_cl_swarm_status(43129850,
+                                                 cache_root=cache_root,
+                                                 allow_alternate=True)
             assert fallback_read is not None
             self.assertEqual(fallback_read["state"], "completed")
             self.assertEqual(fallback_read["total_findings"], 1)
@@ -828,7 +850,10 @@ setImmediate(() => {
             self.assertIn("测试_🚀_é", fallback_read["findings"][0]["message"])
 
             with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-                service = GerritUIService(default_viewer="joshuaduong@google.com")
+                service = GerritUIService(
+                    default_viewer="joshuaduong@google.com",
+                    actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+                )
             posted_cmds: list[list[str]] = []
 
             def fake_post(cmd: list[str], **_kwargs: object) -> MagicMock:
@@ -845,6 +870,63 @@ setImmediate(() => {
             self.assertEqual(post_res["status"], "ok")
             sent_payload = json.loads(posted_cmds[0][posted_cmds[0].index("-d") + 1])
             self.assertEqual(sent_payload["notify"], "OWNER")
+
+            # Verify get_swarm_statuses and run_harness_action forward self._actor_policy()
+            # when both verdict files exist on disk.
+            from core.process import ProcessResult, SubprocessRunner
+            (out_dir / "local_review_verdict.json").write_text(
+                json.dumps({"message": "0 findings", "notify": "OWNER", "comments": {}}),
+                encoding="utf-8",
+            )
+            human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
+            with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
+                human_svc = GerritUIService(
+                    default_viewer="joshuaduong@google.com",
+                    actor_policy=human_policy,
+                )
+                auto_svc = GerritUIService(
+                    default_viewer="joshuaduong@google.com",
+                    actor_policy=auto_policy,
+                )
+            with (
+                patch("commands.harness.review_swarm_status.get_harness_base_dir", return_value=Path(tmp)),
+                patch("core.actor_policy.resolve_actor_policy", return_value=auto_policy),
+                patch.object(
+                    SubprocessRunner,
+                    "run",
+                    return_value=ProcessResult(args=("emu-dev-cli",), returncode=0, stdout='{"status": "ok"}'),
+                ),
+            ):
+                human_statuses = human_svc.get_swarm_statuses([43129850])
+                self.assertEqual(
+                    human_statuses["43129850"]["verdict_filename"],
+                    "local_review_verdict.json",
+                )
+                human_action = human_svc.run_harness_action(43129850, "review-swarm")
+                self.assertEqual(
+                    human_action["swarm_status"]["verdict_filename"],
+                    "local_review_verdict.json",
+                )
+            with (
+                patch("commands.harness.review_swarm_status.get_harness_base_dir", return_value=Path(tmp)),
+                patch("core.actor_policy.resolve_actor_policy", return_value=human_policy),
+                patch.object(
+                    SubprocessRunner,
+                    "run",
+                    return_value=ProcessResult(args=("emu-dev-cli",), returncode=0, stdout='{"status": "ok"}'),
+                ),
+            ):
+                auto_statuses = auto_svc.get_swarm_statuses([43129850])
+                self.assertEqual(
+                    auto_statuses["43129850"]["verdict_filename"],
+                    "gerrit_review_payload.json",
+                )
+                auto_action = auto_svc.run_harness_action(43129850, "review-swarm")
+                self.assertEqual(
+                    auto_action["swarm_status"]["verdict_filename"],
+                    "gerrit_review_payload.json",
+                )
 
     def test_commit_type_classification_and_bug_metadata_enrichment(self) -> None:
         from pathlib import Path
@@ -1025,7 +1107,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         captured_payloads: list[tuple[str, str, dict]] = []
 
@@ -1241,7 +1326,10 @@ setImmediate(() => {
         self.assertEqual(ccs[0]["state"], "CC")
 
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         seen_calls: list[tuple[str, str, object]] = []
 
@@ -1295,7 +1383,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         posted_payloads: list[dict[str, object]] = []
 
@@ -1383,7 +1474,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         stale_cr2_change = {
             "_number": 43212920,
@@ -1429,10 +1523,18 @@ setImmediate(() => {
         from unittest.mock import MagicMock
         from commands.gerrit.ui_server import make_gerrit_ui_handler
 
+        unicode_msg = 'Hi Erwin, could you review http://ag/43217292 ("测试_🚀_é")? Thanks!'
+        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
+
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            human_service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=auto_policy,
+            )
 
         recorded_cmds: list[list[str]] = []
 
@@ -1448,105 +1550,99 @@ setImmediate(() => {
                 stderr="",
             )
 
-        from core.actor_policy import ActorKind, ActorPolicy
-
-        unicode_msg = 'Hi Erwin, could you review http://ag/43217292 ("测试_🚀_é")? Thanks!'
-        human_policy = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
-        auto_policy = ActorPolicy.for_testing(actor_kind=ActorKind.GROUP_AGENT)
-
         with patch(
-            "clients.chat_service.resolve_actor_policy",
+            "lib.gerrit_policy.resolve_actor_policy",
             return_value=human_policy,
         ), patch(
             "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
             return_value="/google/bin/releases/gemini-agents-gchat/gchat",
         ), patch("subprocess.run", side_effect=fake_gchat_run):
-            with self.assertRaisesRegex(RuntimeError, "remote mutations are disabled"):
-                service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
+            with self.assertRaises(AuthError) as auth_cm:
+                human_service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
+            self.assertEqual(auth_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
         self.assertEqual(recorded_cmds, [])
 
         with patch(
-            "clients.chat_service.resolve_actor_policy",
-            return_value=auto_policy,
-        ):
+            "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
+            return_value="/google/bin/releases/gemini-agents-gchat/gchat",
+        ), patch("subprocess.run", side_effect=fake_gchat_run):
+            res = service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
+        self.assertEqual(res["status"], "ok")
+        self.assertEqual(res["recipient"], "jansene@google.com")
+        self.assertEqual(res["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
+        self.assertEqual(
+            recorded_cmds[-1],
+            [
+                "/google/bin/releases/gemini-agents-gchat/gchat",
+                "mutate",
+                "send-direct-message",
+                "--usernames",
+                "jansene@google.com",
+                "--text",
+                unicode_msg,
+                "--json",
+            ],
+        )
+
+        # Reject self-DM, multi-recipient group chat, bot account, and empty message
+        with self.assertRaisesRegex(ValueError, "yourself"):
+            service.send_reviewer_chat_dm(43217292, "joshuaduong@google.com", "Self ping")
+        with self.assertRaisesRegex(ValueError, "multi-recipient"):
+            service.send_reviewer_chat_dm(43217292, "jansene@google.com,rkir@google.com", "Group")
+        with self.assertRaisesRegex(ValueError, "human '@google.com'"):
+            service.send_reviewer_chat_dm(43217292, "treehugger-robot@google.com", "Bot ping")
+        with self.assertRaisesRegex(ValueError, "empty"):
+            service.send_reviewer_chat_dm(43217292, "jansene@google.com", "   ")
+
+        # Actionable error when gchat CLI is unavailable
+        with patch(
+            "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
+            return_value=None,
+        ), self.assertRaisesRegex(RuntimeError, "Copy Text"):
+            service.send_reviewer_chat_dm(43217292, "jansene@google.com", unicode_msg)
+
+        # Verify HTTP POST /api/gerrit/chat-dm returns 200 on success and 400 on ValueError
+        handler_cls = make_gerrit_ui_handler(service, ui_token=_TEST_UI_TOKEN)
+        httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
+        port = httpd.server_address[1]
+        srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        srv_thread.start()
+        try:
             with patch(
                 "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
                 return_value="/google/bin/releases/gemini-agents-gchat/gchat",
             ), patch("subprocess.run", side_effect=fake_gchat_run):
-                res = service.send_reviewer_chat_dm(43217292, "jansene", unicode_msg)
-            self.assertEqual(res["status"], "ok")
-            self.assertEqual(res["recipient"], "jansene@google.com")
-            self.assertEqual(res["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
-            self.assertEqual(
-                recorded_cmds[-1],
-                [
-                    "/google/bin/releases/gemini-agents-gchat/gchat",
-                    "mutate",
-                    "send-direct-message",
-                    "--usernames",
-                    "jansene@google.com",
-                    "--text",
-                    unicode_msg,
-                    "--json",
-                ],
-            )
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
+                    data=json.dumps({
+                        "cl": 43217292,
+                        "recipient": "jansene@google.com",
+                        "message": unicode_msg,
+                    }).encode("utf-8"),
+                    headers=_JSON_AUTH_HEADERS,
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
+                    self.assertEqual(resp_ok.status, 200)
+                    body_ok = json.loads(resp_ok.read().decode("utf-8"))
+                self.assertEqual(body_ok["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
 
-            with self.assertRaisesRegex(ValueError, "yourself"):
-                service.send_reviewer_chat_dm(43217292, "joshuaduong@google.com", "Self ping")
-            with self.assertRaisesRegex(ValueError, "multi-recipient"):
-                service.send_reviewer_chat_dm(43217292, "jansene@google.com,rkir@google.com", "Group")
-            with self.assertRaisesRegex(ValueError, "human '@google.com'"):
-                service.send_reviewer_chat_dm(43217292, "treehugger-robot@google.com", "Bot ping")
-            with self.assertRaisesRegex(ValueError, "empty"):
-                service.send_reviewer_chat_dm(43217292, "jansene@google.com", "   ")
-
-            with patch(
-                "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
-                return_value=None,
-            ), self.assertRaisesRegex(RuntimeError, "Copy Text"):
-                service.send_reviewer_chat_dm(43217292, "jansene@google.com", unicode_msg)
-
-            handler_cls = make_gerrit_ui_handler(service, ui_token=_TEST_UI_TOKEN)
-            httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
-            port = httpd.server_address[1]
-            srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-            srv_thread.start()
-            try:
-                with patch(
-                    "commands.gerrit.services.vote_submit_service._resolve_gchat_cli_bin",
-                    return_value="/google/bin/releases/gemini-agents-gchat/gchat",
-                ), patch("subprocess.run", side_effect=fake_gchat_run):
-                    req_ok = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
-                        data=json.dumps({
-                            "cl": 43217292,
-                            "recipient": "jansene@google.com",
-                            "message": unicode_msg,
-                        }).encode("utf-8"),
-                        headers=_JSON_AUTH_HEADERS,
-                        method="POST",
-                    )
-                    with urllib.request.urlopen(req_ok, timeout=5) as resp_ok:
-                        self.assertEqual(resp_ok.status, 200)
-                        body_ok = json.loads(resp_ok.read().decode("utf-8"))
-                    self.assertEqual(body_ok["chat_url"], "https://chat.google.com/dm/AAAA1234xyz")
-
-                    req_bad = urllib.request.Request(
-                        f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
-                        data=json.dumps({
-                            "cl": 43217292,
-                            "recipient": "joshuaduong@google.com",
-                            "message": "Self ping",
-                        }).encode("utf-8"),
-                        headers=_JSON_AUTH_HEADERS,
-                        method="POST",
-                    )
-                    with self.assertRaises(urllib.error.HTTPError) as http_err:
-                        urllib.request.urlopen(req_bad, timeout=5)
-                    self.assertEqual(http_err.exception.code, 400)
-            finally:
-                httpd.shutdown()
-                httpd.server_close()
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/gerrit/chat-dm",
+                    data=json.dumps({
+                        "cl": 43217292,
+                        "recipient": "joshuaduong@google.com",
+                        "message": "Self ping",
+                    }).encode("utf-8"),
+                    headers=_JSON_AUTH_HEADERS,
+                    method="POST",
+                )
+                with self.assertRaises(urllib.error.HTTPError) as http_err:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(http_err.exception.code, 400)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
 
         html = render_static_gerrit_ui_html()
         self.assertIn("function openChatDmComposer(", html)
@@ -1780,7 +1876,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         stubby_calls: list[list[str]] = []
 
@@ -1826,7 +1925,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         handler_cls = make_gerrit_ui_handler(service, ui_token=_TEST_UI_TOKEN)
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
@@ -1871,7 +1973,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         posted_payloads: list[dict[str, object]] = []
 
@@ -1959,7 +2064,10 @@ setImmediate(() => {
 
     def test_progressive_fast_queue_stage1_and_cross_viewer_team_cache(self) -> None:
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         service._bug_cache = {}
 
         sample_change = {
@@ -2075,7 +2183,10 @@ setImmediate(() => {
 
     def test_parallel_diff_bundle_skips_change_detail_on_known_ps1_and_caches(self) -> None:
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         service._record_known_revisions(
             [{"_number": 43260002, "current_revision": "rev_ps1", "current_revision_number": 1}]
         )
@@ -2117,7 +2228,10 @@ setImmediate(() => {
 
     def test_http_queue_fast_and_prewarm_flags_and_inline_js_syntax(self) -> None:
         with patch.object(GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         calls: list[tuple[bool, bool]] = []
 
@@ -2654,7 +2768,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         spawned_counter = [0]
         agentapi_calls: list[tuple[list[str], str | None]] = []
 
@@ -2781,7 +2898,10 @@ setImmediate(() => {
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         spawned_counter = [0]
         ls_calls: list[tuple[str, dict[str, object]]] = []
 
@@ -3624,7 +3744,10 @@ assert.equal(getEl("diffScroll").innerHTML.includes(">43280303</a>"), true);
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         posted_votes: list[tuple[str, dict[str, object]]] = []
 
@@ -3705,7 +3828,10 @@ assert.equal(getEl("diffScroll").innerHTML.includes(">43280303</a>"), true);
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         recorded_requests: list[tuple[str, str, dict | None]] = []
 
@@ -3873,7 +3999,10 @@ assert.equal(getEl("diffScroll").innerHTML.includes(">43280303</a>"), true);
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         gob_calls: list[list[str]] = []
 
@@ -3942,7 +4071,10 @@ assert.equal(getEl("diffScroll").innerHTML.includes(">43280303</a>"), true);
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="jansene@google.com"
         ):
-            service = GerritUIService(default_viewer="jansene@google.com")
+            service = GerritUIService(
+                default_viewer="jansene@google.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
 
         captured_calls: list[tuple[str, str, dict]] = []
 
@@ -4746,7 +4878,10 @@ console.log("DIFF_COLOR_SCHEMES_OK");
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         handler_cls = make_gerrit_ui_handler(service, ui_token="test-token")
         httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler_cls)
         port = httpd.server_address[1]
@@ -5027,7 +5162,10 @@ console.log("POLYGERRIT_UI_FORK_OK");
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         with (
             patch.object(
                 service,
@@ -8155,7 +8293,10 @@ vm.runInContext(scriptCode, context);
         self.assertIn("2h", meta["attention_set_details"][1]["waiting_display"])
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = MagicMock()
         service.client._request_json.return_value = {}
         service.fetch_single_enriched_change = MagicMock(return_value={"number": 43330006})
@@ -8511,7 +8652,10 @@ console.log("POLYGERRIT_ATTENTION_SET_OK");
         from commands.gerrit.ui_server import render_static_gerrit_ui_html
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = MagicMock()
         service.client._request_json.return_value = {"_number": 43330008, "status": "NEW"}
         service.fetch_single_enriched_change = MagicMock(return_value={"number": 43330008, "status": "NEW"})
@@ -14295,7 +14439,10 @@ console.log("POLYGERRIT_DIFF_FILE_JUMP_OK");
             "branch": "goog/studio-main",
         }
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = client
 
         res_fu = service.create_follow_up_change(
@@ -16220,7 +16367,10 @@ console.log("POLYGERRIT_FILE_LIST_SORTING_AND_SIZE_BADGES_OK");
         client._request_json.assert_called_with("/changes/43330055/in", method="GET")
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         client.get_change_detail.return_value = {
             "status": "MERGED",
             "subject": "feat(gerrit): Included In polish 测试_🚀_é",
@@ -20071,7 +20221,10 @@ console.log("POLY_GERRIT_ATTENTION_SET_POLISH_OK");
         mock_client.discard_change_edit = MagicMock(return_value={"status": "ok", "change_id": "43330099", "action": "discard_edit"})
         mock_client.get_change_edit = MagicMock(return_value={"commit": {"commit": "edit123"}, "base_revision": "ps1"})
 
-        real_client = GerritClient(host="https://android-review.googlesource.com")
+        real_client = GerritClient(
+            host="https://android-review.googlesource.com",
+            actor_policy=_ADVISORY_AGENT_POLICY,
+        )
         real_client._request_raw = MagicMock(return_value="{}")
         real_client._request_json = MagicMock(return_value={"commit": {"commit": "edit123"}})
 
@@ -20110,7 +20263,10 @@ console.log("POLY_GERRIT_ATTENTION_SET_POLISH_OK");
         self.assertEqual(edit_res["commit"]["commit"], "edit123")
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            svc = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            svc = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         svc.client = mock_client
         svc_save = svc.save_change_edit(43330099, "test.cc", "code")
         self.assertEqual(svc_save["status"], "ok")
@@ -21685,7 +21841,10 @@ console.log("POLY_GERRIT_ATTENTION_HISTORY_STREAM_OK");
         from commands.gerrit.services.diff_parser import get_gerrit_ui_template_path
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = MagicMock()
         service.client._request_json.return_value = {"_number": 43330008, "status": "NEW"}
         service.fetch_single_enriched_change = MagicMock(return_value={"number": 43330008, "status": "NEW"})
@@ -23095,7 +23254,10 @@ global.document = {
         mock_client = MagicMock()
         mock_client._request_json.return_value = {}
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            svc = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            svc = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         svc.client = mock_client
         star_res = svc.modify_star(43299169, starred=True)
         self.assertEqual(star_res["status"], "ok")
@@ -24763,7 +24925,10 @@ console.log("POLYGERRIT_DIFF_HEADER_NAV_AND_RENAMED_FILES_OK");
         from commands.gerrit.services.vote_submit_service import GerritVoteSubmitService
         from commands.gerrit.services.diff_parser import get_gerrit_ui_template_path
 
-        real_client = GerritClient(host="https://android-review.googlesource.com")
+        real_client = GerritClient(
+            host="https://android-review.googlesource.com",
+            actor_policy=_ADVISORY_AGENT_POLICY,
+        )
         real_client._request_raw = MagicMock(return_value="{}")
 
         unicode_msg = (
@@ -24788,7 +24953,10 @@ console.log("POLYGERRIT_DIFF_HEADER_NAV_AND_RENAMED_FILES_OK");
         mock_vote_client = MagicMock(spec=GerritClient)
         mock_vote_client.set_commit_message.return_value = {"status": "ok"}
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = mock_vote_client
         save_res = service.save_commit_message(43330099, unicode_msg)
         self.assertEqual(save_res["status"], "ok")
@@ -29687,7 +29855,10 @@ console.log("POLYGERRIT_DIFF_INTRALINE_SUBWORD_REFINEMENT_OK");
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
 
         posted_payloads: list[dict[str, object]] = []
 
@@ -30482,7 +30653,10 @@ console.log("POLYGERRIT_REPLY_MARKDOWN_TOOLBAR_OK");
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         with (
             patch.object(
                 service,
@@ -31369,7 +31543,10 @@ console.log("POLYGERRIT_METADATA_HASHTAGS_OK");
         with patch.object(
             GerritUIService, "_detect_auth_email", return_value="joshuaduong@google.com"
         ):
-            service = GerritUIService(default_viewer="joshuaduong@google.com")
+            service = GerritUIService(
+                default_viewer="joshuaduong@google.com",
+                actor_policy=ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT),
+            )
         with (
             patch.object(
                 service,
@@ -36438,7 +36615,10 @@ console.log("POLYGERRIT_EXPAND_COLLAPSE_ALL_WORKFLOW_OK");
         mock_client = MagicMock()
         mock_client._request_json.return_value = {"status": "ok"}
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = mock_client
         service._invalidate_cl_caches = MagicMock()
         service.fetch_single_enriched_change = MagicMock(return_value={"number": 12345, "work_in_progress": True})
@@ -41107,7 +41287,10 @@ console.log('POLYGERRIT_TRAILING_EXPANDERS_OK');
         unicode_topic = "测试_🚀_é"
         mock_client = MagicMock()
         mock_client._request_json.return_value = unicode_topic
-        vote_service = GerritVoteSubmitService(host="android-review.googlesource.com")
+        vote_service = GerritVoteSubmitService(
+            host="android-review.googlesource.com",
+            actor_policy=_ADVISORY_AGENT_POLICY,
+        )
         vote_service.client = mock_client
         vote_service.fetch_single_enriched_change = MagicMock(return_value={"number": 2001, "topic": unicode_topic})
 
@@ -42448,7 +42631,10 @@ console.log("POLYGERRIT_DIFF_BLAME_VIEW_OK");
         self.assertIn("/api/gerrit/batch-files-reviewed", pg_html)
         self.assertIn("/api/gerrit/reviewed-files", pg_html)
 
-        client = GerritClient(host="https://android-review.googlesource.com")
+        client = GerritClient(
+            host="https://android-review.googlesource.com",
+            actor_policy=_ADVISORY_AGENT_POLICY,
+        )
         unicode_file = "emulator/libs/file/测试_🚀_é.cc"
         magic_file = "/COMMIT_MSG"
 
@@ -42488,7 +42674,7 @@ console.log("POLYGERRIT_DIFF_BLAME_VIEW_OK");
         mock_cli.set_revision_file_reviewed.return_value = True
 
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritDiffService()
+            service = GerritDiffService(actor_policy=_ADVISORY_AGENT_POLICY)
         service.client = mock_cli
 
         files = service.fetch_reviewed_files(556677, patch_set=2)
@@ -42724,6 +42910,102 @@ console.log("POLYGERRIT_REVIEWED_FILES_SYNC_OK");
                 os.remove(script_path)
             if os.path.exists(html_copy_path):
                 os.remove(html_copy_path)
+
+    def test_file_reviewed_mutations_respect_can_review_gerrit_policy(self) -> None:
+        from commands.gerrit.services.diff_parser import GerritDiffService
+        from lib.gerrit_api import GerritClient
+
+        # Unlocked verified HUMAN can toggle per-user file-reviewed flags.
+        unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        human_client = GerritClient(
+            host="https://android-review.googlesource.com",
+            actor_policy=unlocked_human,
+        )
+        human_client._request_raw = MagicMock(return_value="")
+        self.assertTrue(
+            human_client.set_revision_file_reviewed("556677", "a.py", reviewed=True)
+        )
+        human_client._request_raw.assert_called_once()
+
+        denied_cases = (
+            ("human_locked", ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN, remote_mutation_disabled=True)),
+            ("ambiguous", ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)),
+            ("role_failed", ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT, can_mutate_remote=False)),
+        )
+        for label, denied_policy in denied_cases:
+            with self.subTest(actor_case=label):
+                denied_client = GerritClient(
+                    host="https://android-review.googlesource.com",
+                    actor_policy=denied_policy,
+                )
+                denied_client._request_raw = MagicMock(
+                    side_effect=AssertionError("must not send PUT/DELETE")
+                )
+                with self.assertRaises(AuthError) as client_cm:
+                    denied_client.set_revision_file_reviewed("556677", "a.py", reviewed=True)
+                self.assertEqual(client_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+                denied_client._request_raw.assert_not_called()
+
+                with patch("commands.gerrit.services.diff_parser.GerritClient"):
+                    denied_diff = GerritDiffService(actor_policy=denied_policy)
+                denied_diff.client = denied_client
+                with self.assertRaises(AuthError) as single_cm:
+                    denied_diff.set_file_reviewed("556677", "a.py", reviewed=True)
+                self.assertEqual(single_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+                with self.assertRaises(AuthError) as batch_cm:
+                    denied_diff.set_files_reviewed_batch("556677", ["a.py", "b.py"], reviewed=True)
+                self.assertEqual(batch_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
+
+                with patch.object(GerritUIService, "_detect_auth_email", return_value=""):
+                    denied_ui = GerritUIService(
+                        default_viewer="alice@google.com",
+                        actor_policy=denied_policy,
+                    )
+                denied_ui.client._request_raw = MagicMock(
+                    side_effect=AssertionError("must not send PUT/DELETE")
+                )
+                httpd = ThreadingHTTPServer(
+                    ("127.0.0.1", 0),
+                    make_gerrit_ui_handler(denied_ui, ui_token=_TEST_UI_TOKEN),
+                )
+                port = httpd.server_address[1]
+                srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                srv_thread.start()
+                try:
+                    for path, payload in (
+                        ("/api/gerrit/file-reviewed", {"cl": "556677", "file": "a.py", "reviewed": True}),
+                        (
+                            "/api/gerrit/batch-files-reviewed",
+                            {"cl": "556677", "files": ["a.py", "b.py"], "reviewed": True},
+                        ),
+                    ):
+                        req = urllib.request.Request(
+                            f"http://127.0.0.1:{port}{path}",
+                            data=json.dumps(payload).encode("utf-8"),
+                            headers=_JSON_AUTH_HEADERS,
+                            method="POST",
+                        )
+                        with self.assertRaises(urllib.error.HTTPError) as http_err:
+                            urllib.request.urlopen(req, timeout=5)
+                        self.assertEqual(http_err.exception.code, 403)
+                        err_body = json.loads(http_err.exception.read().decode("utf-8"))
+                        http_err.exception.close()
+                        self.assertEqual(err_body["error_code"], ERROR_CODE_POLICY_DENIED)
+                    denied_ui.client._request_raw.assert_not_called()
+                finally:
+                    httpd.shutdown()
+                    httpd.server_close()
+
+        # Verify batch propagates AuthError/FormalGateError raised by worker future.
+        with patch("commands.gerrit.services.diff_parser.GerritClient"):
+            advisory_diff = GerritDiffService(actor_policy=_ADVISORY_AGENT_POLICY)
+        advisory_diff.client = MagicMock()
+        advisory_diff.client.set_revision_file_reviewed.side_effect = AuthError(
+            "worker denied", error_code=ERROR_CODE_POLICY_DENIED
+        )
+        with self.assertRaises(AuthError) as fut_cm:
+            advisory_diff.set_files_reviewed_batch("556677", ["a.py"], reviewed=True)
+        self.assertEqual(fut_cm.exception.error_code, ERROR_CODE_POLICY_DENIED)
 
     def test_polygerrit_file_diff_symbol_outline_and_quick_jump(self) -> None:
         """Verifies PolyGerrit diff viewer inline symbol outline extraction and quick jump navigation."""
@@ -42972,7 +43254,10 @@ console.log("POLYGERRIT_SYMBOL_OUTLINE_OK");
             "status": "NEW",
         }
         with patch("commands.gerrit.services.diff_parser.GerritClient"):
-            service = GerritVoteSubmitService(host="https://android-review.googlesource.com")
+            service = GerritVoteSubmitService(
+                host="https://android-review.googlesource.com",
+                actor_policy=_ADVISORY_AGENT_POLICY,
+            )
         service.client = mock_client
         res = service.revert_change(
             cl_number=43330088,

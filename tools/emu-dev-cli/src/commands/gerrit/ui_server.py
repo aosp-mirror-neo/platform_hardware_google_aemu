@@ -52,6 +52,7 @@ from commands.gerrit.services.vote_submit_service import (
     VoteSubmitService,
 )
 from commands.gerrit.sidecar_updater import GerritSidecarUpdater
+from core.actor_policy import ActorPolicy
 from lib.gerrit_api import DEFAULT_GERRIT_HOST, GerritClient
 
 _FACADE_OWN_ATTRS: frozenset[str] = frozenset({
@@ -86,6 +87,7 @@ class GerritUIService:
         vote_submit_service: GerritVoteSubmitService | None = None,
         queue_service: GerritQueueService | None = None,
         inline_qa_service: GerritInlineQaService | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         has_injected_context = context is not None
         ctx = context or GerritWorkspaceContext(
@@ -93,16 +95,21 @@ class GerritUIService:
             default_viewer="",
             default_query=default_query,
             sidecar_updater=sidecar_updater,
-            client=GerritClient(host=host.rstrip("/")),
+            client=GerritClient(
+                host=host.rstrip("/"), actor_policy=actor_policy
+            ),
+            actor_policy=actor_policy,
         )
         object.__setattr__(self, "context", ctx)
 
-        diff_svc = diff_service or GerritDiffService(context=ctx)
+        diff_svc = diff_service or GerritDiffService(
+            context=ctx, actor_policy=actor_policy
+        )
         queue_svc = queue_service or GerritQueueService(
             context=ctx, diff_service=diff_svc
         )
         vote_svc = vote_submit_service or GerritVoteSubmitService(
-            context=ctx, queue_service=queue_svc
+            context=ctx, queue_service=queue_svc, actor_policy=actor_policy
         )
         qa_svc = inline_qa_service or GerritInlineQaService(
             context=ctx, diff_service=diff_svc, queue_service=queue_svc

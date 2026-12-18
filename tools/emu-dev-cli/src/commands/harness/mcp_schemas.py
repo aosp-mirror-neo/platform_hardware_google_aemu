@@ -144,9 +144,10 @@ HARNESS_BASE_MCP_TOOLS_SCHEMA: List[Dict[str, Any]] = [
     {
         "name": "aemu_prepare_review_swarm",
         "description": (
-            "Prepare the single-wave 8-Specialist Parallel Code-Review Swarm (`run_workflow` "
-            "script, diff manifest, and `changed_lines_by_file` allowlist) for a Gerrit CL "
-            "or local git commit."),
+            "Prepare the single-wave 8-Specialist Parallel Code-Review Swarm (shared static "
+            "`run_workflow` script path, per-target `workflow_args`, diff manifest, and "
+            "`changed_lines_by_file` allowlist) for a Gerrit CL or local git commit. Invoke "
+            "`run_workflow` with `ScriptPath=workflow_script_path` and `Args=workflow_args`."),
         "inputSchema": {
             "type": "object",
             "properties": {
