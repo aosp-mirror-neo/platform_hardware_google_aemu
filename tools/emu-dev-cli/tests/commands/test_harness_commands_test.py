@@ -539,6 +539,218 @@ class HarnessCommandsTest(unittest.TestCase):
             mcp_res = HarnessMcpServerCommand().execute(argparse.Namespace(), ctx)
             self.assertTrue(mcp_res.already_rendered)
 
+    def test_harness_review_swarm_and_status_respect_actor_policy_verdict_filename(
+        self, ) -> None:
+        import json
+        import os
+        from unittest.mock import patch
+
+        from commands.harness.review_swarm_status import read_cl_swarm_status
+        from core.actor_policy import ActorKind, ActorPolicy, StateGateMode
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            raw_outputs = root / "raw.json"
+            raw_outputs.write_text("[]", encoding="utf-8")
+            parser = argparse.ArgumentParser()
+            subparsers = parser.add_subparsers(dest="subcommand")
+            register_parser(subparsers)
+
+            preloaded = {
+                "target_type": "git_commit",
+                "target_id": "deadbeef1234",
+                "subject": "fix: test",
+                "files": ["a.py"],
+                "changed_lines_by_file": {
+                    "a.py": [1]
+                },
+                "diff_text": "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n+x = 1\n",
+                "bug_ids": [],
+                "commit_msg_text":
+                "fix: test\n\nBody.\n\nBug: N/A\nTest: unit\n",
+            }
+            for kind, mode, expect_file, forbid_file in (
+                (ActorKind.HUMAN, StateGateMode.ADVISORY,
+                 "local_review_verdict.json", "gerrit_review_payload.json"),
+                (ActorKind.HUMAN, StateGateMode.ENFORCE,
+                 "local_review_verdict.json", "gerrit_review_payload.json"),
+                (ActorKind.AUTONOMOUS_AGENT, StateGateMode.ENFORCE,
+                 "gerrit_review_payload.json", "local_review_verdict.json"),
+            ):
+                with self.subTest(kind=kind.value, mode=mode.value):
+                    out_dir = root / f"out_{kind.value}_{mode.value}"
+                    harness_dir = root / f"harness_{kind.value}_{mode.value}"
+                    policy = ActorPolicy.for_testing(actor_kind=kind,
+                                                     state_gate_mode=mode)
+                    ctx = ExecutionContext.for_testing(str(root),
+                                                       actor_policy=policy)
+                    parsed = parser.parse_args([
+                        "harness",
+                        "review-swarm",
+                        "--commit",
+                        "HEAD",
+                        "--output-dir",
+                        str(out_dir),
+                        "--aggregate-from",
+                        str(raw_outputs),
+                    ])
+                    with (
+                            patch.dict(
+                                os.environ,
+                                {"EMU_DEV_CLI_HARNESS_DIR": str(harness_dir)}),
+                            patch(
+                                "commands.harness.review_swarm.fetch_git_commit_target",
+                                return_value=preloaded),
+                    ):
+                        res = HarnessReviewSwarmCommand().execute(parsed, ctx)
+                    self.assertTrue(res.ok, msg=res.summary)
+                    self.assertEqual(res.data["verdict_filename"], expect_file)
+                    self.assertTrue((out_dir / expect_file).is_file())
+                    self.assertFalse((out_dir / forbid_file).is_file())
+                    if kind == ActorKind.HUMAN:
+                        self.assertNotIn("gerrit_json_path", res.data)
+                    else:
+                        self.assertIn("gerrit_json_path", res.data)
+
+            # read_cl_swarm_status with explicit ActorPolicy checks strictly expected file.
+            cache_root = root / "status_cache"
+            swarm_dir = cache_root / "43991426"
+            swarm_dir.mkdir(parents=True)
+            (swarm_dir / "review_swarm_metrics.json").write_text(
+                json.dumps({
+                    "target_id": "43991426",
+                    "agents": []
+                }),
+                encoding="utf-8",
+            )
+            (swarm_dir / "local_review_verdict.json").write_text(
+                json.dumps({"comments": {}}), encoding="utf-8")
+            human_pol = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+            auto_pol = ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT)
+            st_human = read_cl_swarm_status("43991426",
+                                            cache_root=cache_root,
+                                            actor_policy=human_pol)
+            st_auto = read_cl_swarm_status("43991426",
+                                           cache_root=cache_root,
+                                           actor_policy=auto_pol)
+            self.assertIsNotNone(st_human)
+            self.assertTrue(
+                st_human["has_review_payload"])  # type: ignore[index]
+            self.assertEqual(
+                st_human["verdict_filename"],
+                "local_review_verdict.json")  # type: ignore[index]
+            self.assertIsNotNone(st_auto)
+            self.assertFalse(
+                st_auto["has_review_payload"])  # type: ignore[index]
+            self.assertEqual(
+                st_auto["verdict_filename"],
+                "gerrit_review_payload.json")  # type: ignore[index]
+
+            # gerrit_review_payload.json-only rejects under HUMAN and requires explicit allow_alternate=True.
+            gerrit_only_dir = cache_root / "43991427"
+            gerrit_only_dir.mkdir(parents=True)
+            (gerrit_only_dir / "review_swarm_metrics.json").write_text(
+                json.dumps({
+                    "target_id": "43991427",
+                    "agents": []
+                }),
+                encoding="utf-8",
+            )
+            (gerrit_only_dir / "gerrit_review_payload.json").write_text(
+                json.dumps({"comments": {}}), encoding="utf-8")
+            st_human_gerrit_only = read_cl_swarm_status("43991427",
+                                                        cache_root=cache_root,
+                                                        actor_policy=human_pol)
+            self.assertIsNotNone(st_human_gerrit_only)
+            self.assertFalse(st_human_gerrit_only["has_review_payload"]
+                             )  # type: ignore[index]
+            self.assertEqual(
+                st_human_gerrit_only[
+                    "verdict_filename"],  # type: ignore[index]
+                "local_review_verdict.json",
+            )
+            with patch("core.actor_policy.resolve_actor_policy",
+                       return_value=human_pol):
+                st_none_default = read_cl_swarm_status("43991427",
+                                                       cache_root=cache_root,
+                                                       actor_policy=None)
+                st_none_opt_in = read_cl_swarm_status(
+                    "43991427",
+                    cache_root=cache_root,
+                    actor_policy=None,
+                    allow_alternate=True,
+                )
+            self.assertIsNotNone(st_none_default)
+            self.assertFalse(
+                st_none_default["has_review_payload"])  # type: ignore[index]
+            self.assertEqual(
+                st_none_default["verdict_filename"],  # type: ignore[index]
+                "local_review_verdict.json",
+            )
+            self.assertIsNotNone(st_none_opt_in)
+            self.assertTrue(
+                st_none_opt_in["has_review_payload"])  # type: ignore[index]
+            self.assertEqual(
+                st_none_opt_in["verdict_filename"],  # type: ignore[index]
+                "gerrit_review_payload.json",
+            )
+
+            # CLI aggregation on gerrit_cl mirrors verdicts to `<cl>_<rev>` consistently.
+            cl_out_dir = root / "out_gerrit_cl_mirror"
+            cl_harness_dir = root / "harness_gerrit_cl_mirror"
+            cl_manifest = {
+                "target_type":
+                "gerrit_cl",
+                "target_id":
+                "43991428",
+                "current_revision":
+                "rev99887766",
+                "subject":
+                "fix: cl mirror test",
+                "files": ["a.py"],
+                "changed_lines_by_file": {
+                    "a.py": [1]
+                },
+                "diff_text":
+                "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n+x = 1\n",
+                "bug_ids": [],
+                "commit_msg_text":
+                "fix: cl mirror test\n\nBody.\n\nBug: N/A\nTest: unit\n",
+            }
+            cl_parsed = parser.parse_args([
+                "harness",
+                "review-swarm",
+                "--cl",
+                "43991428",
+                "--output-dir",
+                str(cl_out_dir),
+                "--aggregate-from",
+                str(raw_outputs),
+            ])
+            with (
+                    patch.dict(
+                        os.environ,
+                        {"EMU_DEV_CLI_HARNESS_DIR": str(cl_harness_dir)},
+                    ),
+                    patch(
+                        "commands.harness.review_swarm.fetch_gerrit_cl_target",
+                        return_value=cl_manifest,
+                    ),
+            ):
+                cl_res = HarnessReviewSwarmCommand().execute(
+                    cl_parsed,
+                    ExecutionContext.for_testing(str(root),
+                                                 actor_policy=human_pol),
+                )
+            self.assertTrue(cl_res.ok, msg=cl_res.summary)
+            rev_mirror_dir = cl_harness_dir / "review-swarm" / "43991428_rev99887766"
+            unrev_mirror_dir = cl_harness_dir / "review-swarm" / "43991428"
+            self.assertTrue(
+                (rev_mirror_dir / "local_review_verdict.json").is_file())
+            self.assertFalse(
+                (unrev_mirror_dir / "local_review_verdict.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

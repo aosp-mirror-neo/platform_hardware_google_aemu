@@ -484,6 +484,81 @@ class ReliabilityChecksTest(unittest.TestCase):
         elapsed = time.monotonic() - t0
         self.assertLess(elapsed, 0.5, f"Potential ReDoS backtracking: {elapsed:.3f}s")
 
+    def test_qemu_virtio_and_snapshot_parity_checks_trigger_on_cpp_diffs(
+        self,
+    ) -> None:
+        kbd_diff = (
+            "diff --git a/emulator/plugin/virtio-input-android/kbd.c "
+            "b/emulator/plugin/virtio-input-android/kbd.c\n"
+            "--- a/emulator/plugin/virtio-input-android/kbd.c\n"
+            "+++ b/emulator/plugin/virtio-input-android/kbd.c\n"
+            "@@ -1,0 +1,4 @@\n"
+            "+.parent = TYPE_VIRTIO_INPUT,\n"
+            "+virtio_input_add_config(vinput, &led_cfg);\n"
+            "+virtio_input_send(vinput, &ev);\n"
+            "+virtio_instance_init_common(obj, &dev->vdev, sizeof(dev->vdev), "
+            "TYPE_VIRTIO_INPUT_ANDROID_KEYBOARD);\n"
+        )
+        grouped = rc.match_reliability_checks_by_specialist(kbd_diff)
+        dup_ids = {s.check_id for s in grouped["duplication-and-reuse-auditor"]}
+        self.assertIn("qemu-virtio-qom-base-reuse", dup_ids)
+        cf_ids = {s.check_id for s in grouped["control-flow-auditor"]}
+        self.assertTrue({
+            "qemu-virtio-capability-parity",
+            "qemu-host-inject-lifecycle",
+            "qemu-vmstate-snapshot-compat",
+        }.issubset(cf_ids))
+
+        # Non-virtio-input QOM registration macros trigger base-reuse check.
+        for path, line in (
+            ("virtio_wifi.c", "type_register_static(&virtio_wifi_info);"),
+            ("virtio_wifi.c", "virtio_pci_types_register(&virtio_wifi_pci_info);"),
+            ("virtio_gpu.c", "type_register_static_array(info, ARRAY_SIZE(info));"),
+        ):
+            with self.subTest(path=path, line=line):
+                self.assertEqual(
+                    [s.check_id for s in rc.match_reliability_checks({path: [line]})],
+                    ["qemu-virtio-qom-base-reuse"],
+                )
+
+        # Split-line launcher PCI-slot edits trigger snapshot check on their own.
+        split_launcher_diff = (
+            "diff --git a/emulator/launcher/launch_qemu/display_device.cc "
+            "b/emulator/launcher/launch_qemu/display_device.cc\n"
+            "--- a/emulator/launcher/launch_qemu/display_device.cc\n"
+            "+++ b/emulator/launcher/launch_qemu/display_device.cc\n"
+            "@@ -1,0 +1,2 @@\n"
+            '+args.push_back("-device");\n'
+            '+args.push_back("virtio-input-android-keyboard-pci,addr=10.0");\n'
+        )
+        self.assertEqual(
+            [s.check_id for s in rc.match_reliability_checks(split_launcher_diff)],
+            ["qemu-vmstate-snapshot-compat"],
+        )
+        for line in (
+            'result.push_back(absl::StrCat("intel-hda,addr=", addr()));',
+            'return absl::StrCat("goldfish_address_space,id=", id, ",addr=", a);',
+            'cmd += "-device virtio-input-android-keyboard-pci,addr=10.0";',
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(
+                    [s.check_id for s in rc.match_reliability_checks({"d.cc": [line]})],
+                    ["qemu-vmstate-snapshot-compat"],
+                )
+
+        # Comment-only `.c`, markdown, and non-PCI socket `addr=` must not trigger.
+        self.assertEqual(
+            rc.match_reliability_checks({
+                "comment_only.c": [
+                    "// TYPE_VIRTIO_INPUT EV_LED virtio_input_send(vinput, &ev);",
+                    "/* type_register_static(&info); virtio_input_add_config(v, &c); */",
+                ],
+                "socket_test.cc": ['arg = "tcp,addr=127.0.0.1";'],
+                "README.md": ["TYPE_VIRTIO_INPUT EV_LED virtio_input_send(x)"],
+            }),
+            (),
+        )
+
     def test_format_reliability_checks_section_renders_category_and_ref(self) -> None:
         self.assertEqual(rc.format_reliability_checks_section(()), "")
         checks = rc.match_reliability_checks(

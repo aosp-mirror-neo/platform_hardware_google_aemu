@@ -77,6 +77,8 @@ class SetupConfig:
 
     gerrit_sidecar_path: str = ""
     blueprint_patch_target: str = ""
+    capsule_bootstrap_script: str = ""
+    skills: tuple[str, ...] = ()
     mention_only_forced_arms: tuple[str, ...] = DEFAULT_MENTION_ONLY_FORCED_ARMS
     marina_allowlist_group: str = ""
     marina_allowlist_url: str = ""
@@ -124,6 +126,7 @@ class AgentEntry:
     required_access: frozenset[str]
     gcs_folder: str | None
     aliases: tuple[str, ...] = ()
+    skills: tuple[str, ...] = ()
 
     def email(self, email_domain: str) -> str:
         """Returns the agent's full email address using `email_domain`."""
@@ -199,3 +202,14 @@ class OttoRoster:
             if source_id and source_id in agent.required_access:
                 hubs.setdefault(agent.hub, []).append(agent.id)
         return {hub: tuple(workers) for hub, workers in hubs.items()}
+
+    def merged_skills(self, agent: AgentEntry) -> tuple[str, ...]:
+        """Merges fleet-level and per-agent skill paths in order without duplicates."""
+        merged: list[str] = []
+        seen: set[str] = set()
+        for raw in (*self.fleet.setup.skills, *agent.skills):
+            cleaned = str(raw).strip().rstrip("/")
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                merged.append(cleaned)
+        return tuple(merged)

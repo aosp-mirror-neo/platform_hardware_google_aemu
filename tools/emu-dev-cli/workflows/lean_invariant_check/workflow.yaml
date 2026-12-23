@@ -13,7 +13,7 @@
 # limitations under the License.
 
 name: lean-invariant-check
-description: Verify pure invariants and state transitions in ephemeral Lean 4.33 modules staged in ~/.cache/emu-dev-cli/formal/ with concrete --witness checks.
+description: Verify pure invariants and state transitions in ephemeral Lean 4 modules staged in ~/.cache/emu-dev-cli/formal/ with concrete --witness checks.
 
 args:
   - name: target
@@ -44,7 +44,7 @@ init:
 
 steps:
   - step: 0
-    title: Stage Ephemeral Lean 4.33 Module & Witness
+    title: Stage Ephemeral Lean 4 Module & Witness
     prompt: |
       Stage all `.lean` modules strictly in '{formal-dir}' (`~/.cache/emu-dev-cli/formal/`); never commit or leave `.lean` or `lakefile.toml` files inside '{repo}'.
       Target: '{target}', theorem: '{theorem}', concrete `--witness`: '{witness}'.
@@ -54,7 +54,7 @@ steps:
   - step: 1
     title: Run Kernel Check & Non-Vacuity Audit
     prompt: |
-      Elaborate the ephemeral Lean 4.33 module in '{formal-dir}', run `#print axioms` on '{theorem}' (only `propext`, `Classical.choice`, and `Quot.sound` allowed; reject `sorryAx` and custom/native axioms), and run `#print` on the concrete `--witness` ('{witness}') to verify non-vacuity.
+      Elaborate the ephemeral Lean 4 module in '{formal-dir}', run `#print axioms` on '{theorem}' (only `propext`, `Classical.choice`, and `Quot.sound` allowed; reject `sorryAx` and custom/native axioms), and run `#print` on the concrete `--witness` ('{witness}') to verify non-vacuity.
       Confirm the theorem rejects a broken variant on a scratch copy before finalizing.
     verifier_cmd: ["python3", "-c", "import sys; sys.exit(0)"]
 

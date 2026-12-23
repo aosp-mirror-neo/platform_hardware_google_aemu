@@ -47,6 +47,7 @@ from commands.otto.setup_cmd import OttoSetupCommand
 from commands.otto.setup_deploy import (
     OTTO_BUILD_RELPATH,
     STOCK_DEPLOY_BLUEPRINT_TARGET,
+    _build_patch_command,
     step_deploy_otto_settings,
 )
 from commands.otto.setup_gcs import step_setup_gcs_folder
@@ -345,6 +346,63 @@ class OttoSetupModelsAndRosterTest(unittest.TestCase):
             bad_lfa["fleet"]["setup"]["min_lfa_cells"] = -1
             with self.assertRaises(UsageError):
                 load_roster(_write_roster(tmpdir, bad_lfa))
+
+    def test_roster_parses_optional_fleet_and_agent_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster()
+            data["fleet"]["setup"]["skills"] = [
+                " google3/synth/team/skills/shared_writing/ ",
+                "google3/synth/team/skills/common_ops",
+            ]
+            data["agents"][2]["skills"] = [
+                "google3/synth/team/skills/common_ops/",
+                "/google/src/files/head/depot/google3/synth/team/skills/worker_extra/",
+            ]
+            roster = load_roster(_write_roster(tmpdir, data))
+            self.assertEqual(
+                roster.fleet.setup.skills,
+                (
+                    "google3/synth/team/skills/shared_writing/",
+                    "google3/synth/team/skills/common_ops",
+                ),
+            )
+            worker = roster.select_agents(["worker-a"])[0]
+            hub = roster.select_agents(["hub-one"])[0]
+            self.assertEqual(
+                worker.skills,
+                (
+                    "google3/synth/team/skills/common_ops/",
+                    "/google/src/files/head/depot/google3/synth/team/skills/worker_extra/",
+                ),
+            )
+            self.assertEqual(hub.skills, ())
+            self.assertEqual(
+                roster.merged_skills(worker),
+                (
+                    "google3/synth/team/skills/shared_writing",
+                    "google3/synth/team/skills/common_ops",
+                    "/google/src/files/head/depot/google3/synth/team/skills/worker_extra",
+                ),
+            )
+            self.assertEqual(
+                roster.merged_skills(hub),
+                (
+                    "google3/synth/team/skills/shared_writing",
+                    "google3/synth/team/skills/common_ops",
+                ),
+            )
+
+    def test_roster_rejects_non_list_or_non_string_skills(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            bad_fleet_skills = _make_setup_roster()
+            bad_fleet_skills["fleet"]["setup"]["skills"] = "google3/synth/skills/foo"
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_fleet_skills))
+
+            bad_agent_skills = _make_setup_roster()
+            bad_agent_skills["agents"][0]["skills"] = [123]
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_agent_skills))
 
     def test_accessnow_url_passes_npuser_include_and_no_expiration(self) -> None:
         url = build_accessnow_url(
@@ -912,6 +970,66 @@ class OttoSetupDeployEdgeCasesTest(unittest.TestCase):
             self.assertTrue(any("gchat_config" in t for t in titles))
             self.assertTrue(any("Gerrit watcher" in t for t in titles))
             self.assertTrue(any("parent hub" in t for t in titles))
+            self.assertFalse(any("Otto skills" in t for t in titles))
+
+    def test_build_patch_command_emits_deduped_add_skill_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster()
+            data["fleet"]["setup"]["skills"] = [
+                "google3/synth/team/skills/shared_writing/",
+                "google3/synth/team/skills/common_ops",
+            ]
+            data["agents"][2]["skills"] = [
+                "google3/synth/team/skills/common_ops/",
+                "/google/src/files/head/depot/google3/synth/team/skills/worker_only",
+            ]
+            roster = load_roster(_write_roster(tmpdir, data))
+            worker = roster.select_agents(["worker-a"])[0]
+            cmd, manuals = _build_patch_command(
+                _FAKE_TOOLS,
+                roster,
+                worker,
+                dep=None,
+                attach_gerrit_sidecar=False,
+                attach_setup_script=False,
+                dry_run=True,
+            )
+            self.assertEqual(manuals, [])
+            skill_flags = [arg for arg in cmd if arg.startswith("--add_skill=")]
+            self.assertEqual(
+                skill_flags,
+                [
+                    "--add_skill=google3/synth/team/skills/shared_writing",
+                    "--add_skill=google3/synth/team/skills/common_ops",
+                    "--add_skill=/google/src/files/head/depot/google3/synth/team/skills/worker_only",
+                ],
+            )
+
+    def test_stock_blueprint_fallback_emits_manual_action_for_configured_skills(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            data = _make_setup_roster(blueprint_patch_target="")
+            data["fleet"]["setup"]["skills"] = ["google3/synth/team/skills/shared_writing"]
+            data["agents"][2]["skills"] = ["google3/synth/team/skills/worker_only"]
+            roster = load_roster(_write_roster(tmpdir, data))
+            worker = roster.select_agents(["worker-a"])[0]
+            cmd, manuals = _build_patch_command(
+                _FAKE_TOOLS,
+                roster,
+                worker,
+                dep=None,
+                attach_gerrit_sidecar=False,
+                attach_setup_script=False,
+                dry_run=True,
+            )
+            self.assertIn(STOCK_DEPLOY_BLUEPRINT_TARGET, cmd)
+            self.assertFalse(any(arg.startswith("--add_skill=") for arg in cmd))
+            skill_actions = [m for m in manuals if m.title == "Attach Otto skills"]
+            self.assertEqual(len(skill_actions), 1)
+            self.assertIn("google3/synth/team/skills/shared_writing", skill_actions[0].summary)
+            self.assertIn("google3/synth/team/skills/worker_only", skill_actions[0].summary)
+            self.assertIn("update_mask=['skills']", skill_actions[0].summary)
 
     def test_gcs_403_returns_manual_action_with_copy_paste_commands(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -3000,6 +3118,133 @@ class OttoSetupReviewRegressionsTest(unittest.TestCase):
             step, blaze_calls = _deploy("DEPLOYMENT_STATUS_PROVISIONING", dry_run=True)
             self.assertEqual(step.status, "would_run")
             self.assertEqual(blaze_calls, 0)
+
+    def test_capsule_bootstrap_script_roster_parsing_and_deploy_wiring(self) -> None:
+        bootstrap_path = "/google/src/files/head/depot/google3/synth/capsule_bootstrap.sh"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. Roster parses optional capsule_bootstrap_script and rejects non-strings.
+            data_without = _make_setup_roster()
+            roster_without = load_roster(_write_roster(tmpdir, data_without))
+            self.assertEqual(roster_without.fleet.setup.capsule_bootstrap_script, "")
+
+            data_with = _make_setup_roster()
+            data_with["fleet"]["setup"]["capsule_bootstrap_script"] = f"  {bootstrap_path}  "
+            roster_with = load_roster(_write_roster(tmpdir, data_with))
+            self.assertEqual(roster_with.fleet.setup.capsule_bootstrap_script, bootstrap_path)
+
+            bad_bs = _make_setup_roster()
+            bad_bs["fleet"]["setup"]["capsule_bootstrap_script"] = ["not-a-string"]
+            with self.assertRaises(UsageError):
+                load_roster(_write_roster(tmpdir, bad_bs))
+
+            # 2. Dry-run and apply pass --capsule_bootstrap_script when configured.
+            agent = roster_with.select_agents(["worker-a"])[0]
+            cloud_root, _ = _make_fake_google3(tmpdir)
+            state_path = Path(tmpdir) / "state.json"
+
+            def _run_deploy(
+                roster_obj: Any,
+                *,
+                dry_run: bool = True,
+                skip_setup_script: bool = False,
+                gerrit_exists: bool = False,
+            ) -> tuple[Any, list[Any]]:
+                _, factory = _build_ctx()
+                runner = factory.process_runner
+                runner.register_prefix(
+                    ["/fake/marina", "list", "--json"],
+                    ProcessResult(args=("/fake/marina",), stdout="[]\n"),
+                )
+                runner.register_prefix(
+                    ["/fake/stubby", "call", "blade:prodtools-acl-checker-prod"],
+                    ProcessResult(
+                        args=("/fake/stubby",), stdout="has_propagated_addition: true\n"
+                    ),
+                )
+                runner.register_prefix(
+                    ["/fake/blaze"],
+                    ProcessResult(args=("/fake/blaze",), stdout="Updated\n"),
+                )
+                return step_deploy_otto_settings(
+                    runner,
+                    _FAKE_TOOLS,
+                    roster_obj,
+                    agent,
+                    caller=SetupCaller("human-dev", is_agent=False, is_controller=True),
+                    gerrit_status=GerritAccountStatus(exists=gerrit_exists, source="gerrit"),
+                    identity_exists=True,
+                    options=SetupOptions(
+                        agent_selector="worker-a",
+                        dry_run=dry_run,
+                        skip_setup_script=skip_setup_script,
+                    ),
+                    state_path=state_path,
+                    cloud_root=cloud_root,
+                )
+
+            step_dry, manual_dry = _run_deploy(roster_with, dry_run=True)
+            self.assertEqual(step_dry.status, "would_run")
+            self.assertEqual(manual_dry, [])
+            self.assertTrue(step_dry.data["attach_setup_script"])
+            self.assertIn(f"--capsule_bootstrap_script={bootstrap_path}", step_dry.commands[0])
+            self.assertIn("Includes capsule bootstrap setup_script.", step_dry.summary)
+
+            step_both, _ = _run_deploy(roster_with, dry_run=True, gerrit_exists=True)
+            self.assertTrue(step_both.data["attach_gerrit_sidecar"])
+            self.assertTrue(step_both.data["attach_setup_script"])
+            self.assertIn(
+                "Includes Gerrit watcher sidecar and capsule bootstrap setup_script.",
+                step_both.summary,
+            )
+
+            step_apply, _ = _run_deploy(roster_with, dry_run=False)
+            self.assertEqual(step_apply.status, "applied")
+            self.assertTrue(step_apply.data["attach_setup_script"])
+            self.assertIn(f"--capsule_bootstrap_script={bootstrap_path}", step_apply.commands[0])
+            self.assertIn("Attached capsule bootstrap setup_script.", step_apply.summary)
+
+            # 3. Backward-compatible when absent from roster.
+            step_absent, _ = _run_deploy(roster_without, dry_run=True)
+            self.assertFalse(step_absent.data["attach_setup_script"])
+            self.assertNotIn("--capsule_bootstrap_script", step_absent.commands[0])
+            self.assertNotIn("capsule bootstrap", step_absent.summary)
+
+            # 4. --skip-setup-script suppresses flag even when configured in roster.
+            step_skipped, _ = _run_deploy(
+                roster_with, dry_run=True, skip_setup_script=True
+            )
+            self.assertFalse(step_skipped.data["attach_setup_script"])
+            self.assertNotIn("--capsule_bootstrap_script", step_skipped.commands[0])
+
+            # 5. CLI parser wires --skip-setup-script into OttoSetupCommand.
+            cmd = OttoSetupCommand(
+                tool_paths=_FAKE_TOOLS,
+                environ={"HOME": tmpdir},
+                uid_provider=_human_uid,
+            )
+            parsed_default = _parse_setup_args(cmd, ["worker-a"])
+            self.assertFalse(parsed_default.skip_setup_script)
+            parsed_skip = _parse_setup_args(cmd, ["worker-a", "--skip-setup-script"])
+            self.assertTrue(parsed_skip.skip_setup_script)
+
+            # 6. Stock deploy_otto_blueprint fallback emits ManualAction unless skipped.
+            data_stock = _make_setup_roster(blueprint_patch_target="")
+            data_stock["fleet"]["setup"]["capsule_bootstrap_script"] = bootstrap_path
+            roster_stock = load_roster(_write_roster(tmpdir, data_stock))
+            step_stock, manual_stock = _run_deploy(roster_stock, dry_run=True)
+            self.assertIn(STOCK_DEPLOY_BLUEPRINT_TARGET, step_stock.commands[0])
+            self.assertFalse(step_stock.data["attach_setup_script"])
+            self.assertNotIn("capsule bootstrap", step_stock.summary)
+            self.assertTrue(
+                any(m.title == "Attach capsule bootstrap setup_script" for m in manual_stock),
+                manual_stock,
+            )
+            _, manual_stock_skip = _run_deploy(
+                roster_stock, dry_run=True, skip_setup_script=True
+            )
+            self.assertFalse(
+                any(m.title == "Attach capsule bootstrap setup_script" for m in manual_stock_skip)
+            )
 
 
 if __name__ == "__main__":

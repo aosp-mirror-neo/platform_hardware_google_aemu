@@ -24,6 +24,68 @@ export interface GetVehiclePropertyRequest {
 address?: VehiclePropertyAddress | undefined,
 }
 
+/** Request message for listing guest Vehicle HAL property configurations. */
+export interface ListVehiclePropertyConfigsRequest {
+/** Optional filter of property IDs to return. If empty, all known configs are returned. */
+propIds: number[],
+}
+
+/** Response message containing guest Vehicle HAL property configurations. */
+export interface ListVehiclePropertyConfigsResponse {
+/** Supported property configurations sorted by `prop`. */
+configs: VehiclePropConfig[],
+}
+
+/** Request message for bulk-reading cached vehicle property values. */
+export interface GetAllVehiclePropertiesRequest {
+/** Optional filter of property IDs to return. If empty, all cached property values are returned. */
+propIds: number[],
+}
+
+/** Response message containing cached vehicle property values. */
+export interface GetAllVehiclePropertiesResponse {
+/** Cached property values sorted by `(prop, area_id)`. */
+values: VehiclePropValue[],
+}
+
+/** Request message for retrieving host-side `*types-meta.json` VHAL metadata. */
+export interface GetVehiclePropertyMetadataRequest {
+/**
+ * Optional filter of property IDs. If empty, all loaded property metadata entries and all
+ * enum lookup tables are returned. If non-empty, returns matching properties and the enum
+ * lookup tables referenced by their `data_enums`.
+ */
+propIds: number[],
+}
+
+/** Response message containing parsed host `*types-meta.json` metadata. */
+export interface GetVehiclePropertyMetadataResponse {
+/** Human-readable property metadata entries sorted by `prop`. */
+properties: VehiclePropertyMetadata[],
+/**
+ * Named enum lookup tables referenced by `VehiclePropertyMetadata.data_enums`, sorted by
+ * `name`.
+ */
+enums: VehicleEnumMetadata[],
+/**
+ * Basenames of the `*types-meta.json` files successfully loaded, in merge order (later
+ * files override earlier files on duplicate property IDs or enum names).
+ */
+sourceFiles: string[],
+}
+
+/** Request message to write multiple vehicle property values in order. */
+export interface SetVehiclePropertiesRequest {
+/** Ordered list of vehicle property updates to apply. */
+values: VehiclePropValue[],
+}
+
+/** Response message reporting the result of a batch or client-streaming property write. */
+export interface SetVehiclePropertiesResponse {
+/** Number of vehicle property updates accepted and dispatched to the guest Vehicle HAL. */
+appliedCount: number,
+}
+
 /** Event notification representing a change in a vehicle property value. */
 export interface VehicleEvent {
 /** The updated vehicle property value containing the new state. */
@@ -31,14 +93,281 @@ propertyChangeEvent?: VehiclePropValue | undefined,
 }
 
 /**
+ * Per-area range configuration for a vehicle property.
+ *
+ * `optional` wire presence represents configured min/max bounds. Because the guest
+ * AIDL/HIDL `VehicleEmulator::populateProtoVehicleConfig` emits `(0, 0)` when a
+ * scalar property is unbounded, the host omits a bound pair when both `min` and
+ * `max` are `0` (while keeping explicit single-zero ranges such as `[0, 100]` or
+ * `[-10, 0]`).
+ *
+ * For `min_int64_value` and `max_int64_value`, sentinel bounds outside the
+ * JavaScript safe-integer range `[-(2^53 - 1), +(2^53 - 1)]` (for example
+ * `INT64_MIN`/`INT64_MAX`) are omitted by the host so `ts-proto` (`@android/web`)
+ * can safely decode messages without throwing in `longToNumber()`.
+ */
+export interface VehicleAreaConfig {
+/** Area ID bitmask (0 for global properties). */
+areaId: number,
+/** Optional minimum int32 value bound for this area. */
+minInt32Value?: number | undefined,
+/** Optional maximum int32 value bound for this area. */
+maxInt32Value?: number | undefined,
+/** Optional minimum int64 value bound within JS safe-integer range `[-(2^53-1), +(2^53-1)]`. */
+minInt64Value?: number | undefined,
+/** Optional maximum int64 value bound within JS safe-integer range `[-(2^53-1), +(2^53-1)]`. */
+maxInt64Value?: number | undefined,
+/** Optional minimum float value bound for this area. */
+minFloatValue?: number | undefined,
+/** Optional maximum float value bound for this area. */
+maxFloatValue?: number | undefined,
+}
+
+/** Configuration and schema for a vehicle property reported by the guest Vehicle HAL. */
+export interface VehiclePropConfig {
+/** The vehicle property ID. */
+prop: number,
+/** Read/write access mode. */
+access: VehiclePropConfig_Access,
+/** Change notification mode (static, on-change, continuous). */
+changeMode: VehiclePropConfig_ChangeMode,
+/** Property value type (from guest config or derived from `prop` ID type nibble). */
+valueType: VehiclePropConfig_ValueType,
+/** Legacy supported areas bitmask from older guest VHAL messages, when populated. */
+supportedAreas: number,
+/** Per-area configuration entries including optional min/max value bounds. */
+areaConfigs: VehicleAreaConfig[],
+/** Optional property configuration flags from the guest VHAL. */
+configFlags: number,
+/** Property-specific integer configuration array. */
+configArray: number[],
+/** Property-specific configuration string. */
+configString: string,
+/** Minimum sampling rate in Hz (for continuous properties). */
+minSampleRate: number,
+/** Maximum sampling rate in Hz (for continuous properties). */
+maxSampleRate: number,
+}
+
+/** Read/write access mode matching Android `VehiclePropertyAccess` constants. */
+export enum VehiclePropConfig_Access {
+ACCESS_NONE = 0,
+ACCESS_READ = 1,
+ACCESS_WRITE = 2,
+ACCESS_READ_WRITE = 3,
+UNRECOGNIZED = -1,
+}
+
+export function vehiclePropConfig_AccessFromJSON(object: any): VehiclePropConfig_Access {
+switch (object) {
+case 0:
+      case "ACCESS_NONE":
+        return VehiclePropConfig_Access.ACCESS_NONE;
+case 1:
+      case "ACCESS_READ":
+        return VehiclePropConfig_Access.ACCESS_READ;
+case 2:
+      case "ACCESS_WRITE":
+        return VehiclePropConfig_Access.ACCESS_WRITE;
+case 3:
+      case "ACCESS_READ_WRITE":
+        return VehiclePropConfig_Access.ACCESS_READ_WRITE;
+case -1:
+        case "UNRECOGNIZED":
+        default:
+          return VehiclePropConfig_Access.UNRECOGNIZED;
+}
+}
+
+export function vehiclePropConfig_AccessToJSON(object: VehiclePropConfig_Access): string {
+switch (object) {
+case VehiclePropConfig_Access.ACCESS_NONE: return "ACCESS_NONE";
+case VehiclePropConfig_Access.ACCESS_READ: return "ACCESS_READ";
+case VehiclePropConfig_Access.ACCESS_WRITE: return "ACCESS_WRITE";
+case VehiclePropConfig_Access.ACCESS_READ_WRITE: return "ACCESS_READ_WRITE";
+case VehiclePropConfig_Access.UNRECOGNIZED:
+default:
+          return "UNRECOGNIZED";
+}
+}
+
+/** Change notification mode matching Android `VehiclePropertyChangeMode` constants. */
+export enum VehiclePropConfig_ChangeMode {
+CHANGE_MODE_STATIC = 0,
+CHANGE_MODE_ON_CHANGE = 1,
+CHANGE_MODE_CONTINUOUS = 2,
+UNRECOGNIZED = -1,
+}
+
+export function vehiclePropConfig_ChangeModeFromJSON(object: any): VehiclePropConfig_ChangeMode {
+switch (object) {
+case 0:
+      case "CHANGE_MODE_STATIC":
+        return VehiclePropConfig_ChangeMode.CHANGE_MODE_STATIC;
+case 1:
+      case "CHANGE_MODE_ON_CHANGE":
+        return VehiclePropConfig_ChangeMode.CHANGE_MODE_ON_CHANGE;
+case 2:
+      case "CHANGE_MODE_CONTINUOUS":
+        return VehiclePropConfig_ChangeMode.CHANGE_MODE_CONTINUOUS;
+case -1:
+        case "UNRECOGNIZED":
+        default:
+          return VehiclePropConfig_ChangeMode.UNRECOGNIZED;
+}
+}
+
+export function vehiclePropConfig_ChangeModeToJSON(object: VehiclePropConfig_ChangeMode): string {
+switch (object) {
+case VehiclePropConfig_ChangeMode.CHANGE_MODE_STATIC: return "CHANGE_MODE_STATIC";
+case VehiclePropConfig_ChangeMode.CHANGE_MODE_ON_CHANGE: return "CHANGE_MODE_ON_CHANGE";
+case VehiclePropConfig_ChangeMode.CHANGE_MODE_CONTINUOUS: return "CHANGE_MODE_CONTINUOUS";
+case VehiclePropConfig_ChangeMode.UNRECOGNIZED:
+default:
+          return "UNRECOGNIZED";
+}
+}
+
+/** Underlying property value type matching Android `VehiclePropertyType` constants. */
+export enum VehiclePropConfig_ValueType {
+VALUE_TYPE_UNSPECIFIED = 0,
+VALUE_TYPE_STRING = 1048576,
+VALUE_TYPE_BOOLEAN = 2097152,
+VALUE_TYPE_INT32 = 4194304,
+VALUE_TYPE_INT32_VEC = 4259840,
+VALUE_TYPE_INT64 = 5242880,
+VALUE_TYPE_INT64_VEC = 5308416,
+VALUE_TYPE_FLOAT = 6291456,
+VALUE_TYPE_FLOAT_VEC = 6356992,
+VALUE_TYPE_BYTES = 7340032,
+VALUE_TYPE_MIXED = 14680064,
+UNRECOGNIZED = -1,
+}
+
+export function vehiclePropConfig_ValueTypeFromJSON(object: any): VehiclePropConfig_ValueType {
+switch (object) {
+case 0:
+      case "VALUE_TYPE_UNSPECIFIED":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_UNSPECIFIED;
+case 1048576:
+      case "VALUE_TYPE_STRING":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_STRING;
+case 2097152:
+      case "VALUE_TYPE_BOOLEAN":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_BOOLEAN;
+case 4194304:
+      case "VALUE_TYPE_INT32":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_INT32;
+case 4259840:
+      case "VALUE_TYPE_INT32_VEC":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_INT32_VEC;
+case 5242880:
+      case "VALUE_TYPE_INT64":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_INT64;
+case 5308416:
+      case "VALUE_TYPE_INT64_VEC":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_INT64_VEC;
+case 6291456:
+      case "VALUE_TYPE_FLOAT":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_FLOAT;
+case 6356992:
+      case "VALUE_TYPE_FLOAT_VEC":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_FLOAT_VEC;
+case 7340032:
+      case "VALUE_TYPE_BYTES":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_BYTES;
+case 14680064:
+      case "VALUE_TYPE_MIXED":
+        return VehiclePropConfig_ValueType.VALUE_TYPE_MIXED;
+case -1:
+        case "UNRECOGNIZED":
+        default:
+          return VehiclePropConfig_ValueType.UNRECOGNIZED;
+}
+}
+
+export function vehiclePropConfig_ValueTypeToJSON(object: VehiclePropConfig_ValueType): string {
+switch (object) {
+case VehiclePropConfig_ValueType.VALUE_TYPE_UNSPECIFIED: return "VALUE_TYPE_UNSPECIFIED";
+case VehiclePropConfig_ValueType.VALUE_TYPE_STRING: return "VALUE_TYPE_STRING";
+case VehiclePropConfig_ValueType.VALUE_TYPE_BOOLEAN: return "VALUE_TYPE_BOOLEAN";
+case VehiclePropConfig_ValueType.VALUE_TYPE_INT32: return "VALUE_TYPE_INT32";
+case VehiclePropConfig_ValueType.VALUE_TYPE_INT32_VEC: return "VALUE_TYPE_INT32_VEC";
+case VehiclePropConfig_ValueType.VALUE_TYPE_INT64: return "VALUE_TYPE_INT64";
+case VehiclePropConfig_ValueType.VALUE_TYPE_INT64_VEC: return "VALUE_TYPE_INT64_VEC";
+case VehiclePropConfig_ValueType.VALUE_TYPE_FLOAT: return "VALUE_TYPE_FLOAT";
+case VehiclePropConfig_ValueType.VALUE_TYPE_FLOAT_VEC: return "VALUE_TYPE_FLOAT_VEC";
+case VehiclePropConfig_ValueType.VALUE_TYPE_BYTES: return "VALUE_TYPE_BYTES";
+case VehiclePropConfig_ValueType.VALUE_TYPE_MIXED: return "VALUE_TYPE_MIXED";
+case VehiclePropConfig_ValueType.UNRECOGNIZED:
+default:
+          return "UNRECOGNIZED";
+}
+}
+
+/** Human-readable metadata for a single vehicle property parsed from host `*types-meta.json`. */
+export interface VehiclePropertyMetadata {
+/** Vehicle property ID (`value` field inside the `VehicleProperty` enum entry). */
+prop: number,
+/** Human-readable name or symbolic identifier (`name` field). */
+name: string,
+/** Detailed documentation string (`description` field, when present). */
+description: string,
+/**
+ * Names of enum lookup tables applicable to this property's value
+ * (merged from `data_enums` array and legacy singular `data_enum`).
+ */
+dataEnums: string[],
+/** Optional unit hint string (`unit` field in legacy API 33-34 metadata). */
+unit: string,
+/** Optional access hint string (`access` field in legacy metadata). */
+access: string,
+/** Optional change mode hint string (`change_mode` field in legacy metadata). */
+changeMode: string,
+/** Optional config flags hint string (`config_flags` field in legacy metadata). */
+configFlags: string,
+}
+
+/** A single named constant in a VHAL enum lookup table from `*types-meta.json`. */
+export interface VehicleEnumEntry {
+/** Constant name (e.g. `GEAR_DRIVE`, `FUEL_TYPE_ELECTRIC`). */
+name: string,
+/**
+ * Numeric constant value. Stored as `int64` to losslessly represent both negative
+ * signed int32 values (e.g. `ErrorState`: -1..-6) and unsigned 32-bit bitmasks
+ * (e.g. `0xF0000000` = 4026531840).
+ *
+ * Values are constrained by the host metadata loader to the JavaScript safe-integer
+ * range `[-(2^53 - 1), +(2^53 - 1)]` so `@android/web` (`ts-proto`) clients can safely
+ * decode responses via `longToNumber()`; vendor metadata constants outside this range
+ * are skipped.
+ */
+value: number,
+}
+
+/** Named enum lookup table parsed from `*types-meta.json` (e.g. `VehicleGear`, `FuelType`). */
+export interface VehicleEnumMetadata {
+/** Enum name referenced by `VehiclePropertyMetadata.data_enums`. */
+name: string,
+/** Optional package name from the metadata entry (e.g. `android.hardware.automotive.vehicle`). */
+packageName: string,
+/** Ordered list of enum entries defined in the metadata file. */
+values: VehicleEnumEntry[],
+}
+
+/**
  * Represents the value of a vehicle property in the Vehicle HAL.
- * 
+ *
  * A single property value can contain multiple values across different types
  * (e.g., for MIXED type properties), which is why these are separate repeated fields
  * rather than a `oneof` union.
  */
 export interface VehiclePropValue {
-/** Timestamp in nanoseconds since boot. */
+/**
+ * Timestamp in nanoseconds since boot.
+ * Preserves full 64-bit wire values; default `@android/web` (`ts-proto`) number bindings
+ * throw in `longToNumber()` if a value falls outside `[-(2^53 - 1), +(2^53 - 1)]`.
+ */
 timestamp: number,
 /** The area ID associated with this property value (e.g. seat, zone). */
 areaId: number,
@@ -50,7 +379,11 @@ status: VehiclePropValue_Status,
 int32Values: number[],
 /** List of float values. */
 floatValues: number[],
-/** List of 64-bit integer values. */
+/**
+ * List of 64-bit integer values.
+ * Preserves full 64-bit wire values; default `@android/web` (`ts-proto`) number bindings
+ * throw in `longToNumber()` if any entry falls outside `[-(2^53 - 1), +(2^53 - 1)]`.
+ */
 int64Values: number[],
 /** Raw byte values. */
 byteValues: Uint8Array,
@@ -163,14 +496,14 @@ case 1: {
 if (tag !== 8) {
         break;
       }
-    
+
         message.propId = reader.int32();
 continue; }
 case 2: {
 if (tag !== 16) {
         break;
       }
-    
+
         message.areaId = reader.int32();
 continue; }
 }
@@ -285,7 +618,7 @@ case 1: {
 if (tag !== 10) {
         break;
       }
-    
+
         message.address = VehiclePropertyAddress.decode(reader, reader.uint32());
 continue; }
 }
@@ -335,7 +668,7 @@ return message;
 fromJSON(object: any): GetVehiclePropertyRequest {
       return {
 address: isSet(object.address) ? VehiclePropertyAddress.fromJSON(object.address)
-        
+
           : undefined,
 };
 },
@@ -356,6 +689,937 @@ const message = createBaseGetVehiclePropertyRequest();
 message.address = (object.address !== undefined && object.address !== null)
           ? VehiclePropertyAddress.fromPartial(object.address)
           : undefined;
+return message;
+}
+            };
+
+function createBaseListVehiclePropertyConfigsRequest(): ListVehiclePropertyConfigsRequest {
+      return { propIds: [] };
+    }
+
+export const ListVehiclePropertyConfigsRequest: MessageFns<ListVehiclePropertyConfigsRequest> = {
+              encode(
+      message: ListVehiclePropertyConfigsRequest,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+writer.uint32(10).fork();
+          for (const v of message.propIds) {
+            writer.int32(v);
+          }
+          writer.join();
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): ListVehiclePropertyConfigsRequest {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseListVehiclePropertyConfigsRequest();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag === 8) {
+
+              message.propIds.push(reader.int32());
+
+              continue;
+            }
+
+            if (tag === 10) {
+
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.propIds.push(reader.int32());
+              }
+
+              continue;
+            }
+
+            break;
+          }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<ListVehiclePropertyConfigsRequest, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<ListVehiclePropertyConfigsRequest | ListVehiclePropertyConfigsRequest[]> | Iterable<ListVehiclePropertyConfigsRequest | ListVehiclePropertyConfigsRequest[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [ListVehiclePropertyConfigsRequest.encode(p).finish()]
+          }
+        } else {
+          yield* [ListVehiclePropertyConfigsRequest.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, ListVehiclePropertyConfigsRequest>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<ListVehiclePropertyConfigsRequest> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [ListVehiclePropertyConfigsRequest.decode(p)]
+          }
+        } else {
+          yield* [ListVehiclePropertyConfigsRequest.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): ListVehiclePropertyConfigsRequest {
+      return {
+propIds: globalThis.Array.isArray(object?.propIds) ? object.propIds.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.prop_ids) ? object.prop_ids.map((e: any) => globalThis.Number(e)) : [],
+};
+},
+
+toJSON(message: ListVehiclePropertyConfigsRequest): unknown {
+      const obj: any = {};
+if (message.propIds?.length) {
+          obj.propIds = message.propIds.map(e => Math.round(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<ListVehiclePropertyConfigsRequest>, I>>(base?: I): ListVehiclePropertyConfigsRequest {
+        return ListVehiclePropertyConfigsRequest.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<ListVehiclePropertyConfigsRequest>, I>>(object: I): ListVehiclePropertyConfigsRequest {
+const message = createBaseListVehiclePropertyConfigsRequest();
+message.propIds = object.propIds?.map((e) => e) || [];
+return message;
+}
+            };
+
+function createBaseListVehiclePropertyConfigsResponse(): ListVehiclePropertyConfigsResponse {
+      return { configs: [] };
+    }
+
+export const ListVehiclePropertyConfigsResponse: MessageFns<ListVehiclePropertyConfigsResponse> = {
+              encode(
+      message: ListVehiclePropertyConfigsResponse,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+for (const v of message.configs) {
+            VehiclePropConfig.encode(v!, writer.uint32(10).fork()).join();
+          }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): ListVehiclePropertyConfigsResponse {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseListVehiclePropertyConfigsResponse();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+
+              message.configs.push(VehiclePropConfig.decode(reader, reader.uint32()));
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<ListVehiclePropertyConfigsResponse, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<ListVehiclePropertyConfigsResponse | ListVehiclePropertyConfigsResponse[]> | Iterable<ListVehiclePropertyConfigsResponse | ListVehiclePropertyConfigsResponse[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [ListVehiclePropertyConfigsResponse.encode(p).finish()]
+          }
+        } else {
+          yield* [ListVehiclePropertyConfigsResponse.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, ListVehiclePropertyConfigsResponse>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<ListVehiclePropertyConfigsResponse> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [ListVehiclePropertyConfigsResponse.decode(p)]
+          }
+        } else {
+          yield* [ListVehiclePropertyConfigsResponse.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): ListVehiclePropertyConfigsResponse {
+      return {
+configs: globalThis.Array.isArray(object?.configs) ? object.configs.map((e: any) => VehiclePropConfig.fromJSON(e))  : [],
+};
+},
+
+toJSON(message: ListVehiclePropertyConfigsResponse): unknown {
+      const obj: any = {};
+if (message.configs?.length) {
+          obj.configs = message.configs.map(e => VehiclePropConfig.toJSON(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<ListVehiclePropertyConfigsResponse>, I>>(base?: I): ListVehiclePropertyConfigsResponse {
+        return ListVehiclePropertyConfigsResponse.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<ListVehiclePropertyConfigsResponse>, I>>(object: I): ListVehiclePropertyConfigsResponse {
+const message = createBaseListVehiclePropertyConfigsResponse();
+message.configs = object.configs?.map((e) => VehiclePropConfig.fromPartial(e)) || [];
+return message;
+}
+            };
+
+function createBaseGetAllVehiclePropertiesRequest(): GetAllVehiclePropertiesRequest {
+      return { propIds: [] };
+    }
+
+export const GetAllVehiclePropertiesRequest: MessageFns<GetAllVehiclePropertiesRequest> = {
+              encode(
+      message: GetAllVehiclePropertiesRequest,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+writer.uint32(10).fork();
+          for (const v of message.propIds) {
+            writer.int32(v);
+          }
+          writer.join();
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): GetAllVehiclePropertiesRequest {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseGetAllVehiclePropertiesRequest();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag === 8) {
+
+              message.propIds.push(reader.int32());
+
+              continue;
+            }
+
+            if (tag === 10) {
+
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.propIds.push(reader.int32());
+              }
+
+              continue;
+            }
+
+            break;
+          }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<GetAllVehiclePropertiesRequest, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<GetAllVehiclePropertiesRequest | GetAllVehiclePropertiesRequest[]> | Iterable<GetAllVehiclePropertiesRequest | GetAllVehiclePropertiesRequest[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetAllVehiclePropertiesRequest.encode(p).finish()]
+          }
+        } else {
+          yield* [GetAllVehiclePropertiesRequest.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, GetAllVehiclePropertiesRequest>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<GetAllVehiclePropertiesRequest> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetAllVehiclePropertiesRequest.decode(p)]
+          }
+        } else {
+          yield* [GetAllVehiclePropertiesRequest.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): GetAllVehiclePropertiesRequest {
+      return {
+propIds: globalThis.Array.isArray(object?.propIds) ? object.propIds.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.prop_ids) ? object.prop_ids.map((e: any) => globalThis.Number(e)) : [],
+};
+},
+
+toJSON(message: GetAllVehiclePropertiesRequest): unknown {
+      const obj: any = {};
+if (message.propIds?.length) {
+          obj.propIds = message.propIds.map(e => Math.round(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<GetAllVehiclePropertiesRequest>, I>>(base?: I): GetAllVehiclePropertiesRequest {
+        return GetAllVehiclePropertiesRequest.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<GetAllVehiclePropertiesRequest>, I>>(object: I): GetAllVehiclePropertiesRequest {
+const message = createBaseGetAllVehiclePropertiesRequest();
+message.propIds = object.propIds?.map((e) => e) || [];
+return message;
+}
+            };
+
+function createBaseGetAllVehiclePropertiesResponse(): GetAllVehiclePropertiesResponse {
+      return { values: [] };
+    }
+
+export const GetAllVehiclePropertiesResponse: MessageFns<GetAllVehiclePropertiesResponse> = {
+              encode(
+      message: GetAllVehiclePropertiesResponse,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+for (const v of message.values) {
+            VehiclePropValue.encode(v!, writer.uint32(10).fork()).join();
+          }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): GetAllVehiclePropertiesResponse {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseGetAllVehiclePropertiesResponse();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+
+              message.values.push(VehiclePropValue.decode(reader, reader.uint32()));
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<GetAllVehiclePropertiesResponse, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<GetAllVehiclePropertiesResponse | GetAllVehiclePropertiesResponse[]> | Iterable<GetAllVehiclePropertiesResponse | GetAllVehiclePropertiesResponse[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetAllVehiclePropertiesResponse.encode(p).finish()]
+          }
+        } else {
+          yield* [GetAllVehiclePropertiesResponse.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, GetAllVehiclePropertiesResponse>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<GetAllVehiclePropertiesResponse> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetAllVehiclePropertiesResponse.decode(p)]
+          }
+        } else {
+          yield* [GetAllVehiclePropertiesResponse.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): GetAllVehiclePropertiesResponse {
+      return {
+values: globalThis.Array.isArray(object?.values) ? object.values.map((e: any) => VehiclePropValue.fromJSON(e))  : [],
+};
+},
+
+toJSON(message: GetAllVehiclePropertiesResponse): unknown {
+      const obj: any = {};
+if (message.values?.length) {
+          obj.values = message.values.map(e => VehiclePropValue.toJSON(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<GetAllVehiclePropertiesResponse>, I>>(base?: I): GetAllVehiclePropertiesResponse {
+        return GetAllVehiclePropertiesResponse.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<GetAllVehiclePropertiesResponse>, I>>(object: I): GetAllVehiclePropertiesResponse {
+const message = createBaseGetAllVehiclePropertiesResponse();
+message.values = object.values?.map((e) => VehiclePropValue.fromPartial(e)) || [];
+return message;
+}
+            };
+
+function createBaseGetVehiclePropertyMetadataRequest(): GetVehiclePropertyMetadataRequest {
+      return { propIds: [] };
+    }
+
+export const GetVehiclePropertyMetadataRequest: MessageFns<GetVehiclePropertyMetadataRequest> = {
+              encode(
+      message: GetVehiclePropertyMetadataRequest,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+writer.uint32(10).fork();
+          for (const v of message.propIds) {
+            writer.int32(v);
+          }
+          writer.join();
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): GetVehiclePropertyMetadataRequest {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseGetVehiclePropertyMetadataRequest();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag === 8) {
+
+              message.propIds.push(reader.int32());
+
+              continue;
+            }
+
+            if (tag === 10) {
+
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.propIds.push(reader.int32());
+              }
+
+              continue;
+            }
+
+            break;
+          }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<GetVehiclePropertyMetadataRequest, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<GetVehiclePropertyMetadataRequest | GetVehiclePropertyMetadataRequest[]> | Iterable<GetVehiclePropertyMetadataRequest | GetVehiclePropertyMetadataRequest[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetVehiclePropertyMetadataRequest.encode(p).finish()]
+          }
+        } else {
+          yield* [GetVehiclePropertyMetadataRequest.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, GetVehiclePropertyMetadataRequest>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<GetVehiclePropertyMetadataRequest> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetVehiclePropertyMetadataRequest.decode(p)]
+          }
+        } else {
+          yield* [GetVehiclePropertyMetadataRequest.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): GetVehiclePropertyMetadataRequest {
+      return {
+propIds: globalThis.Array.isArray(object?.propIds) ? object.propIds.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.prop_ids) ? object.prop_ids.map((e: any) => globalThis.Number(e)) : [],
+};
+},
+
+toJSON(message: GetVehiclePropertyMetadataRequest): unknown {
+      const obj: any = {};
+if (message.propIds?.length) {
+          obj.propIds = message.propIds.map(e => Math.round(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<GetVehiclePropertyMetadataRequest>, I>>(base?: I): GetVehiclePropertyMetadataRequest {
+        return GetVehiclePropertyMetadataRequest.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<GetVehiclePropertyMetadataRequest>, I>>(object: I): GetVehiclePropertyMetadataRequest {
+const message = createBaseGetVehiclePropertyMetadataRequest();
+message.propIds = object.propIds?.map((e) => e) || [];
+return message;
+}
+            };
+
+function createBaseGetVehiclePropertyMetadataResponse(): GetVehiclePropertyMetadataResponse {
+      return { properties: [],enums: [],sourceFiles: [] };
+    }
+
+export const GetVehiclePropertyMetadataResponse: MessageFns<GetVehiclePropertyMetadataResponse> = {
+              encode(
+      message: GetVehiclePropertyMetadataResponse,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+for (const v of message.properties) {
+            VehiclePropertyMetadata.encode(v!, writer.uint32(10).fork()).join();
+          }
+for (const v of message.enums) {
+            VehicleEnumMetadata.encode(v!, writer.uint32(18).fork()).join();
+          }
+for (const v of message.sourceFiles) {
+            writer.uint32(26).string(v!);
+          }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): GetVehiclePropertyMetadataResponse {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseGetVehiclePropertyMetadataResponse();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+
+              message.properties.push(VehiclePropertyMetadata.decode(reader, reader.uint32()));
+continue; }
+case 2: {
+if (tag !== 18) {
+        break;
+      }
+
+
+              message.enums.push(VehicleEnumMetadata.decode(reader, reader.uint32()));
+continue; }
+case 3: {
+if (tag !== 26) {
+        break;
+      }
+
+
+              message.sourceFiles.push(reader.string());
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<GetVehiclePropertyMetadataResponse, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<GetVehiclePropertyMetadataResponse | GetVehiclePropertyMetadataResponse[]> | Iterable<GetVehiclePropertyMetadataResponse | GetVehiclePropertyMetadataResponse[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetVehiclePropertyMetadataResponse.encode(p).finish()]
+          }
+        } else {
+          yield* [GetVehiclePropertyMetadataResponse.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, GetVehiclePropertyMetadataResponse>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<GetVehiclePropertyMetadataResponse> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [GetVehiclePropertyMetadataResponse.decode(p)]
+          }
+        } else {
+          yield* [GetVehiclePropertyMetadataResponse.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): GetVehiclePropertyMetadataResponse {
+      return {
+properties: globalThis.Array.isArray(object?.properties) ? object.properties.map((e: any) => VehiclePropertyMetadata.fromJSON(e))  : [],
+enums: globalThis.Array.isArray(object?.enums) ? object.enums.map((e: any) => VehicleEnumMetadata.fromJSON(e))  : [],
+sourceFiles: globalThis.Array.isArray(object?.sourceFiles) ? object.sourceFiles.map((e: any) => globalThis.String(e))  : globalThis.Array.isArray(object?.source_files) ? object.source_files.map((e: any) => globalThis.String(e)) : [],
+};
+},
+
+toJSON(message: GetVehiclePropertyMetadataResponse): unknown {
+      const obj: any = {};
+if (message.properties?.length) {
+          obj.properties = message.properties.map(e => VehiclePropertyMetadata.toJSON(e));
+        }
+if (message.enums?.length) {
+          obj.enums = message.enums.map(e => VehicleEnumMetadata.toJSON(e));
+        }
+if (message.sourceFiles?.length) {
+          obj.sourceFiles = message.sourceFiles;
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<GetVehiclePropertyMetadataResponse>, I>>(base?: I): GetVehiclePropertyMetadataResponse {
+        return GetVehiclePropertyMetadataResponse.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<GetVehiclePropertyMetadataResponse>, I>>(object: I): GetVehiclePropertyMetadataResponse {
+const message = createBaseGetVehiclePropertyMetadataResponse();
+message.properties = object.properties?.map((e) => VehiclePropertyMetadata.fromPartial(e)) || [];
+message.enums = object.enums?.map((e) => VehicleEnumMetadata.fromPartial(e)) || [];
+message.sourceFiles = object.sourceFiles?.map((e) => e) || [];
+return message;
+}
+            };
+
+function createBaseSetVehiclePropertiesRequest(): SetVehiclePropertiesRequest {
+      return { values: [] };
+    }
+
+export const SetVehiclePropertiesRequest: MessageFns<SetVehiclePropertiesRequest> = {
+              encode(
+      message: SetVehiclePropertiesRequest,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+for (const v of message.values) {
+            VehiclePropValue.encode(v!, writer.uint32(10).fork()).join();
+          }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): SetVehiclePropertiesRequest {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseSetVehiclePropertiesRequest();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+
+              message.values.push(VehiclePropValue.decode(reader, reader.uint32()));
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<SetVehiclePropertiesRequest, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<SetVehiclePropertiesRequest | SetVehiclePropertiesRequest[]> | Iterable<SetVehiclePropertiesRequest | SetVehiclePropertiesRequest[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [SetVehiclePropertiesRequest.encode(p).finish()]
+          }
+        } else {
+          yield* [SetVehiclePropertiesRequest.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, SetVehiclePropertiesRequest>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<SetVehiclePropertiesRequest> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [SetVehiclePropertiesRequest.decode(p)]
+          }
+        } else {
+          yield* [SetVehiclePropertiesRequest.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): SetVehiclePropertiesRequest {
+      return {
+values: globalThis.Array.isArray(object?.values) ? object.values.map((e: any) => VehiclePropValue.fromJSON(e))  : [],
+};
+},
+
+toJSON(message: SetVehiclePropertiesRequest): unknown {
+      const obj: any = {};
+if (message.values?.length) {
+          obj.values = message.values.map(e => VehiclePropValue.toJSON(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<SetVehiclePropertiesRequest>, I>>(base?: I): SetVehiclePropertiesRequest {
+        return SetVehiclePropertiesRequest.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<SetVehiclePropertiesRequest>, I>>(object: I): SetVehiclePropertiesRequest {
+const message = createBaseSetVehiclePropertiesRequest();
+message.values = object.values?.map((e) => VehiclePropValue.fromPartial(e)) || [];
+return message;
+}
+            };
+
+function createBaseSetVehiclePropertiesResponse(): SetVehiclePropertiesResponse {
+      return { appliedCount: 0 };
+    }
+
+export const SetVehiclePropertiesResponse: MessageFns<SetVehiclePropertiesResponse> = {
+              encode(
+      message: SetVehiclePropertiesResponse,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.appliedCount !== 0) {
+          writer.uint32(8).int32(message.appliedCount);
+        }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): SetVehiclePropertiesResponse {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseSetVehiclePropertiesResponse();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 8) {
+        break;
+      }
+
+        message.appliedCount = reader.int32();
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<SetVehiclePropertiesResponse, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<SetVehiclePropertiesResponse | SetVehiclePropertiesResponse[]> | Iterable<SetVehiclePropertiesResponse | SetVehiclePropertiesResponse[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [SetVehiclePropertiesResponse.encode(p).finish()]
+          }
+        } else {
+          yield* [SetVehiclePropertiesResponse.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, SetVehiclePropertiesResponse>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<SetVehiclePropertiesResponse> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [SetVehiclePropertiesResponse.decode(p)]
+          }
+        } else {
+          yield* [SetVehiclePropertiesResponse.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): SetVehiclePropertiesResponse {
+      return {
+appliedCount: isSet(object.appliedCount) ? globalThis.Number(object.appliedCount)
+         : isSet(object.applied_count) ? globalThis.Number(object.applied_count)
+          : 0,
+};
+},
+
+toJSON(message: SetVehiclePropertiesResponse): unknown {
+      const obj: any = {};
+if ( message.appliedCount !== 0) {
+          obj.appliedCount = Math.round(message.appliedCount);
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<SetVehiclePropertiesResponse>, I>>(base?: I): SetVehiclePropertiesResponse {
+        return SetVehiclePropertiesResponse.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<SetVehiclePropertiesResponse>, I>>(object: I): SetVehiclePropertiesResponse {
+const message = createBaseSetVehiclePropertiesResponse();
+message.appliedCount = object.appliedCount ?? 0;
 return message;
 }
             };
@@ -395,7 +1659,7 @@ case 1: {
 if (tag !== 10) {
         break;
       }
-    
+
         message.propertyChangeEvent = VehiclePropValue.decode(reader, reader.uint32());
 continue; }
 }
@@ -470,6 +1734,998 @@ return message;
 }
             };
 
+function createBaseVehicleAreaConfig(): VehicleAreaConfig {
+      return { areaId: 0,minInt32Value: undefined,maxInt32Value: undefined,minInt64Value: undefined,maxInt64Value: undefined,minFloatValue: undefined,maxFloatValue: undefined };
+    }
+
+export const VehicleAreaConfig: MessageFns<VehicleAreaConfig> = {
+              encode(
+      message: VehicleAreaConfig,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.areaId !== 0) {
+          writer.uint32(8).int32(message.areaId);
+        }
+if (message.minInt32Value !== undefined ) {
+          writer.uint32(16).int32(message.minInt32Value);
+        }
+if (message.maxInt32Value !== undefined ) {
+          writer.uint32(24).int32(message.maxInt32Value);
+        }
+if (message.minInt64Value !== undefined ) {
+          writer.uint32(32).int64(message.minInt64Value);
+        }
+if (message.maxInt64Value !== undefined ) {
+          writer.uint32(40).int64(message.maxInt64Value);
+        }
+if (message.minFloatValue !== undefined ) {
+          writer.uint32(53).float(message.minFloatValue);
+        }
+if (message.maxFloatValue !== undefined ) {
+          writer.uint32(61).float(message.maxFloatValue);
+        }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): VehicleAreaConfig {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseVehicleAreaConfig();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 8) {
+        break;
+      }
+
+        message.areaId = reader.int32();
+continue; }
+case 2: {
+if (tag !== 16) {
+        break;
+      }
+
+        message.minInt32Value = reader.int32();
+continue; }
+case 3: {
+if (tag !== 24) {
+        break;
+      }
+
+        message.maxInt32Value = reader.int32();
+continue; }
+case 4: {
+if (tag !== 32) {
+        break;
+      }
+
+        message.minInt64Value = longToNumber(reader.int64());
+continue; }
+case 5: {
+if (tag !== 40) {
+        break;
+      }
+
+        message.maxInt64Value = longToNumber(reader.int64());
+continue; }
+case 6: {
+if (tag !== 53) {
+        break;
+      }
+
+        message.minFloatValue = reader.float();
+continue; }
+case 7: {
+if (tag !== 61) {
+        break;
+      }
+
+        message.maxFloatValue = reader.float();
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<VehicleAreaConfig, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<VehicleAreaConfig | VehicleAreaConfig[]> | Iterable<VehicleAreaConfig | VehicleAreaConfig[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleAreaConfig.encode(p).finish()]
+          }
+        } else {
+          yield* [VehicleAreaConfig.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, VehicleAreaConfig>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<VehicleAreaConfig> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleAreaConfig.decode(p)]
+          }
+        } else {
+          yield* [VehicleAreaConfig.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): VehicleAreaConfig {
+      return {
+areaId: isSet(object.areaId) ? globalThis.Number(object.areaId)
+         : isSet(object.area_id) ? globalThis.Number(object.area_id)
+          : 0,
+minInt32Value: isSet(object.minInt32Value) ? globalThis.Number(object.minInt32Value)
+         : isSet(object.min_int32_value) ? globalThis.Number(object.min_int32_value)
+          : undefined,
+maxInt32Value: isSet(object.maxInt32Value) ? globalThis.Number(object.maxInt32Value)
+         : isSet(object.max_int32_value) ? globalThis.Number(object.max_int32_value)
+          : undefined,
+minInt64Value: isSet(object.minInt64Value) ? globalThis.Number(object.minInt64Value)
+         : isSet(object.min_int64_value) ? globalThis.Number(object.min_int64_value)
+          : undefined,
+maxInt64Value: isSet(object.maxInt64Value) ? globalThis.Number(object.maxInt64Value)
+         : isSet(object.max_int64_value) ? globalThis.Number(object.max_int64_value)
+          : undefined,
+minFloatValue: isSet(object.minFloatValue) ? globalThis.Number(object.minFloatValue)
+         : isSet(object.min_float_value) ? globalThis.Number(object.min_float_value)
+          : undefined,
+maxFloatValue: isSet(object.maxFloatValue) ? globalThis.Number(object.maxFloatValue)
+         : isSet(object.max_float_value) ? globalThis.Number(object.max_float_value)
+          : undefined,
+};
+},
+
+toJSON(message: VehicleAreaConfig): unknown {
+      const obj: any = {};
+if ( message.areaId !== 0) {
+          obj.areaId = Math.round(message.areaId);
+        }
+if (message.minInt32Value !== undefined ) {
+          obj.minInt32Value = Math.round(message.minInt32Value);
+        }
+if (message.maxInt32Value !== undefined ) {
+          obj.maxInt32Value = Math.round(message.maxInt32Value);
+        }
+if (message.minInt64Value !== undefined ) {
+          obj.minInt64Value = Math.round(message.minInt64Value);
+        }
+if (message.maxInt64Value !== undefined ) {
+          obj.maxInt64Value = Math.round(message.maxInt64Value);
+        }
+if (message.minFloatValue !== undefined ) {
+          obj.minFloatValue = message.minFloatValue;
+        }
+if (message.maxFloatValue !== undefined ) {
+          obj.maxFloatValue = message.maxFloatValue;
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<VehicleAreaConfig>, I>>(base?: I): VehicleAreaConfig {
+        return VehicleAreaConfig.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<VehicleAreaConfig>, I>>(object: I): VehicleAreaConfig {
+const message = createBaseVehicleAreaConfig();
+message.areaId = object.areaId ?? 0;
+message.minInt32Value = object.minInt32Value ?? undefined;
+message.maxInt32Value = object.maxInt32Value ?? undefined;
+message.minInt64Value = object.minInt64Value ?? undefined;
+message.maxInt64Value = object.maxInt64Value ?? undefined;
+message.minFloatValue = object.minFloatValue ?? undefined;
+message.maxFloatValue = object.maxFloatValue ?? undefined;
+return message;
+}
+            };
+
+function createBaseVehiclePropConfig(): VehiclePropConfig {
+      return { prop: 0,access: 0,changeMode: 0,valueType: 0,supportedAreas: 0,areaConfigs: [],configFlags: 0,configArray: [],configString: "",minSampleRate: 0,maxSampleRate: 0 };
+    }
+
+export const VehiclePropConfig: MessageFns<VehiclePropConfig> = {
+              encode(
+      message: VehiclePropConfig,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.prop !== 0) {
+          writer.uint32(8).int32(message.prop);
+        }
+if ( message.access !== 0) {
+          writer.uint32(16).int32(message.access);
+        }
+if ( message.changeMode !== 0) {
+          writer.uint32(24).int32(message.changeMode);
+        }
+if ( message.valueType !== 0) {
+          writer.uint32(32).int32(message.valueType);
+        }
+if ( message.supportedAreas !== 0) {
+          writer.uint32(40).int32(message.supportedAreas);
+        }
+for (const v of message.areaConfigs) {
+            VehicleAreaConfig.encode(v!, writer.uint32(50).fork()).join();
+          }
+if ( message.configFlags !== 0) {
+          writer.uint32(56).int32(message.configFlags);
+        }
+writer.uint32(66).fork();
+          for (const v of message.configArray) {
+            writer.int32(v);
+          }
+          writer.join();
+if ( message.configString !== "") {
+          writer.uint32(74).string(message.configString);
+        }
+if ( message.minSampleRate !== 0) {
+          writer.uint32(85).float(message.minSampleRate);
+        }
+if ( message.maxSampleRate !== 0) {
+          writer.uint32(93).float(message.maxSampleRate);
+        }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): VehiclePropConfig {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseVehiclePropConfig();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 8) {
+        break;
+      }
+
+        message.prop = reader.int32();
+continue; }
+case 2: {
+if (tag !== 16) {
+        break;
+      }
+
+        message.access = reader.int32() as any;
+continue; }
+case 3: {
+if (tag !== 24) {
+        break;
+      }
+
+        message.changeMode = reader.int32() as any;
+continue; }
+case 4: {
+if (tag !== 32) {
+        break;
+      }
+
+        message.valueType = reader.int32() as any;
+continue; }
+case 5: {
+if (tag !== 40) {
+        break;
+      }
+
+        message.supportedAreas = reader.int32();
+continue; }
+case 6: {
+if (tag !== 50) {
+        break;
+      }
+
+
+              message.areaConfigs.push(VehicleAreaConfig.decode(reader, reader.uint32()));
+continue; }
+case 7: {
+if (tag !== 56) {
+        break;
+      }
+
+        message.configFlags = reader.int32();
+continue; }
+case 8: {
+if (tag === 64) {
+
+              message.configArray.push(reader.int32());
+
+              continue;
+            }
+
+            if (tag === 66) {
+
+              const end2 = reader.uint32() + reader.pos;
+              while (reader.pos < end2) {
+                message.configArray.push(reader.int32());
+              }
+
+              continue;
+            }
+
+            break;
+          }
+case 9: {
+if (tag !== 74) {
+        break;
+      }
+
+        message.configString = reader.string();
+continue; }
+case 10: {
+if (tag !== 85) {
+        break;
+      }
+
+        message.minSampleRate = reader.float();
+continue; }
+case 11: {
+if (tag !== 93) {
+        break;
+      }
+
+        message.maxSampleRate = reader.float();
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<VehiclePropConfig, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<VehiclePropConfig | VehiclePropConfig[]> | Iterable<VehiclePropConfig | VehiclePropConfig[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehiclePropConfig.encode(p).finish()]
+          }
+        } else {
+          yield* [VehiclePropConfig.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, VehiclePropConfig>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<VehiclePropConfig> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehiclePropConfig.decode(p)]
+          }
+        } else {
+          yield* [VehiclePropConfig.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): VehiclePropConfig {
+      return {
+prop: isSet(object.prop) ? globalThis.Number(object.prop)
+
+          : 0,
+access: isSet(object.access) ? vehiclePropConfig_AccessFromJSON(object.access)
+
+          : 0,
+changeMode: isSet(object.changeMode) ? vehiclePropConfig_ChangeModeFromJSON(object.changeMode)
+         : isSet(object.change_mode) ? vehiclePropConfig_ChangeModeFromJSON(object.change_mode)
+          : 0,
+valueType: isSet(object.valueType) ? vehiclePropConfig_ValueTypeFromJSON(object.valueType)
+         : isSet(object.value_type) ? vehiclePropConfig_ValueTypeFromJSON(object.value_type)
+          : 0,
+supportedAreas: isSet(object.supportedAreas) ? globalThis.Number(object.supportedAreas)
+         : isSet(object.supported_areas) ? globalThis.Number(object.supported_areas)
+          : 0,
+areaConfigs: globalThis.Array.isArray(object?.areaConfigs) ? object.areaConfigs.map((e: any) => VehicleAreaConfig.fromJSON(e))  : globalThis.Array.isArray(object?.area_configs) ? object.area_configs.map((e: any) => VehicleAreaConfig.fromJSON(e)) : [],
+configFlags: isSet(object.configFlags) ? globalThis.Number(object.configFlags)
+         : isSet(object.config_flags) ? globalThis.Number(object.config_flags)
+          : 0,
+configArray: globalThis.Array.isArray(object?.configArray) ? object.configArray.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.config_array) ? object.config_array.map((e: any) => globalThis.Number(e)) : [],
+configString: isSet(object.configString) ? globalThis.String(object.configString)
+         : isSet(object.config_string) ? globalThis.String(object.config_string)
+          : "",
+minSampleRate: isSet(object.minSampleRate) ? globalThis.Number(object.minSampleRate)
+         : isSet(object.min_sample_rate) ? globalThis.Number(object.min_sample_rate)
+          : 0,
+maxSampleRate: isSet(object.maxSampleRate) ? globalThis.Number(object.maxSampleRate)
+         : isSet(object.max_sample_rate) ? globalThis.Number(object.max_sample_rate)
+          : 0,
+};
+},
+
+toJSON(message: VehiclePropConfig): unknown {
+      const obj: any = {};
+if ( message.prop !== 0) {
+          obj.prop = Math.round(message.prop);
+        }
+if ( message.access !== 0) {
+          obj.access = vehiclePropConfig_AccessToJSON(message.access);
+        }
+if ( message.changeMode !== 0) {
+          obj.changeMode = vehiclePropConfig_ChangeModeToJSON(message.changeMode);
+        }
+if ( message.valueType !== 0) {
+          obj.valueType = vehiclePropConfig_ValueTypeToJSON(message.valueType);
+        }
+if ( message.supportedAreas !== 0) {
+          obj.supportedAreas = Math.round(message.supportedAreas);
+        }
+if (message.areaConfigs?.length) {
+          obj.areaConfigs = message.areaConfigs.map(e => VehicleAreaConfig.toJSON(e));
+        }
+if ( message.configFlags !== 0) {
+          obj.configFlags = Math.round(message.configFlags);
+        }
+if (message.configArray?.length) {
+          obj.configArray = message.configArray.map(e => Math.round(e));
+        }
+if ( message.configString !== "") {
+          obj.configString = message.configString;
+        }
+if ( message.minSampleRate !== 0) {
+          obj.minSampleRate = message.minSampleRate;
+        }
+if ( message.maxSampleRate !== 0) {
+          obj.maxSampleRate = message.maxSampleRate;
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<VehiclePropConfig>, I>>(base?: I): VehiclePropConfig {
+        return VehiclePropConfig.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<VehiclePropConfig>, I>>(object: I): VehiclePropConfig {
+const message = createBaseVehiclePropConfig();
+message.prop = object.prop ?? 0;
+message.access = object.access ?? 0;
+message.changeMode = object.changeMode ?? 0;
+message.valueType = object.valueType ?? 0;
+message.supportedAreas = object.supportedAreas ?? 0;
+message.areaConfigs = object.areaConfigs?.map((e) => VehicleAreaConfig.fromPartial(e)) || [];
+message.configFlags = object.configFlags ?? 0;
+message.configArray = object.configArray?.map((e) => e) || [];
+message.configString = object.configString ?? "";
+message.minSampleRate = object.minSampleRate ?? 0;
+message.maxSampleRate = object.maxSampleRate ?? 0;
+return message;
+}
+            };
+
+function createBaseVehiclePropertyMetadata(): VehiclePropertyMetadata {
+      return { prop: 0,name: "",description: "",dataEnums: [],unit: "",access: "",changeMode: "",configFlags: "" };
+    }
+
+export const VehiclePropertyMetadata: MessageFns<VehiclePropertyMetadata> = {
+              encode(
+      message: VehiclePropertyMetadata,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.prop !== 0) {
+          writer.uint32(8).int32(message.prop);
+        }
+if ( message.name !== "") {
+          writer.uint32(18).string(message.name);
+        }
+if ( message.description !== "") {
+          writer.uint32(26).string(message.description);
+        }
+for (const v of message.dataEnums) {
+            writer.uint32(34).string(v!);
+          }
+if ( message.unit !== "") {
+          writer.uint32(42).string(message.unit);
+        }
+if ( message.access !== "") {
+          writer.uint32(50).string(message.access);
+        }
+if ( message.changeMode !== "") {
+          writer.uint32(58).string(message.changeMode);
+        }
+if ( message.configFlags !== "") {
+          writer.uint32(66).string(message.configFlags);
+        }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): VehiclePropertyMetadata {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseVehiclePropertyMetadata();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 8) {
+        break;
+      }
+
+        message.prop = reader.int32();
+continue; }
+case 2: {
+if (tag !== 18) {
+        break;
+      }
+
+        message.name = reader.string();
+continue; }
+case 3: {
+if (tag !== 26) {
+        break;
+      }
+
+        message.description = reader.string();
+continue; }
+case 4: {
+if (tag !== 34) {
+        break;
+      }
+
+
+              message.dataEnums.push(reader.string());
+continue; }
+case 5: {
+if (tag !== 42) {
+        break;
+      }
+
+        message.unit = reader.string();
+continue; }
+case 6: {
+if (tag !== 50) {
+        break;
+      }
+
+        message.access = reader.string();
+continue; }
+case 7: {
+if (tag !== 58) {
+        break;
+      }
+
+        message.changeMode = reader.string();
+continue; }
+case 8: {
+if (tag !== 66) {
+        break;
+      }
+
+        message.configFlags = reader.string();
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<VehiclePropertyMetadata, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<VehiclePropertyMetadata | VehiclePropertyMetadata[]> | Iterable<VehiclePropertyMetadata | VehiclePropertyMetadata[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehiclePropertyMetadata.encode(p).finish()]
+          }
+        } else {
+          yield* [VehiclePropertyMetadata.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, VehiclePropertyMetadata>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<VehiclePropertyMetadata> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehiclePropertyMetadata.decode(p)]
+          }
+        } else {
+          yield* [VehiclePropertyMetadata.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): VehiclePropertyMetadata {
+      return {
+prop: isSet(object.prop) ? globalThis.Number(object.prop)
+
+          : 0,
+name: isSet(object.name) ? globalThis.String(object.name)
+
+          : "",
+description: isSet(object.description) ? globalThis.String(object.description)
+
+          : "",
+dataEnums: globalThis.Array.isArray(object?.dataEnums) ? object.dataEnums.map((e: any) => globalThis.String(e))  : globalThis.Array.isArray(object?.data_enums) ? object.data_enums.map((e: any) => globalThis.String(e)) : [],
+unit: isSet(object.unit) ? globalThis.String(object.unit)
+
+          : "",
+access: isSet(object.access) ? globalThis.String(object.access)
+
+          : "",
+changeMode: isSet(object.changeMode) ? globalThis.String(object.changeMode)
+         : isSet(object.change_mode) ? globalThis.String(object.change_mode)
+          : "",
+configFlags: isSet(object.configFlags) ? globalThis.String(object.configFlags)
+         : isSet(object.config_flags) ? globalThis.String(object.config_flags)
+          : "",
+};
+},
+
+toJSON(message: VehiclePropertyMetadata): unknown {
+      const obj: any = {};
+if ( message.prop !== 0) {
+          obj.prop = Math.round(message.prop);
+        }
+if ( message.name !== "") {
+          obj.name = message.name;
+        }
+if ( message.description !== "") {
+          obj.description = message.description;
+        }
+if (message.dataEnums?.length) {
+          obj.dataEnums = message.dataEnums;
+        }
+if ( message.unit !== "") {
+          obj.unit = message.unit;
+        }
+if ( message.access !== "") {
+          obj.access = message.access;
+        }
+if ( message.changeMode !== "") {
+          obj.changeMode = message.changeMode;
+        }
+if ( message.configFlags !== "") {
+          obj.configFlags = message.configFlags;
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<VehiclePropertyMetadata>, I>>(base?: I): VehiclePropertyMetadata {
+        return VehiclePropertyMetadata.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<VehiclePropertyMetadata>, I>>(object: I): VehiclePropertyMetadata {
+const message = createBaseVehiclePropertyMetadata();
+message.prop = object.prop ?? 0;
+message.name = object.name ?? "";
+message.description = object.description ?? "";
+message.dataEnums = object.dataEnums?.map((e) => e) || [];
+message.unit = object.unit ?? "";
+message.access = object.access ?? "";
+message.changeMode = object.changeMode ?? "";
+message.configFlags = object.configFlags ?? "";
+return message;
+}
+            };
+
+function createBaseVehicleEnumEntry(): VehicleEnumEntry {
+      return { name: "",value: 0 };
+    }
+
+export const VehicleEnumEntry: MessageFns<VehicleEnumEntry> = {
+              encode(
+      message: VehicleEnumEntry,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.name !== "") {
+          writer.uint32(10).string(message.name);
+        }
+if ( message.value !== 0) {
+          writer.uint32(16).int64(message.value);
+        }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): VehicleEnumEntry {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseVehicleEnumEntry();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+        message.name = reader.string();
+continue; }
+case 2: {
+if (tag !== 16) {
+        break;
+      }
+
+        message.value = longToNumber(reader.int64());
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<VehicleEnumEntry, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<VehicleEnumEntry | VehicleEnumEntry[]> | Iterable<VehicleEnumEntry | VehicleEnumEntry[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleEnumEntry.encode(p).finish()]
+          }
+        } else {
+          yield* [VehicleEnumEntry.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, VehicleEnumEntry>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<VehicleEnumEntry> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleEnumEntry.decode(p)]
+          }
+        } else {
+          yield* [VehicleEnumEntry.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): VehicleEnumEntry {
+      return {
+name: isSet(object.name) ? globalThis.String(object.name)
+
+          : "",
+value: isSet(object.value) ? globalThis.Number(object.value)
+
+          : 0,
+};
+},
+
+toJSON(message: VehicleEnumEntry): unknown {
+      const obj: any = {};
+if ( message.name !== "") {
+          obj.name = message.name;
+        }
+if ( message.value !== 0) {
+          obj.value = Math.round(message.value);
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<VehicleEnumEntry>, I>>(base?: I): VehicleEnumEntry {
+        return VehicleEnumEntry.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<VehicleEnumEntry>, I>>(object: I): VehicleEnumEntry {
+const message = createBaseVehicleEnumEntry();
+message.name = object.name ?? "";
+message.value = object.value ?? 0;
+return message;
+}
+            };
+
+function createBaseVehicleEnumMetadata(): VehicleEnumMetadata {
+      return { name: "",packageName: "",values: [] };
+    }
+
+export const VehicleEnumMetadata: MessageFns<VehicleEnumMetadata> = {
+              encode(
+      message: VehicleEnumMetadata,
+      writer: BinaryWriter = new BinaryWriter(),
+    ): BinaryWriter {
+if ( message.name !== "") {
+          writer.uint32(10).string(message.name);
+        }
+if ( message.packageName !== "") {
+          writer.uint32(18).string(message.packageName);
+        }
+for (const v of message.values) {
+            VehicleEnumEntry.encode(v!, writer.uint32(26).fork()).join();
+          }
+return writer;
+},
+
+decode(
+      input: BinaryReader | Uint8Array,
+      length?: number,
+    ): VehicleEnumMetadata {
+      const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+      const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+      if (previousRecursionDepth >= 100) {
+        throw new globalThis.Error("protobuf decode recursion limit exceeded");
+      }
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+      try {
+        const end = length === undefined ? reader.len : reader.pos + length;
+const message = createBaseVehicleEnumMetadata();
+while (reader.pos < end) {
+      const tag = reader.uint32();
+      switch (tag >>> 3) {
+case 1: {
+if (tag !== 10) {
+        break;
+      }
+
+        message.name = reader.string();
+continue; }
+case 2: {
+if (tag !== 18) {
+        break;
+      }
+
+        message.packageName = reader.string();
+continue; }
+case 3: {
+if (tag !== 26) {
+        break;
+      }
+
+
+              message.values.push(VehicleEnumEntry.decode(reader, reader.uint32()));
+continue; }
+}
+if ((tag & 7) === 4 || tag === 0) {
+        break;
+      }
+reader.skip(tag & 7);
+}
+return message;
+} finally {
+        (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+      }
+    },
+
+// encodeTransform encodes a source of message objects.
+    // Transform<VehicleEnumMetadata, Uint8Array>
+    async *encodeTransform(
+      source: AsyncIterable<VehicleEnumMetadata | VehicleEnumMetadata[]> | Iterable<VehicleEnumMetadata | VehicleEnumMetadata[]>
+    ): AsyncIterable<Uint8Array> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleEnumMetadata.encode(p).finish()]
+          }
+        } else {
+          yield* [VehicleEnumMetadata.encode(pkt as any).finish()]
+        }
+      }
+    },
+
+// decodeTransform decodes a source of encoded messages.
+    // Transform<Uint8Array, VehicleEnumMetadata>
+    async *decodeTransform(
+      source: AsyncIterable<Uint8Array | Uint8Array[]> | Iterable<Uint8Array | Uint8Array[]>
+    ): AsyncIterable<VehicleEnumMetadata> {
+      for await (const pkt of source) {
+        if (globalThis.Array.isArray(pkt)) {
+          for (const p of (pkt as any)) {
+            yield* [VehicleEnumMetadata.decode(p)]
+          }
+        } else {
+          yield* [VehicleEnumMetadata.decode(pkt as any)]
+        }
+      }
+    },
+
+fromJSON(object: any): VehicleEnumMetadata {
+      return {
+name: isSet(object.name) ? globalThis.String(object.name)
+
+          : "",
+packageName: isSet(object.packageName) ? globalThis.String(object.packageName)
+         : isSet(object.package_name) ? globalThis.String(object.package_name)
+          : "",
+values: globalThis.Array.isArray(object?.values) ? object.values.map((e: any) => VehicleEnumEntry.fromJSON(e))  : [],
+};
+},
+
+toJSON(message: VehicleEnumMetadata): unknown {
+      const obj: any = {};
+if ( message.name !== "") {
+          obj.name = message.name;
+        }
+if ( message.packageName !== "") {
+          obj.packageName = message.packageName;
+        }
+if (message.values?.length) {
+          obj.values = message.values.map(e => VehicleEnumEntry.toJSON(e));
+        }
+return obj;
+},
+
+create<I extends Exact<DeepPartial<VehicleEnumMetadata>, I>>(base?: I): VehicleEnumMetadata {
+        return VehicleEnumMetadata.fromPartial(base ?? ({} as any));
+      },
+fromPartial<I extends Exact<DeepPartial<VehicleEnumMetadata>, I>>(object: I): VehicleEnumMetadata {
+const message = createBaseVehicleEnumMetadata();
+message.name = object.name ?? "";
+message.packageName = object.packageName ?? "";
+message.values = object.values?.map((e) => VehicleEnumEntry.fromPartial(e)) || [];
+return message;
+}
+            };
+
 function createBaseVehiclePropValue(): VehiclePropValue {
       return { timestamp: 0,areaId: 0,prop: 0,status: 0,int32Values: [],floatValues: [],int64Values: [],byteValues: new Uint8Array(0),stringValue: "" };
     }
@@ -535,40 +2791,40 @@ case 1: {
 if (tag !== 8) {
         break;
       }
-    
+
         message.timestamp = longToNumber(reader.int64());
 continue; }
 case 2: {
 if (tag !== 16) {
         break;
       }
-    
+
         message.areaId = reader.int32();
 continue; }
 case 3: {
 if (tag !== 24) {
         break;
       }
-    
+
         message.prop = reader.int32();
 continue; }
 case 4: {
 if (tag !== 32) {
         break;
       }
-    
+
         message.status = reader.int32() as any;
 continue; }
 case 5: {
 if (tag === 40) {
-              
+
               message.int32Values.push(reader.int32());
 
               continue;
             }
 
             if (tag === 42) {
-              
+
               const end2 = reader.uint32() + reader.pos;
               while (reader.pos < end2) {
                 message.int32Values.push(reader.int32());
@@ -581,14 +2837,14 @@ if (tag === 40) {
           }
 case 6: {
 if (tag === 53) {
-              
+
               message.floatValues.push(reader.float());
 
               continue;
             }
 
             if (tag === 50) {
-              
+
               const end2 = reader.uint32() + reader.pos;
               while (reader.pos < end2) {
                 message.floatValues.push(reader.float());
@@ -601,14 +2857,14 @@ if (tag === 53) {
           }
 case 7: {
 if (tag === 56) {
-              
+
               message.int64Values.push(longToNumber(reader.int64()));
 
               continue;
             }
 
             if (tag === 58) {
-              
+
               const end2 = reader.uint32() + reader.pos;
               while (reader.pos < end2) {
                 message.int64Values.push(longToNumber(reader.int64()));
@@ -623,14 +2879,14 @@ case 8: {
 if (tag !== 66) {
         break;
       }
-    
+
         message.byteValues = reader.bytes();
 continue; }
 case 9: {
 if (tag !== 74) {
         break;
       }
-    
+
         message.stringValue = reader.string();
 continue; }
 }
@@ -680,16 +2936,16 @@ return message;
 fromJSON(object: any): VehiclePropValue {
       return {
 timestamp: isSet(object.timestamp) ? globalThis.Number(object.timestamp)
-        
+
           : 0,
 areaId: isSet(object.areaId) ? globalThis.Number(object.areaId)
          : isSet(object.area_id) ? globalThis.Number(object.area_id)
           : 0,
 prop: isSet(object.prop) ? globalThis.Number(object.prop)
-        
+
           : 0,
 status: isSet(object.status) ? vehiclePropValue_StatusFromJSON(object.status)
-        
+
           : 0,
 int32Values: globalThis.Array.isArray(object?.int32Values) ? object.int32Values.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.int32_values) ? object.int32_values.map((e: any) => globalThis.Number(e)) : [],
 floatValues: globalThis.Array.isArray(object?.floatValues) ? object.floatValues.map((e: any) => globalThis.Number(e))  : globalThis.Array.isArray(object?.float_values) ? object.float_values.map((e: any) => globalThis.Number(e)) : [],
@@ -757,20 +3013,21 @@ return message;
 export interface VehicleService {
 /**
  * Sets a vehicle property value on the Vehicle HAL.
- * 
+ *
  * The `VehiclePropValue` contains the property ID, area ID, and the new value(s) to set.
- * 
+ *
  * Returns the following gRPC error codes:
  * - `OK` (code 0): Upon successfully setting the property.
- * - `INVALID_ARGUMENT` (code 3): If the property ID is invalid or the data type mismatch.
+ * - `INVALID_ARGUMENT` (code 3): If the property value exceeds the guest pipe frame limit
+ *   or is otherwise invalid.
  * - `INTERNAL` (code 13): If there is an internal error communicating with the Vehicle HAL.
  */
 setVehicleProperty(request: VehiclePropValue,abortSignal?: AbortSignal): Promise<Empty>;
 /**
  * Retrieves a vehicle property value from the Vehicle HAL.
- * 
+ *
  * The `GetVehiclePropertyRequest` specifies the property ID and area ID of the property to get.
- * 
+ *
  * Returns the current `VehiclePropValue` or the following gRPC error codes:
  * - `OK` (code 0): Upon successful retrieval.
  * - `INVALID_ARGUMENT` (code 3): If the requested property ID or area ID is invalid.
@@ -779,60 +3036,195 @@ setVehicleProperty(request: VehiclePropValue,abortSignal?: AbortSignal): Promise
 getVehicleProperty(request: GetVehiclePropertyRequest,abortSignal?: AbortSignal): Promise<VehiclePropValue>;
 /**
  * Streams vehicle property change events from the Vehicle HAL.
- * 
+ *
  * Clients will receive a stream of `VehicleEvent` messages whenever a subscribed
  * vehicle property value changes.
- * 
+ *
  * Returns the following gRPC error codes:
  * - `OK` (code 0): Upon successfully establishing the stream.
  */
 streamVehicleEvents(request: Empty,abortSignal?: AbortSignal): AsyncIterable<VehicleEvent>;
+/**
+ * Lists vehicle property configurations (`VehiclePropConfig`) reported by the guest
+ * Vehicle HAL (populated via `GET_CONFIG_ALL_CMD`).
+ *
+ * Clients can inspect `access`, `change_mode`, `value_type`, sample rates, config arrays,
+ * and per-area min/max bounds (`area_configs`) without filesystem access. Results are
+ * sorted deterministically by `prop`.
+ */
+listVehiclePropertyConfigs(request: ListVehiclePropertyConfigsRequest,abortSignal?: AbortSignal): Promise<ListVehiclePropertyConfigsResponse>;
+/**
+ * Retrieves cached vehicle property values reported by the guest Vehicle HAL in bulk
+ * (populated via `GET_PROPERTY_ALL_CMD` and updated by live notifications and host writes).
+ *
+ * Results are sorted deterministically by `(prop, area_id)`.
+ *
+ * Note for `@android/web` (`ts-proto`) clients: `VehiclePropValue.timestamp` and
+ * `int64_values` preserve full 64-bit wire values for native gRPC callers, whereas default
+ * `ts-proto` number bindings decode `int64` via `longToNumber()` and throw if any returned
+ * property carries a value outside the JavaScript safe-integer range
+ * `[-(2^53 - 1), +(2^53 - 1)]` (for example, epoch-nanosecond properties such as
+ * `CLUSTER_HEARTBEAT` or vendor `INT64`/`INT64_VEC` properties). Web clients using default
+ * number bindings should pass `prop_ids` to exclude properties with out-of-range 64-bit
+ * values, or regenerate bindings with `forceLong`.
+ */
+getAllVehicleProperties(request: GetAllVehiclePropertiesRequest,abortSignal?: AbortSignal): Promise<GetAllVehiclePropertiesResponse>;
+/**
+ * Retrieves static host-side VHAL metadata parsed from `*types-meta.json` files located
+ * in the system image and AVD directories (both standard AOSP AIDL metadata and custom
+ * OEM/vendor extension files).
+ *
+ * Includes human-readable property names, documentation descriptions, enum table
+ * references (`data_enums`), and named enum lookup tables so pure-gRPC clients work
+ * without local filesystem access.
+ */
+getVehiclePropertyMetadata(request: GetVehiclePropertyMetadataRequest,abortSignal?: AbortSignal): Promise<GetVehiclePropertyMetadataResponse>;
+/**
+ * Sets a batch of vehicle property values in order via a single unary RPC.
+ *
+ * Designed for replaying multi-property records (e.g. Sensor Replay) over both native
+ * gRPC and gRPC-Web transports where client-streaming RPCs are unsupported. Each value is
+ * validated before any update is dispatched and sent individually over the guest VHAL
+ * transport.
+ *
+ * Returns the following gRPC error codes:
+ * - `OK` (code 0): All updates were accepted and dispatched.
+ * - `INVALID_ARGUMENT` (code 3): One or more property updates exceed the guest pipe frame
+ *   limit; no updates in the batch are dispatched on validation failure.
+ */
+setVehicleProperties(request: SetVehiclePropertiesRequest,abortSignal?: AbortSignal): Promise<SetVehiclePropertiesResponse>;
+/**
+ * Streams typed vehicle property updates from the client to the Vehicle HAL.
+ *
+ * Designed for high-throughput replay over native gRPC (e.g. Sensor Replay).
+ *
+ * Returns the following gRPC error codes:
+ * - `OK` (code 0): Stream completed cleanly and all updates were dispatched.
+ * - `INVALID_ARGUMENT` (code 3): A received property update exceeds the guest pipe frame
+ *   limit (stream terminates immediately).
+ */
+streamVehicleProperties(request: AsyncIterable<VehiclePropValue>,abortSignal?: AbortSignal): Promise<SetVehiclePropertiesResponse>;
 }
 
-export const VehicleServiceServiceName = "android.emulation.control.incubating.VehicleService";export class VehicleServiceClientImpl implements VehicleService {private readonly rpc: Rpc;private readonly service: string;constructor(rpc: Rpc, opts?: {service?: string}) {this.service = opts?.service || VehicleServiceServiceName;this.rpc = rpc;this.setVehicleProperty = this.setVehicleProperty.bind(this);this.getVehicleProperty = this.getVehicleProperty.bind(this);this.streamVehicleEvents = this.streamVehicleEvents.bind(this);}
+export const VehicleServiceServiceName = "android.emulation.control.incubating.VehicleService";export class VehicleServiceClientImpl implements VehicleService {private readonly rpc: Rpc;private readonly service: string;constructor(rpc: Rpc, opts?: {service?: string}) {this.service = opts?.service || VehicleServiceServiceName;this.rpc = rpc;this.setVehicleProperty = this.setVehicleProperty.bind(this);this.getVehicleProperty = this.getVehicleProperty.bind(this);this.streamVehicleEvents = this.streamVehicleEvents.bind(this);this.listVehiclePropertyConfigs = this.listVehiclePropertyConfigs.bind(this);this.getAllVehicleProperties = this.getAllVehicleProperties.bind(this);this.getVehiclePropertyMetadata = this.getVehiclePropertyMetadata.bind(this);this.setVehicleProperties = this.setVehicleProperties.bind(this);this.streamVehicleProperties = this.streamVehicleProperties.bind(this);}
     setVehicleProperty(
       request: VehiclePropValue,abortSignal?: AbortSignal
     ): Promise<Empty> {
-      const data = VehiclePropValue.encode(request).finish(); 
+      const data = VehiclePropValue.encode(request).finish();
       const promise = this.rpc.request(
-        
+
         this.service,
         "setVehicleProperty",
         data,
-        
+
         abortSignal || undefined,
       );
       return promise.then((data) => Empty.decode(new BinaryReader(data)));
     }
-  
+
     getVehicleProperty(
       request: GetVehiclePropertyRequest,abortSignal?: AbortSignal
     ): Promise<VehiclePropValue> {
-      const data = GetVehiclePropertyRequest.encode(request).finish(); 
+      const data = GetVehiclePropertyRequest.encode(request).finish();
       const promise = this.rpc.request(
-        
+
         this.service,
         "getVehicleProperty",
         data,
-        
+
         abortSignal || undefined,
       );
       return promise.then((data) => VehiclePropValue.decode(new BinaryReader(data)));
     }
-  
+
     streamVehicleEvents(
       request: Empty,abortSignal?: AbortSignal
     ): AsyncIterable<VehicleEvent> {
-      const data = Empty.encode(request).finish(); 
+      const data = Empty.encode(request).finish();
       const result = this.rpc.serverStreamingRequest(
-        
+
         this.service,
         "streamVehicleEvents",
         data,
-        
+
         abortSignal || undefined,
       );
       return VehicleEvent.decodeTransform(result);
+    }
+
+    listVehiclePropertyConfigs(
+      request: ListVehiclePropertyConfigsRequest,abortSignal?: AbortSignal
+    ): Promise<ListVehiclePropertyConfigsResponse> {
+      const data = ListVehiclePropertyConfigsRequest.encode(request).finish();
+      const promise = this.rpc.request(
+
+        this.service,
+        "listVehiclePropertyConfigs",
+        data,
+
+        abortSignal || undefined,
+      );
+      return promise.then((data) => ListVehiclePropertyConfigsResponse.decode(new BinaryReader(data)));
+    }
+
+    getAllVehicleProperties(
+      request: GetAllVehiclePropertiesRequest,abortSignal?: AbortSignal
+    ): Promise<GetAllVehiclePropertiesResponse> {
+      const data = GetAllVehiclePropertiesRequest.encode(request).finish();
+      const promise = this.rpc.request(
+
+        this.service,
+        "getAllVehicleProperties",
+        data,
+
+        abortSignal || undefined,
+      );
+      return promise.then((data) => GetAllVehiclePropertiesResponse.decode(new BinaryReader(data)));
+    }
+
+    getVehiclePropertyMetadata(
+      request: GetVehiclePropertyMetadataRequest,abortSignal?: AbortSignal
+    ): Promise<GetVehiclePropertyMetadataResponse> {
+      const data = GetVehiclePropertyMetadataRequest.encode(request).finish();
+      const promise = this.rpc.request(
+
+        this.service,
+        "getVehiclePropertyMetadata",
+        data,
+
+        abortSignal || undefined,
+      );
+      return promise.then((data) => GetVehiclePropertyMetadataResponse.decode(new BinaryReader(data)));
+    }
+
+    setVehicleProperties(
+      request: SetVehiclePropertiesRequest,abortSignal?: AbortSignal
+    ): Promise<SetVehiclePropertiesResponse> {
+      const data = SetVehiclePropertiesRequest.encode(request).finish();
+      const promise = this.rpc.request(
+
+        this.service,
+        "setVehicleProperties",
+        data,
+
+        abortSignal || undefined,
+      );
+      return promise.then((data) => SetVehiclePropertiesResponse.decode(new BinaryReader(data)));
+    }
+
+    streamVehicleProperties(
+      request: AsyncIterable<VehiclePropValue>,abortSignal?: AbortSignal
+    ): Promise<SetVehiclePropertiesResponse> {
+      const data = VehiclePropValue.encodeTransform(request);
+      const promise = this.rpc.clientStreamingRequest(
+
+        this.service,
+        "streamVehicleProperties",
+        data,
+
+        abortSignal || undefined,
+      );
+      return promise.then((data) => SetVehiclePropertiesResponse.decode(new BinaryReader(data)));
     }
   }
 
@@ -844,15 +3236,16 @@ name: 'VehicleService',
       methods: {
 /**
  * Sets a vehicle property value on the Vehicle HAL.
- * 
+ *
  * The `VehiclePropValue` contains the property ID, area ID, and the new value(s) to set.
- * 
+ *
  * Returns the following gRPC error codes:
  * - `OK` (code 0): Upon successfully setting the property.
- * - `INVALID_ARGUMENT` (code 3): If the property ID is invalid or the data type mismatch.
+ * - `INVALID_ARGUMENT` (code 3): If the property value exceeds the guest pipe frame limit
+ *   or is otherwise invalid.
  * - `INTERNAL` (code 13): If there is an internal error communicating with the Vehicle HAL.
  */
-setVehicleProperty: 
+setVehicleProperty:
     {
       name: 'setVehicleProperty',
       requestType: VehiclePropValue as typeof VehiclePropValue,
@@ -865,15 +3258,15 @@ setVehicleProperty:
   ,
 /**
  * Retrieves a vehicle property value from the Vehicle HAL.
- * 
+ *
  * The `GetVehiclePropertyRequest` specifies the property ID and area ID of the property to get.
- * 
+ *
  * Returns the current `VehiclePropValue` or the following gRPC error codes:
  * - `OK` (code 0): Upon successful retrieval.
  * - `INVALID_ARGUMENT` (code 3): If the requested property ID or area ID is invalid.
  * - `NOT_FOUND` (code 5): If the property is not supported or not set.
  */
-getVehicleProperty: 
+getVehicleProperty:
     {
       name: 'getVehicleProperty',
       requestType: GetVehiclePropertyRequest as typeof GetVehiclePropertyRequest,
@@ -886,14 +3279,14 @@ getVehicleProperty:
   ,
 /**
  * Streams vehicle property change events from the Vehicle HAL.
- * 
+ *
  * Clients will receive a stream of `VehicleEvent` messages whenever a subscribed
  * vehicle property value changes.
- * 
+ *
  * Returns the following gRPC error codes:
  * - `OK` (code 0): Upon successfully establishing the stream.
  */
-streamVehicleEvents: 
+streamVehicleEvents:
     {
       name: 'streamVehicleEvents',
       requestType: Empty as typeof Empty,
@@ -904,40 +3297,150 @@ streamVehicleEvents:
 }
     }
   ,
+/**
+ * Lists vehicle property configurations (`VehiclePropConfig`) reported by the guest
+ * Vehicle HAL (populated via `GET_CONFIG_ALL_CMD`).
+ *
+ * Clients can inspect `access`, `change_mode`, `value_type`, sample rates, config arrays,
+ * and per-area min/max bounds (`area_configs`) without filesystem access. Results are
+ * sorted deterministically by `prop`.
+ */
+listVehiclePropertyConfigs:
+    {
+      name: 'listVehiclePropertyConfigs',
+      requestType: ListVehiclePropertyConfigsRequest as typeof ListVehiclePropertyConfigsRequest,
+      requestStream: false,
+      responseType: ListVehiclePropertyConfigsResponse as typeof ListVehiclePropertyConfigsResponse,
+      responseStream: false,
+      options: {
+}
+    }
+  ,
+/**
+ * Retrieves cached vehicle property values reported by the guest Vehicle HAL in bulk
+ * (populated via `GET_PROPERTY_ALL_CMD` and updated by live notifications and host writes).
+ *
+ * Results are sorted deterministically by `(prop, area_id)`.
+ *
+ * Note for `@android/web` (`ts-proto`) clients: `VehiclePropValue.timestamp` and
+ * `int64_values` preserve full 64-bit wire values for native gRPC callers, whereas default
+ * `ts-proto` number bindings decode `int64` via `longToNumber()` and throw if any returned
+ * property carries a value outside the JavaScript safe-integer range
+ * `[-(2^53 - 1), +(2^53 - 1)]` (for example, epoch-nanosecond properties such as
+ * `CLUSTER_HEARTBEAT` or vendor `INT64`/`INT64_VEC` properties). Web clients using default
+ * number bindings should pass `prop_ids` to exclude properties with out-of-range 64-bit
+ * values, or regenerate bindings with `forceLong`.
+ */
+getAllVehicleProperties:
+    {
+      name: 'getAllVehicleProperties',
+      requestType: GetAllVehiclePropertiesRequest as typeof GetAllVehiclePropertiesRequest,
+      requestStream: false,
+      responseType: GetAllVehiclePropertiesResponse as typeof GetAllVehiclePropertiesResponse,
+      responseStream: false,
+      options: {
+}
+    }
+  ,
+/**
+ * Retrieves static host-side VHAL metadata parsed from `*types-meta.json` files located
+ * in the system image and AVD directories (both standard AOSP AIDL metadata and custom
+ * OEM/vendor extension files).
+ *
+ * Includes human-readable property names, documentation descriptions, enum table
+ * references (`data_enums`), and named enum lookup tables so pure-gRPC clients work
+ * without local filesystem access.
+ */
+getVehiclePropertyMetadata:
+    {
+      name: 'getVehiclePropertyMetadata',
+      requestType: GetVehiclePropertyMetadataRequest as typeof GetVehiclePropertyMetadataRequest,
+      requestStream: false,
+      responseType: GetVehiclePropertyMetadataResponse as typeof GetVehiclePropertyMetadataResponse,
+      responseStream: false,
+      options: {
+}
+    }
+  ,
+/**
+ * Sets a batch of vehicle property values in order via a single unary RPC.
+ *
+ * Designed for replaying multi-property records (e.g. Sensor Replay) over both native
+ * gRPC and gRPC-Web transports where client-streaming RPCs are unsupported. Each value is
+ * validated before any update is dispatched and sent individually over the guest VHAL
+ * transport.
+ *
+ * Returns the following gRPC error codes:
+ * - `OK` (code 0): All updates were accepted and dispatched.
+ * - `INVALID_ARGUMENT` (code 3): One or more property updates exceed the guest pipe frame
+ *   limit; no updates in the batch are dispatched on validation failure.
+ */
+setVehicleProperties:
+    {
+      name: 'setVehicleProperties',
+      requestType: SetVehiclePropertiesRequest as typeof SetVehiclePropertiesRequest,
+      requestStream: false,
+      responseType: SetVehiclePropertiesResponse as typeof SetVehiclePropertiesResponse,
+      responseStream: false,
+      options: {
+}
+    }
+  ,
+/**
+ * Streams typed vehicle property updates from the client to the Vehicle HAL.
+ *
+ * Designed for high-throughput replay over native gRPC (e.g. Sensor Replay).
+ *
+ * Returns the following gRPC error codes:
+ * - `OK` (code 0): Stream completed cleanly and all updates were dispatched.
+ * - `INVALID_ARGUMENT` (code 3): A received property update exceeds the guest pipe frame
+ *   limit (stream terminates immediately).
+ */
+streamVehicleProperties:
+    {
+      name: 'streamVehicleProperties',
+      requestType: VehiclePropValue as typeof VehiclePropValue,
+      requestStream: true,
+      responseType: SetVehiclePropertiesResponse as typeof SetVehiclePropertiesResponse,
+      responseStream: false,
+      options: {
+}
+    }
+  ,
 },
     } as const;
 
 interface Rpc {
 request(
-        
+
         service: string,
         method: string,
         data: Uint8Array,
-        
+
         abortSignal?: AbortSignal,
       ): Promise<Uint8Array>;
 clientStreamingRequest(
-        
+
         service: string,
         method: string,
         data: AsyncIterable<Uint8Array>,
-        
+
         abortSignal?: AbortSignal,
       ): Promise<Uint8Array>;
 serverStreamingRequest(
-        
+
         service: string,
         method: string,
         data: Uint8Array,
-        
+
         abortSignal?: AbortSignal,
       ): AsyncIterable<Uint8Array>;
 bidirectionalStreamingRequest(
-        
+
         service: string,
         method: string,
         data: AsyncIterable<Uint8Array>,
-        
+
         abortSignal?: AbortSignal,
       ): AsyncIterable<Uint8Array>;
 }
@@ -945,31 +3448,31 @@ bidirectionalStreamingRequest(
 
 
 function bytesFromBase64(b64: string): Uint8Array {
-        
+
       const bin = globalThis.atob(b64);
       const arr = new Uint8Array(bin.length);
       for (let i = 0; i < bin.length; ++i) {
           arr[i] = bin.charCodeAt(i);
       }
       return arr;
-    
+
       }
 
 function base64FromBytes(arr: Uint8Array): string {
-        
+
       const bin: string[] = [];
       arr.forEach((byte) => {
         bin.push(globalThis.String.fromCharCode(byte));
       });
       return globalThis.btoa(bin.join(''));
-    
+
       }
 
 type Builtin = Date | Function | Uint8Array | string | number | boolean | undefined;
 
 export type DeepPartial<T> =  T extends Builtin
         ? T
-        
+
         : T extends globalThis.Array<infer U>
         ? globalThis.Array<DeepPartial<U>>
         : T extends ReadonlyArray<infer U>

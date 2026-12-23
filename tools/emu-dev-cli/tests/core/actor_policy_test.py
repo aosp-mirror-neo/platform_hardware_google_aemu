@@ -1006,6 +1006,70 @@ class ActorPolicyLatticeTest(unittest.TestCase):
                 )
         self.assertIs(clients.StateGateMode, StateGateMode)
 
+    def test_resolve_expected_review_verdict_filename_orthogonal_to_state_gate(
+        self, ) -> None:
+        from core.actor_policy import (
+            REVIEW_VERDICT_GERRIT_FILENAME,
+            REVIEW_VERDICT_LOCAL_FILENAME,
+            resolve_expected_review_verdict_filename,
+        )
+
+        self.assertEqual(REVIEW_VERDICT_GERRIT_FILENAME,
+                         "gerrit_review_payload.json")
+        self.assertEqual(REVIEW_VERDICT_LOCAL_FILENAME,
+                         "local_review_verdict.json")
+
+        for mode in (StateGateMode.ADVISORY, StateGateMode.ENFORCE):
+            for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS):
+                policy = ActorPolicy.for_testing(actor_kind=kind,
+                                                 state_gate_mode=mode)
+                self.assertEqual(
+                    resolve_expected_review_verdict_filename(policy),
+                    "local_review_verdict.json",
+                )
+            auto_ro = ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                can_mutate_remote=False,
+                state_gate_mode=mode,
+            )
+            self.assertEqual(
+                resolve_expected_review_verdict_filename(auto_ro),
+                "local_review_verdict.json",
+            )
+            auto_rw = ActorPolicy.for_testing(
+                actor_kind=ActorKind.AUTONOMOUS_AGENT,
+                can_mutate_remote=True,
+                state_gate_mode=mode,
+            )
+            self.assertEqual(
+                resolve_expected_review_verdict_filename(auto_rw),
+                "gerrit_review_payload.json",
+            )
+
+    def test_resolve_address_review_workflow_name(self) -> None:
+        from core.actor_policy import resolve_address_review_workflow_name
+
+        unlocked_human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        locked_human = ActorPolicy.for_testing(
+            actor_kind=ActorKind.HUMAN,
+            remote_mutation_disabled=True,
+        )
+        ambiguous = ActorPolicy.for_testing(actor_kind=ActorKind.AMBIGUOUS)
+        auto_rw = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
+        auto_ro = ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT,
+            can_mutate_remote=False,
+        )
+        for policy, expect_wf in (
+            (unlocked_human, "address-review"),
+            (locked_human, "address-review-local"),
+            (ambiguous, "address-review-local"),
+            (auto_rw, "address-review"),
+            (auto_ro, "address-review-local"),
+        ):
+            self.assertEqual(resolve_address_review_workflow_name(policy),
+                             expect_wf)
+
 
 if __name__ == "__main__":
     unittest.main()

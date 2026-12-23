@@ -52,6 +52,20 @@ BUG_ID_FOOTER_RE: re.Pattern[str] = re.compile(
 )
 
 
+def build_swarm_target_dir_name(
+    target_id: str,
+    *,
+    target_type: Any = "",
+    current_revision: Any = "",
+) -> str:
+    """Builds the cache directory slug (`<id>` or `<id>_<rev>`) for a target."""
+    safe_target = sanitize_target_id(str(target_id or "HEAD"))
+    rev_id = str(current_revision or "").strip()
+    if str(target_type or "") == "gerrit_cl" and rev_id:
+        return f"{safe_target}_{sanitize_target_id(rev_id)}"
+    return safe_target
+
+
 def _run_git(args: List[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     """Executes a UTF-8 git subprocess isolated from stdin with a bounded timeout."""
     return run_git_readonly(args, cwd, timeout=GIT_SUBPROCESS_TIMEOUT_SEC)

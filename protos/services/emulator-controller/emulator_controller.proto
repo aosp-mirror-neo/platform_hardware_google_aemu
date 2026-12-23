@@ -124,21 +124,27 @@ service EmulatorController {
     // are returned by this method.
     rpc getBattery(google.protobuf.Empty) returns (BatteryState) {}
 
-    // Sets the state of the GPS in the emulator. This operation is asynchronous
-    // and executed on the main looper. It updates the emulator's GPS location
-    // (latitude, longitude, altitude, speed, bearing, and satellites) and sets
-    // the timestamp. If `signal_enabled` is set, it also turns the GPS signal
-    // on or off.
+    // Sets the state of the GPS in the emulator. This operation is non-blocking
+    // and scheduled asynchronously on the main looper. It updates the
+    // emulator's GPS location (latitude, longitude, altitude, speed, bearing,
+    // and satellites) and any supplied optional metadata (`accuracy_meters`,
+    // `vertical_accuracy_meters`, `speed_accuracy_mps`,
+    // `bearing_accuracy_degrees`, `timestamp_ms`). If `signal_enabled` is set,
+    // it also turns the GPS signal on or off.
     //
     // Note: Setting the GPS position will not be immediately reflected in the user
     // interface. Android typically samples GPS at 1 Hz.
-    // This method returns `OK` (code 0) upon successful asynchronous scheduling
-    // of the operation.
+    //
+    // Returns:
+    // - `OK` (code 0) upon successful asynchronous scheduling of the operation.
+    // - `INVALID_ARGUMENT` (code 3) if an optional accuracy field is negative
+    //   or non-finite, or if `timestamp_ms` is negative.
     rpc setGps(GpsState) returns (google.protobuf.Empty) {}
 
     // Gets the latest GPS state as reported by the emulator. This includes data
-    // delivered by previous `setGps` calls or from the location UI if active.
-    // This is a synchronous operation that waits for completion.
+    // delivered by previous `setGps` calls, v2 `LocationService` calls, or the
+    // location UI if active. This is a synchronous operation that waits for
+    // completion.
     //
     // Note: The returned GPS state is not necessarily the exact coordinate
     // visible at the time due to Android's typical 1 Hz GPS sample frequency.
@@ -147,6 +153,16 @@ service EmulatorController {
     // with the retrieved information upon success. No explicit gRPC error codes
     // are returned by this method.
     rpc getGps(google.protobuf.Empty) returns (GpsState) {}
+
+    // Streams GPS state updates to the client. Upon subscription, the server
+    // immediately sends the current `GpsState`, then pushes subsequent updates
+    // whenever GPS coordinates, metadata, or `signal_enabled` state change
+    // (from `setGps`, v2 `LocationService`, console `geo fix`, or the location
+    // UI).
+    //
+    // Rapid bursts may coalesce to the latest state for slow consumers.
+    // Cancel the RPC context to unsubscribe.
+    rpc streamGps(google.protobuf.Empty) returns (stream GpsState) {}
 
     // Simulates a touch event on the fingerprint sensor. This operation is
     // executed asynchronously on the main looper.
@@ -1561,7 +1577,7 @@ message GpsState {
     // The longitude, in degrees.
     double longitude = 3;
 
-    // The speed if it is available, in meters/second over ground
+    // The speed if it is available, in knots over ground (1 knot = 1852/3600 m/s).
     double speed = 4;
 
     // gets the horizontal direction of travel of this device, and is not
@@ -1585,6 +1601,39 @@ message GpsState {
     // always sets it on emulators that can toggle the signal, so a reply
     // without it means the emulator cannot.
     optional bool signal_enabled = 8;
+
+    // Estimated horizontal accuracy radius in meters (must be finite and >= 0).
+    // Leave unset in `setGps` to keep the current horizontal accuracy. On
+    // Goldfish this maps to `Location::accuracy` (shared with v2
+    // `LocationState.accuracy_meters`) and NMEA `$GPGGA` HDOP, which guest
+    // API 30+ GNSS HALs currently skip; on classic QEMU it is stored as
+    // host-side metadata.
+    optional double accuracy_meters = 9;
+
+    // Estimated vertical accuracy in meters (must be finite and >= 0).
+    // Host-side metadata only (current guest Goldfish GNSS HALs do not consume
+    // vertical accuracy over `qemud:gps` NMEA). Leave unset in `setGps` to
+    // keep the current value.
+    optional double vertical_accuracy_meters = 10;
+
+    // Estimated speed accuracy in meters per second (must be finite and >= 0).
+    // Host-side metadata only. Leave unset in `setGps` to keep the current
+    // value.
+    optional double speed_accuracy_mps = 11;
+
+    // Estimated bearing accuracy in degrees (must be finite and >= 0).
+    // Host-side metadata only. Leave unset in `setGps` to keep the current
+    // value.
+    optional double bearing_accuracy_degrees = 12;
+
+    // UTC fix timestamp in milliseconds since Unix epoch (must be >= 0).
+    // When set in `setGps`, the host stores it on `GpsState` and formats the
+    // immediate NMEA `$GPGGA`/`$GPRMC` UTC time/date from it (guest API 30+
+    // `GnssHwListener` still stamps guest wall clock on `GnssLocation`, while
+    // `getGps`/`streamGps` consumers observe the fix timestamp). When unset in
+    // `setGps`, NMEA uses the current host UTC clock and clears any previously
+    // stored fix timestamp.
+    optional int64 timestamp_ms = 13;
 }
 
 message BatteryState {

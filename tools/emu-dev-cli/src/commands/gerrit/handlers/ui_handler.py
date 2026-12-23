@@ -53,6 +53,7 @@ from commands.gerrit.services.ui_assets import (
     load_gerrit_ui_preview_sandbox_js,
     load_gerrit_ui_react_bundle,
 )
+from core.actor_policy import ActorPolicy
 from core.web.agent_proxy import AgentProxy
 from core.web.assets import (
     SIDECAR_PRELOAD_JS,
@@ -986,12 +987,15 @@ def serve_gerrit_ui(
     open_browser: bool = True,
     export_static_path: str | None = None,
     ui_variant: str = "polygerrit",
+    actor_policy: ActorPolicy | None = None,
 ) -> int:
     """Starts the local Gerrit UI server or exports a pre-populated static snapshot HTML."""
     del ui_variant
     from commands.gerrit.ui_server import GerritUIService
 
-    service = GerritUIService(host=gerrit_host, default_viewer=viewer, default_query=query)
+    service = GerritUIService(
+        host=gerrit_host, default_viewer=viewer, default_query=query, actor_policy=actor_policy
+    )
     if export_static_path:
         queue_data = service.fetch_queue(viewer_email=viewer or None, query=query or None)
         vetted_stacks = [

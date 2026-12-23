@@ -80,6 +80,11 @@ from commands.harness.review_swarm_status import (
     write_initial_swarm_status,
 )
 from commands.harness.review_targets import sanitize_target_id
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    REVIEW_VERDICT_LOCAL_FILENAME,
+)
 
 _UNICODE_TAG = "测试_🚀_é"
 _PS1_SHA = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"
@@ -173,7 +178,12 @@ def _make_canonical_receipt(
 def _make_shared_services(
     viewer: str = "dev@google.com",
 ) -> tuple[GerritQueueService, GerritVoteSubmitService]:
-    ctx = GerritWorkspaceContext(default_viewer=viewer, auth_email=viewer)
+    ctx = GerritWorkspaceContext(
+        default_viewer=viewer,
+        auth_email=viewer,
+        actor_policy=ActorPolicy.for_testing(
+            actor_kind=ActorKind.AUTONOMOUS_AGENT),
+    )
     queue_svc = GerritQueueService(context=ctx)
     vote_svc = GerritVoteSubmitService(context=ctx, queue_service=queue_svc)
     return queue_svc, vote_svc
@@ -1429,6 +1439,93 @@ class ReviewSwarmStatusTest(unittest.TestCase):
                 read_cl_swarm_status(43990009,
                                      current_revision=_PS2_SHA,
                                      cache_root=root))
+
+    def test_read_cl_swarm_status_reports_policy_verdict_with_formal_receipt(
+        self,) -> None:
+        human = ActorPolicy.for_testing(actor_kind=ActorKind.HUMAN)
+        auto = ActorPolicy.for_testing(actor_kind=ActorKind.AUTONOMOUS_AGENT)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "review-swarm"
+            cl_dir = root / f"43990003_{sanitize_target_id(_PS1_SHA)}"
+            cl_dir.mkdir(parents=True)
+            (cl_dir / FORMAL_PROOF_RECEIPT_FILENAME).write_text(
+                json.dumps(
+                    _make_canonical_receipt(
+                        _PS1_SHA,
+                        verified_mode="inconclusive_boundary",
+                        would_block_under_enforce=True,
+                        boundary_reason=f"Z3 timeout {_UNICODE_TAG}",
+                    )),
+                encoding="utf-8",
+            )
+            local_verdict = cl_dir / REVIEW_VERDICT_LOCAL_FILENAME
+            local_verdict.write_text('{"comments": {}}', encoding="utf-8")
+
+            def read(policy: ActorPolicy,
+                     allow_alternate: bool = False) -> dict:
+                status = read_cl_swarm_status(43990003,
+                                              current_revision=_PS1_SHA,
+                                              cache_root=root,
+                                              actor_policy=policy,
+                                              allow_alternate=allow_alternate)
+                self.assertIsNotNone(status)
+                assert status is not None
+                return status
+
+            # Receipt-only status reports the verdict expected by the policy.
+            receipt_only = read(human)
+            self.assertEqual(receipt_only["state"], "formal_receipt")
+            self.assertEqual(receipt_only["verdict_filename"],
+                             REVIEW_VERDICT_LOCAL_FILENAME)
+            self.assertTrue(receipt_only["has_review_payload"])
+            self.assertTrue(receipt_only["formal_gate_degraded"])
+
+            # An autonomous actor expects the Gerrit payload unless the
+            # alternate verdict is explicitly allowed.
+            strict = read(auto)
+            self.assertEqual(strict["verdict_filename"],
+                             GERRIT_REVIEW_PAYLOAD_FILENAME)
+            self.assertFalse(strict["has_review_payload"])
+            alternate = read(auto, allow_alternate=True)
+            self.assertEqual(alternate["verdict_filename"],
+                             REVIEW_VERDICT_LOCAL_FILENAME)
+            self.assertTrue(alternate["has_review_payload"])
+
+            # A completed status keeps both verdict and formal receipt fields.
+            write_completed_swarm_status(
+                cl_dir,
+                {
+                    "target_id": "43990003",
+                    "current_revision": _PS1_SHA
+                },
+                {
+                    "total_findings": 0,
+                    "findings": []
+                },
+                {
+                    "agents": [],
+                    "wall_clock_sec": 1.0
+                },
+            )
+            completed = read(human)
+            self.assertEqual(completed["state"], "completed")
+            self.assertEqual(completed["verdict_filename"],
+                             REVIEW_VERDICT_LOCAL_FILENAME)
+            self.assertTrue(completed["has_review_payload"])
+            self.assertTrue(completed["formal_gate_degraded"])
+            self.assertEqual(completed["formal_gate_reason"],
+                             f"Z3 timeout {_UNICODE_TAG}")
+
+            # A symlinked verdict never counts, even as the alternate.
+            outside_verdict = Path(tmp) / "outside_verdict.json"
+            outside_verdict.write_text('{"comments": {}}', encoding="utf-8")
+            local_verdict.unlink()
+            local_verdict.symlink_to(outside_verdict)
+            self.assertFalse(read(human)["has_review_payload"])
+            linked_alternate = read(auto, allow_alternate=True)
+            self.assertFalse(linked_alternate["has_review_payload"])
+            self.assertEqual(linked_alternate["verdict_filename"],
+                             GERRIT_REVIEW_PAYLOAD_FILENAME)
 
 
 class ServiceRevisionThreadingTest(unittest.TestCase):

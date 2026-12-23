@@ -15,27 +15,45 @@
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 import json
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from commands.harness.upload_segment_checks import PRE_UPLOAD_GATE_PREFIX
+from core.actor_policy import (
+    ActorPolicy,
+    resolve_expected_review_verdict_filename,
+)
+
+
+def format_run_workflow_call(
+    script_path: str,
+    workflow_args: Mapping[str, Any],
+) -> str:
+    """Formats the `run_workflow` tool call snippet for CLI output and gate diagnostics."""
+    return (
+        f"run_workflow(ScriptPath={json.dumps(script_path, ensure_ascii=False)}, "
+        f"Args={json.dumps(dict(workflow_args), ensure_ascii=False)})"
+    )
 
 
 def read_review_payload_finding_count(
     payload_path: Path,
     target_id: str,
     script_path: str,
+    workflow_args: Mapping[str, Any],
 ) -> Tuple[Optional[int], Optional[str]]:
     """Reads unresolved finding count, failing closed on invalid JSON."""
     try:
         review_payload = json.loads(payload_path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
+        workflow_call = format_run_workflow_call(script_path, workflow_args)
         return (
             None,
             f"{PRE_UPLOAD_GATE_PREFIX}: Failed to read or parse "
             f"review-swarm payload '{payload_path}' for commit '{target_id}' "
-            f"({exc}). Wait for `run_workflow(ScriptPath=\"{script_path}\")` "
+            f"({exc}). Wait for `{workflow_call}` "
             "to complete or re-run it before uploading.",
         )
     if not isinstance(review_payload, dict):
@@ -78,14 +96,18 @@ def verify_cached_review_payload(
     repo_dir: Path,
     *,
     allow_findings: bool,
+    actor_policy: Optional[ActorPolicy] = None,
 ) -> Tuple[bool, str]:
     """Evaluates review-swarm payload status for a prepared commit bundle."""
     out_dir = Path(bundle["output_dir"])
-    payload_path = out_dir / "gerrit_review_payload.json"
+    verdict_filename = resolve_expected_review_verdict_filename(actor_policy)
+    payload_path = out_dir / verdict_filename
     script_path = bundle["workflow_script_path"]
+    workflow_args = bundle["workflow_args"]
     target_id = bundle["target_id"]
     subject = bundle.get("subject") or ""
     if not payload_path.is_file():
+        workflow_call = format_run_workflow_call(script_path, workflow_args)
         return (
             False,
             f"{PRE_UPLOAD_GATE_PREFIX}:\n"
@@ -93,13 +115,13 @@ def verify_cached_review_payload(
             "been audited by the 8-Specialist Parallel Code-Review Swarm "
             "before uploading to Gerrit.\n"
             f"  Auto-prepared 8-specialist review-swarm bundle at: "
-            f"{script_path}\n"
-            f"Next step: Execute `run_workflow(ScriptPath=\"{script_path}\")` "
+            f"{out_dir} (script: {script_path})\n"
+            f"Next step: Execute `{workflow_call}` "
             "(or `aemu_prepare_review_swarm`), fix and amend any findings on "
             "HEAD, and re-run the upload command.",
         )
     finding_count, parse_err = read_review_payload_finding_count(
-        payload_path, target_id, script_path)
+        payload_path, target_id, script_path, workflow_args)
     if parse_err is not None:
         return False, parse_err
     if (finding_count or 0) > 0 and not allow_findings:
@@ -121,6 +143,7 @@ def verify_cached_review_payload(
 
 
 __all__ = [
+    "format_run_workflow_call",
     "read_review_payload_finding_count",
     "verify_cached_review_payload",
 ]

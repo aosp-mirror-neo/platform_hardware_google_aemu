@@ -23,6 +23,7 @@ import logging
 from typing import Any
 import urllib.parse
 
+from core.errors import AuthError, FormalGateError
 from core.web.preview_sandbox import SANDBOX_CSP_POLICY
 from core.web.router import Router, WebRequest
 from core.web.security import (
@@ -305,6 +306,26 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
             return False
         return self.router.dispatch_post(self, request)
 
+    def _send_exception_response(self, exc: Exception) -> None:
+        """Maps handler exceptions to structured JSON HTTP error responses."""
+        if isinstance(exc, RequestRejected):
+            self.send_json({"error": str(exc)}, status=int(exc.status))
+        elif isinstance(exc, (AuthError, FormalGateError)):
+            self.send_json(
+                {
+                    "error": exc.message,
+                    "error_code": exc.error_code,
+                    "remediation": exc.remediation,
+                },
+                status=int(HTTPStatus.FORBIDDEN),
+            )
+        elif isinstance(exc, ValueError):
+            self.send_json({"error": str(exc)}, status=int(HTTPStatus.BAD_REQUEST))
+        else:
+            self.send_json(
+                {"error": str(exc)}, status=int(HTTPStatus.INTERNAL_SERVER_ERROR)
+            )
+
     def do_GET(self) -> None:
         """Authenticates and dispatches an HTTP GET request."""
         parsed = urllib.parse.urlparse(self.path)
@@ -318,12 +339,8 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
             req = WebRequest.from_get(parsed.path, parsed.query, self.headers)
             if not self.dispatch_get(req):
                 self._send_unknown_route("GET", parsed.path)
-        except RequestRejected as exc:
-            self.send_json({"error": str(exc)}, status=int(exc.status))
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=int(HTTPStatus.BAD_REQUEST))
         except Exception as exc:
-            self.send_json({"error": str(exc)}, status=int(HTTPStatus.INTERNAL_SERVER_ERROR))
+            self._send_exception_response(exc)
 
     def do_POST(self) -> None:
         """Authenticates, parses the JSON body, and dispatches an HTTP POST request."""
@@ -338,12 +355,8 @@ class JsonRequestHandler(http.server.BaseHTTPRequestHandler):
             req = WebRequest.from_post(parsed.path, parsed.query, self.headers, body)
             if not self.dispatch_post(req):
                 self._send_unknown_route("POST", parsed.path)
-        except RequestRejected as exc:
-            self.send_json({"error": str(exc)}, status=int(exc.status))
-        except ValueError as exc:
-            self.send_json({"error": str(exc)}, status=int(HTTPStatus.BAD_REQUEST))
         except Exception as exc:
-            self.send_json({"error": str(exc)}, status=int(HTTPStatus.INTERNAL_SERVER_ERROR))
+            self._send_exception_response(exc)
 
 
 __all__ = [

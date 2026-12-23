@@ -17,24 +17,36 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import Enum
 from types import MappingProxyType
-from typing import Any, Final
+from typing import Any, Final, Literal
 
 from lib.formal.toolchain_types import (
     DEFAULT_DOWNLOAD_CHUNK_BYTES, DEFAULT_DOWNLOAD_TIMEOUT_SEC,
-    DEFAULT_GCS_BUCKET, DEFAULT_GCS_HOST, DEFAULT_LEAN_VERSION,
-    DEFAULT_MAX_ARCHIVE_BYTES, DEFAULT_MAX_ARCHIVE_ENTRIES,
-    DEFAULT_MAX_ENTRY_BYTES, DEFAULT_MAX_ERROR_BODY_BYTES,
-    DEFAULT_MAX_EXTRACT_BYTES, DEFAULT_MAX_TLA2TOOLS_BYTES,
-    DEFAULT_MAX_TOKEN_ATTEMPTS, DEFAULT_TLA2TOOLS_MAX_CLASSFILE,
-    DEFAULT_TLA2TOOLS_OBJECT, DEFAULT_TLA2TOOLS_SHA256,
-    DEFAULT_TLA2TOOLS_VERSION, LEAN_PLATFORMS, MIN_CLASSFILE_MAJOR,
-    ResolutionSource, ToolchainError, ToolchainIntegrityError, validate_bool,
-    validate_bucket_name, validate_gcs_object_path, validate_host_name,
-    validate_platform_tag, validate_positive_float, validate_positive_int,
-    validate_sha256_hex, validate_str_iterable, validate_token_name)
+    DEFAULT_GCS_BUCKET, DEFAULT_GCS_HOST, DEFAULT_LEAN_SHA256_BY_PLATFORM,
+    DEFAULT_LEAN_VERSION, DEFAULT_MAX_ARCHIVE_BYTES,
+    DEFAULT_MAX_ARCHIVE_ENTRIES, DEFAULT_MAX_ENTRY_BYTES,
+    DEFAULT_MAX_ERROR_BODY_BYTES, DEFAULT_MAX_EXTRACT_BYTES,
+    DEFAULT_MAX_TLA2TOOLS_BYTES, DEFAULT_MAX_TOKEN_ATTEMPTS,
+    DEFAULT_TLA2TOOLS_MAX_CLASSFILE, DEFAULT_TLA2TOOLS_OBJECT,
+    DEFAULT_TLA2TOOLS_SHA256, DEFAULT_TLA2TOOLS_VERSION, LEAN_PLATFORMS,
+    MIN_CLASSFILE_MAJOR, ResolutionSource, ToolchainError,
+    ToolchainIntegrityError, validate_bool, validate_bucket_name,
+    validate_gcs_object_path, validate_host_name, validate_platform_tag,
+    validate_positive_float, validate_positive_int, validate_sha256_hex,
+    validate_str_iterable, validate_token_name)
 
 __PURE_ZERO_IO__: Final[bool] = True
+
+
+class _LeanPinsDefault(Enum):
+    """Sentinel selecting default Lean pins for `DEFAULT_LEAN_VERSION`."""
+
+    USE_DEFAULT = "use_default"
+
+
+_USE_DEFAULT_LEAN_PINS: Final[Literal[
+    _LeanPinsDefault.USE_DEFAULT]] = _LeanPinsDefault.USE_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -159,14 +171,29 @@ def default_toolchain_manifest(
     tla2tools_sha256: str | None = DEFAULT_TLA2TOOLS_SHA256,
     tla2tools_max_classfile: int | None = DEFAULT_TLA2TOOLS_MAX_CLASSFILE,
     lean_version: str = DEFAULT_LEAN_VERSION,
-    lean_sha256_by_platform: Mapping[str, str] | None = None,
+    lean_sha256_by_platform: (
+        Mapping[str, str] | None |
+        Literal[_LeanPinsDefault.USE_DEFAULT]) = _USE_DEFAULT_LEAN_PINS,
 ) -> ToolchainManifest:
-    """Builds the default pinned manifest for TLA+ and Lean 4 toolchains."""
+    """Builds the default pinned manifest for TLA+ and Lean 4 toolchains.
+
+    When `lean_sha256_by_platform` is omitted, applies
+    `DEFAULT_LEAN_SHA256_BY_PLATFORM` only if `lean_version` matches
+    `DEFAULT_LEAN_VERSION` (non-default versions stay unpinned and fail
+    closed). Pass `None` to leave all Lean platforms unpinned, or a mapping
+    to replace (not merge with) the default platform pins.
+    """
     clean_bucket = validate_bucket_name(bucket)
     clean_lean_ver = validate_token_name(lean_version, "lean_version")
+    if lean_sha256_by_platform is _USE_DEFAULT_LEAN_PINS:
+        effective_pins: Mapping[str, str] | None = (
+            DEFAULT_LEAN_SHA256_BY_PLATFORM
+            if clean_lean_ver == DEFAULT_LEAN_VERSION else None)
+    else:
+        effective_pins = lean_sha256_by_platform
     lean_pins: dict[str, str] = {}
-    if lean_sha256_by_platform is not None:
-        for plat, digest in lean_sha256_by_platform.items():
+    if effective_pins is not None:
+        for plat, digest in effective_pins.items():
             tag = validate_platform_tag(plat, label="lean platform")
             if tag not in LEAN_PLATFORMS:
                 raise ToolchainError(

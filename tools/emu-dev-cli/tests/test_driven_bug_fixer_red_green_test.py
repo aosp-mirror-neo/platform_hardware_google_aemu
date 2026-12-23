@@ -1751,6 +1751,10 @@ class TestDrivenBugFixerRedGreenE2ETest(unittest.TestCase):
         self, args: list[str], env: dict[str, str], *, cwd: Path | None = None
     ) -> subprocess.CompletedProcess[str]:
         child_env = dict(env)
+        # Python 3.11+ honors PYTHONSAFEPATH=1 from rules_python, which prevents
+        # inner `python -m unittest test_bug.py` invocations inside temp repos
+        # from importing cwd modules (`test_bug` / `app`).
+        child_env.pop("PYTHONSAFEPATH", None)
         extra = [
             str(_SRC_DIR),
             str(_EMU_DEV_CLI_DIR),

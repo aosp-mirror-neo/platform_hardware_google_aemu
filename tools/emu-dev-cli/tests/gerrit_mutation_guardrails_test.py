@@ -1341,12 +1341,14 @@ class UploadGuardrailsAndSiblingPolicyTest(unittest.TestCase):
         )
         self.assertIsNotNone(first)
         self.assertFalse(first[0])  # type: ignore[index]
-        out_dir = next(self.cache_root.iterdir())
-        (out_dir / "gerrit_review_payload.json").write_text(json.dumps({
-            "notify": "OWNER",
-            "comments": {}
-        }),
-                                                            encoding="utf-8")
+        out_dir = next(p for p in self.cache_root.iterdir() if p.is_dir())
+        (out_dir / "local_review_verdict.json").write_text(
+            json.dumps({
+                "notify": "OWNER",
+                "comments": {}
+            }),
+            encoding="utf-8",
+        )
 
     def test_prohibited_remote_plumbing_blocked_without_upload(self) -> None:
         for cmd in (
@@ -2077,11 +2079,17 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
                                                      actor_policy=_HUMAN)
                     self.assertIsNotNone(res_ng)
                     self.assertFalse(res_ng[0])
-            self.assertIsNone(evaluate_upload_command("", default_cwd=tpath))
-            self.assertIsNone(evaluate_upload_command("   ", default_cwd=tpath))
+            self.assertIsNone(
+                evaluate_upload_command("",
+                                        default_cwd=tpath,
+                                        actor_policy=_HUMAN))
+            self.assertIsNone(
+                evaluate_upload_command("   ",
+                                        default_cwd=tpath,
+                                        actor_policy=_HUMAN))
             cache_dir = tpath / "cache"
             cache_dir.mkdir()
-            payload_file = cache_dir / "gerrit_review_payload.json"
+            payload_file = cache_dir / "local_review_verdict.json"
             payload_cases = (
                 ("invalid_json", "{not-json", False),
                 ("non_dict", "[]", False),
@@ -2125,6 +2133,11 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
                     return_value={
                         "output_dir": str(cache_dir),
                         "workflow_script_path": str(cache_dir / "wf.yaml"),
+                        "workflow_args": {
+                            "manifest_path": str(cache_dir / "diff_manifest.json"),
+                            "output_dir": str(cache_dir),
+                            "cache_root": str(cache_dir.parent),
+                        },
                         "target_id": "abc1234",
                         "subject": "test",
                     },
@@ -2279,8 +2292,8 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
             self.assertIsNotNone(first)
             self.assertFalse(first[0])
             self.assertIn(str(repo.resolve()), first[1])
-            out_dir = next(cache.iterdir())
-            (out_dir / "gerrit_review_payload.json").write_text(
+            out_dir = next(p for p in cache.iterdir() if p.is_dir())
+            (out_dir / "local_review_verdict.json").write_text(
                 json.dumps({
                     "notify": "OWNER",
                     "comments": {}
@@ -2605,9 +2618,12 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
                 actor_policy=_HUMAN,
             )
             self.assertFalse(seed[0])  # type: ignore[index]
-            out_dir = next(cache.iterdir())
-            (out_dir / "gerrit_review_payload.json").write_text(
-                json.dumps({"notify": "OWNER", "comments": {}}),
+            out_dir = next(p for p in cache.iterdir() if p.is_dir())
+            (out_dir / "local_review_verdict.json").write_text(
+                json.dumps({
+                    "notify": "OWNER",
+                    "comments": {}
+                }),
                 encoding="utf-8",
             )
 
@@ -3367,13 +3383,18 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
             dirty_sha = dirty_repo.head_sha()
             audited_calls: list[tuple[Path, str]] = []
 
-            def _record_bundle(**kwargs: object) -> dict[str, str]:
+            def _record_bundle(**kwargs: object) -> dict[str, object]:
                 r_dir = Path(str(kwargs["repo_dir"])).resolve()
                 c_rev = str(kwargs["commit"])
                 audited_calls.append((r_dir, c_rev))
                 return {
                     "output_dir": str(base / "empty_bundle_dir"),
                     "workflow_script_path": str(base / "wf.yaml"),
+                    "workflow_args": {
+                        "manifest_path": str(base / "empty_bundle_dir" / "diff_manifest.json"),
+                        "output_dir": str(base / "empty_bundle_dir"),
+                        "cache_root": str(base),
+                    },
                     "target_id": dirty_sha,
                     "subject": "s",
                 }
@@ -3428,7 +3449,7 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
             call_commits: list[str] = []
             fail_first = False
 
-            def _fake_bundle(**kwargs: object) -> dict[str, str]:
+            def _fake_bundle(**kwargs: object) -> dict[str, object]:
                 commit = str(kwargs["commit"])
                 call_commits.append(commit)
                 if fail_first:
@@ -3436,6 +3457,11 @@ class ComprehensiveBranchCoverageTest(unittest.TestCase):
                 return {
                     "output_dir": str(missing_dir),
                     "workflow_script_path": str(missing_dir / "wf.yaml"),
+                    "workflow_args": {
+                        "manifest_path": str(missing_dir / "diff_manifest.json"),
+                        "output_dir": str(missing_dir),
+                        "cache_root": str(missing_dir.parent),
+                    },
                     "target_id": commit,
                     "subject": "s",
                 }

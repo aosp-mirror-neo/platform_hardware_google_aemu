@@ -35,8 +35,7 @@ from commands.otto.setup_models import (
     SetupCaller,
     SetupOptions,
     SetupStepResult,
-    build_legacy_authorized_group_csv,
-    build_team_principals,
+    build_otto_patch_command,
 )
 from commands.otto.setup_state import (
     check_lfa_ready,
@@ -142,91 +141,30 @@ def _build_patch_command(
     *,
     dep: Mapping[str, Any] | None,
     attach_gerrit_sidecar: bool,
+    attach_setup_script: bool,
     dry_run: bool,
 ) -> tuple[list[str], list[ManualAction]]:
     """Builds the narrow-mask Otto blueprint patch command (never force-renews)."""
-    setup_cfg = roster.fleet.setup
-    mdb_groups, mdb_users = build_team_principals(agent, roster)
-    manual_actions: list[ManualAction] = []
-
-    if setup_cfg.blueprint_patch_target:
-        cmd = [
-            tools.blaze,
-            "run",
-            setup_cfg.blueprint_patch_target,
-            "--",
-            f"--identity={agent.ldap}",
-            f"--display_name={agent.name}",
-        ]
-        for grp in mdb_groups:
-            cmd.append(f"--add_team_group={grp}")
-        for user in mdb_users:
-            cmd.append(f"--add_team_user={user}")
-        if not _has_stored_audience(dep):
-            cmd.append("--default_audience=CONTACTS_ONLY")
-        if agent.mention_only is True:
-            cmd.append("--only_reply_when_mentioned=true")
-            cmd.append("--filter_by_gchat_notification_settings=true")
-            for arm in setup_cfg.mention_only_forced_arms:
-                cmd.append(f"--add_forced_arm={arm}")
-        elif agent.mention_only is False:
-            cmd.append("--only_reply_when_mentioned=false")
-        if attach_gerrit_sidecar and setup_cfg.gerrit_sidecar_path:
-            cmd.append(f"--add_custom_sidecar={setup_cfg.gerrit_sidecar_path}")
-        if dry_run:
-            cmd.append("--dry_run")
-        return cmd, manual_actions
-
-    # Stock deploy_otto_blueprint fallback (lacks gchat_config & custom_sidecars flags).
-    auth_csv = build_legacy_authorized_group_csv(mdb_groups, mdb_users)
-    cmd = [
+    return build_otto_patch_command(
         tools.blaze,
-        "run",
-        STOCK_DEPLOY_BLUEPRINT_TARGET,
-        "--",
-        f"--identity={agent.ldap}",
-        f"--display_name={agent.name}",
-        f"--authorized_group={auth_csv}",
-    ]
-    if agent.mention_only is True:
-        cmd.append("--only_reply_when_mentioned=true")
-        if setup_cfg.mention_only_forced_arms:
-            cmd.append(f"--forced_arms={','.join(setup_cfg.mention_only_forced_arms)}")
-        manual_actions.append(
-            ManualAction(
-                title="Set gchat_config.filter_by_gchat_notification_settings",
-                summary=(
-                    "Roster has no fleet.setup.blueprint_patch_target; set "
-                    "gchat_config.filter_by_gchat_notification_settings=true via "
-                    "otto_blueprint.deploy(..., update_mask=['gchat_config'])."
-                ),
-            )
-        )
-    elif agent.mention_only is False:
-        cmd.append("--only_reply_when_mentioned=false")
-    if attach_gerrit_sidecar and setup_cfg.gerrit_sidecar_path:
-        manual_actions.append(
-            ManualAction(
-                title="Attach Gerrit watcher sidecar",
-                summary=(
-                    "Roster has no fleet.setup.blueprint_patch_target; merge "
-                    f"Sidecar(path={setup_cfg.gerrit_sidecar_path!r}) into stored "
-                    "custom_sidecars via otto_blueprint.deploy(..., update_mask=['custom_sidecars'])."
-                ),
-            )
-        )
-    if dry_run:
-        cmd.append("--dry_run")
-    return cmd, manual_actions
+        roster,
+        agent,
+        has_stored_audience=_has_stored_audience(dep),
+        attach_gerrit_sidecar=attach_gerrit_sidecar,
+        attach_setup_script=attach_setup_script,
+        dry_run=dry_run,
+        stock_target=STOCK_DEPLOY_BLUEPRINT_TARGET,
+    )
 
 
-def _build_hub_trust_command(
-    tools: OttoToolPaths,
+def build_hub_trust_command(
+    blaze_cmd: str,
     roster: OttoRoster,
     agent: AgentEntry,
     *,
     dry_run: bool,
 ) -> list[str] | None:
+    """Builds the additive parent-hub team patch command when `--update-hub` is set."""
     if not agent.reports_to:
         return None
     parent = next((e for e in roster.agents if e.id == agent.reports_to), None)
@@ -236,7 +174,7 @@ def _build_hub_trust_command(
     if not target:
         return None
     cmd = [
-        tools.blaze,
+        blaze_cmd,
         "run",
         target,
         "--",
@@ -246,6 +184,19 @@ def _build_hub_trust_command(
     if dry_run:
         cmd.append("--dry_run")
     return cmd
+
+
+def _format_deploy_attachments(
+    *, verb: str, attach_gerrit: bool, attach_setup_script: bool
+) -> str:
+    parts: list[str] = []
+    if attach_gerrit:
+        parts.append("Gerrit watcher sidecar")
+    if attach_setup_script:
+        parts.append("capsule bootstrap setup_script")
+    if not parts:
+        return ""
+    return f" {verb} {' and '.join(parts)}."
 
 
 def _verify_deploy_readiness(
@@ -350,6 +301,10 @@ def step_deploy_otto_settings(
     norm_gerrit_path = setup_cfg.gerrit_sidecar_path.strip().rstrip("/")
     gerrit_already_set = bool(norm_gerrit_path and norm_gerrit_path in existing_sidecars)
     attach_gerrit = wants_gerrit and gerrit_status.exists is True and not gerrit_already_set
+    wants_setup_script = bool(
+        not options.skip_setup_script and setup_cfg.capsule_bootstrap_script
+    )
+    attach_setup_script = bool(wants_setup_script and setup_cfg.blueprint_patch_target)
 
     gerrit_note = ""
     if wants_gerrit and gerrit_status.exists is not True:
@@ -366,10 +321,11 @@ def step_deploy_otto_settings(
         agent,
         dep=dep,
         attach_gerrit_sidecar=attach_gerrit,
+        attach_setup_script=wants_setup_script,
         dry_run=options.dry_run,
     )
     hub_cmd = (
-        _build_hub_trust_command(tools, roster, agent, dry_run=options.dry_run)
+        build_hub_trust_command(tools.blaze, roster, agent, dry_run=options.dry_run)
         if options.update_hub
         else None
     )
@@ -389,9 +345,14 @@ def step_deploy_otto_settings(
     )
 
     if options.dry_run:
-        summary = f"Would apply Otto settings to {agent.ldap} (in-place, no capsule renewal)."
-        if attach_gerrit:
-            summary = f"{summary} Includes Gerrit watcher sidecar."
+        summary = (
+            f"Would apply Otto settings to {agent.ldap} (in-place, no capsule renewal)."
+            + _format_deploy_attachments(
+                verb="Includes",
+                attach_gerrit=attach_gerrit,
+                attach_setup_script=attach_setup_script,
+            )
+        )
         return (
             SetupStepResult(
                 "deploy_otto",
@@ -399,7 +360,10 @@ def step_deploy_otto_settings(
                 summary,
                 commands=commands,
                 detail=gerrit_note or None,
-                data={"attach_gerrit_sidecar": attach_gerrit},
+                data={
+                    "attach_gerrit_sidecar": attach_gerrit,
+                    "attach_setup_script": attach_setup_script,
+                },
             ),
             manual_actions,
         )
@@ -463,9 +427,14 @@ def step_deploy_otto_settings(
                 manual_actions,
             )
 
-    summary = f"Applied Otto settings to {agent.ldap} in-place (no capsule renewal)."
-    if attach_gerrit:
-        summary = f"{summary} Attached Gerrit watcher sidecar."
+    summary = (
+        f"Applied Otto settings to {agent.ldap} in-place (no capsule renewal)."
+        + _format_deploy_attachments(
+            verb="Attached",
+            attach_gerrit=attach_gerrit,
+            attach_setup_script=attach_setup_script,
+        )
+    )
     return (
         SetupStepResult(
             "deploy_otto",
@@ -473,7 +442,10 @@ def step_deploy_otto_settings(
             summary,
             commands=commands,
             detail=gerrit_note or None,
-            data={"attach_gerrit_sidecar": attach_gerrit},
+            data={
+                "attach_gerrit_sidecar": attach_gerrit,
+                "attach_setup_script": attach_setup_script,
+            },
         ),
         manual_actions,
     )

@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from enum import Enum
 import os
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from core.actor_credentials import (
     CredentialEvidence,
@@ -52,13 +52,17 @@ from core.actor_policy_resolver import (
     ERROR_CODE_GIT_POLICY_DENIED,
     ERROR_CODE_POLICY_DENIED,
     ERROR_CODE_PUSH_OPTION_DENIED,
+    REVIEW_VERDICT_GERRIT_FILENAME,
+    REVIEW_VERDICT_LOCAL_FILENAME,
     TEST_POLICY_DEFAULTS,
+    address_review_workflow_for_actor,
     coerce_state_gate_mode_value,
     compute_actor_lattice_inputs,
     compute_monotonic_override_pair,
-    evaluate_bypass_list,
+    find_blocked_gate_bypasses,
     is_env_flag_enabled,
-    raise_if_bypasses_active,
+    review_verdict_filename_for_actor,
+    validate_no_gate_bypass,
 )
 from core.actor_principal import (
     ENG_ROLE_AGENT_PREFIXES,
@@ -273,10 +277,10 @@ class ActorPolicy:
             f"{self.actor_kind.value!r} "
             f"({self.principal.classification.value}).",
             error_code=ERROR_CODE_POLICY_DENIED,
-            remediation=remediation or
-            ("Remote review/chat mutations are restricted to verified "
-             "autonomous role-agent sessions (`groupagent-*` / "
-             "`corpagent-*`)."),
+            remediation=remediation
+            or ("Remote review/chat mutations are restricted to verified "
+                "autonomous role-agent sessions (`groupagent-*` / "
+                "`corpagent-*`)."),
             details={
                 "actor_kind": self.actor_kind.value,
                 "policy_tier": self.policy_tier,
@@ -351,43 +355,6 @@ class ActorPolicy:
         )
 
 
-def find_blocked_gate_bypasses(
-        policy: ActorPolicy,
-        *,
-        env: Mapping[str, str] | None = None,
-        skip_review_swarm: bool = False,
-        cli_args: Sequence[str] = (),
-) -> tuple[str, ...]:
-    """Lists active bypass env vars/flags prohibited under `ENFORCE`."""
-    return evaluate_bypass_list(
-        policy.state_gate_mode.value,
-        env=env,
-        skip_review_swarm=skip_review_swarm,
-        cli_args=cli_args,
-    )
-
-
-def validate_no_gate_bypass(
-        policy: ActorPolicy,
-        *,
-        env: Mapping[str, str] | None = None,
-        skip_review_swarm: bool = False,
-        cli_args: Sequence[str] = (),
-) -> None:
-    """Raises `ExecutionError` if any bypass is active under `ENFORCE`."""
-    blocked = find_blocked_gate_bypasses(
-        policy,
-        env=env,
-        skip_review_swarm=skip_review_swarm,
-        cli_args=cli_args,
-    )
-    raise_if_bypasses_active(
-        policy.actor_kind.value,
-        policy.state_gate_mode.value,
-        blocked,
-    )
-
-
 def resolve_actor_policy(
     *,
     env: Mapping[str, str] | None = None,
@@ -434,6 +401,22 @@ def resolve_actor_policy(
     return policy
 
 
+def resolve_expected_review_verdict_filename(
+    actor_policy: ActorPolicy | None = None,
+) -> Literal["local_review_verdict.json", "gerrit_review_payload.json"]:
+    """Returns review verdict filename keyed on `can_mutate_remote`."""
+    p = resolve_actor_policy() if actor_policy is None else actor_policy
+    return review_verdict_filename_for_actor(p.can_mutate_remote)
+
+
+def resolve_address_review_workflow_name(
+    actor_policy: ActorPolicy | None = None,
+) -> Literal["address-review", "address-review-local"]:
+    """Returns `address-review*` workflow name keyed on `can_review_gerrit`."""
+    p = resolve_actor_policy() if actor_policy is None else actor_policy
+    return address_review_workflow_for_actor(p.can_review_gerrit)
+
+
 __all__ = [
     "ActorKind",
     "ActorPolicy",
@@ -473,7 +456,11 @@ __all__ = [
     "is_role_agent_principal",
     "normalize_principal_name",
     "probe_credentials",
+    "REVIEW_VERDICT_GERRIT_FILENAME",
+    "REVIEW_VERDICT_LOCAL_FILENAME",
     "resolve_actor_policy",
+    "resolve_address_review_workflow_name",
+    "resolve_expected_review_verdict_filename",
     "resolve_host_principal",
     "validate_no_gate_bypass",
 ]

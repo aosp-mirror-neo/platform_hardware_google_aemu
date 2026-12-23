@@ -30,6 +30,13 @@ from commands.harness.review_swarm_status import (
     GERRIT_REVIEW_PAYLOAD_FILENAME,
     write_auditing_swarm_status,
 )
+from core.actor_policy import (
+    ActorKind,
+    ActorPolicy,
+    REVIEW_VERDICT_GERRIT_FILENAME,
+    REVIEW_VERDICT_LOCAL_FILENAME,
+    resolve_expected_review_verdict_filename,
+)
 from lib.formal.stage0_tree_checks_candidates import IndexedBlockingCandidate
 from testlib.git_repo import TempGitRepo
 
@@ -114,6 +121,7 @@ class ReviewSwarmCliTest(unittest.TestCase):
             "manifest_path": str(manifest_path),
             "output_dir": str(out_dir),
         }
+        expected_verdict = resolve_expected_review_verdict_filename()
         with mock.patch.object(
             review_swarm_cli, "get_harness_base_dir", return_value=harness_base
         ):
@@ -126,15 +134,23 @@ class ReviewSwarmCliTest(unittest.TestCase):
             "PARENT",
         )
         self.assertTrue(Path(payload["report_md_path"]).is_file())
-        self.assertTrue(Path(payload["gerrit_json_path"]).is_file())
+        self.assertEqual(payload["verdict_filename"], expected_verdict)
+        self.assertTrue(Path(payload["verdict_json_path"]).is_file())
+        self.assertEqual(
+            Path(payload["verdict_json_path"]).name, expected_verdict
+        )
+        if expected_verdict == REVIEW_VERDICT_GERRIT_FILENAME:
+            self.assertEqual(
+                payload["gerrit_json_path"], payload["verdict_json_path"]
+            )
+        else:
+            self.assertNotIn("gerrit_json_path", payload)
         self.assertTrue(Path(payload["metrics_path"]).is_file())
         mirror = harness_base / "review-swarm" / "deadbeef"
         self.assertTrue(
             (mirror / review_swarm_cli.REPORT_MD_FILENAME).is_file()
         )
-        self.assertTrue(
-            (mirror / review_swarm_cli.GERRIT_PAYLOAD_FILENAME).is_file()
-        )
+        self.assertTrue((mirror / expected_verdict).is_file())
         self.assertIn("Aggregated 1 diff-bounded finding(s)", payload["summary"])
 
         same_dir_payload: dict[str, Any] = {
@@ -149,9 +165,50 @@ class ReviewSwarmCliTest(unittest.TestCase):
                 same_dir_payload, str(raw_path), {}
             )
         self.assertEqual(
-            Path(same_dir_payload["gerrit_json_path"]).resolve(),
-            (mirror / GERRIT_REVIEW_PAYLOAD_FILENAME).resolve(),
+            Path(same_dir_payload["verdict_json_path"]).resolve(),
+            (mirror / expected_verdict).resolve(),
         )
+
+        # Explicit ActorPolicy routes to the matching verdict filename only.
+        for kind, exp_file, forbid_file in (
+            (
+                ActorKind.HUMAN,
+                REVIEW_VERDICT_LOCAL_FILENAME,
+                REVIEW_VERDICT_GERRIT_FILENAME,
+            ),
+            (
+                ActorKind.AUTONOMOUS_AGENT,
+                REVIEW_VERDICT_GERRIT_FILENAME,
+                REVIEW_VERDICT_LOCAL_FILENAME,
+            ),
+        ):
+            pol_out = self.root / f"out_{kind.value}"
+            pol_base = self.root / f"base_{kind.value}"
+            pol_payload: dict[str, Any] = {
+                "target_id": "deadbeef",
+                "manifest_path": str(manifest_path),
+                "output_dir": str(pol_out),
+            }
+            policy = ActorPolicy.for_testing(actor_kind=kind)
+            with mock.patch.object(
+                review_swarm_cli, "get_harness_base_dir", return_value=pol_base
+            ):
+                review_swarm_cli.attach_cli_aggregation(
+                    pol_payload, str(raw_path), {}, actor_policy=policy
+                )
+            self.assertEqual(pol_payload["verdict_filename"], exp_file)
+            self.assertTrue((pol_out / exp_file).is_file())
+            self.assertFalse((pol_out / forbid_file).exists())
+            pol_mirror = pol_base / "review-swarm" / "deadbeef"
+            self.assertTrue((pol_mirror / exp_file).is_file())
+            self.assertFalse((pol_mirror / forbid_file).exists())
+            if kind == ActorKind.AUTONOMOUS_AGENT:
+                self.assertEqual(
+                    pol_payload["gerrit_json_path"],
+                    pol_payload["verdict_json_path"],
+                )
+            else:
+                self.assertNotIn("gerrit_json_path", pol_payload)
 
         no_out: dict[str, Any] = {
             "target_type": "git_commit",
@@ -311,7 +368,33 @@ class ReviewSwarmCliTest(unittest.TestCase):
             self.assertTrue(md_path.is_file())
             self.assertTrue(gj_path.is_file())
             self.assertTrue(met_path.is_file())
-            self.assertEqual(gj_path.name, GERRIT_REVIEW_PAYLOAD_FILENAME)
+            self.assertEqual(
+                gj_path.name, resolve_expected_review_verdict_filename()
+            )
+            auto_dir = self.root / "wave_out_auto"
+            auto_status = write_auditing_swarm_status(auto_dir, manifest, [])
+            _, auto_verdict, _, _ = review_swarm_cli.finalize_swarm_wave(
+                auto_dir, cache_root, manifest, auto_status,
+                stage0, raw, norm, agg, s2_counts, 0.5,
+                actor_policy=ActorPolicy.for_testing(
+                    actor_kind=ActorKind.AUTONOMOUS_AGENT
+                ),
+            )
+            self.assertEqual(auto_verdict.name, GERRIT_REVIEW_PAYLOAD_FILENAME)
+            self.assertFalse(
+                (auto_dir / REVIEW_VERDICT_LOCAL_FILENAME).exists()
+            )
+            human_dir = self.root / "wave_out_human"
+            human_status = write_auditing_swarm_status(human_dir, manifest, [])
+            _, human_verdict, _, _ = review_swarm_cli.finalize_swarm_wave(
+                human_dir, cache_root, manifest, human_status,
+                stage0, raw, norm, agg, s2_counts, 0.5,
+                verdict_filename=REVIEW_VERDICT_LOCAL_FILENAME,
+            )
+            self.assertEqual(human_verdict.name, REVIEW_VERDICT_LOCAL_FILENAME)
+            self.assertFalse(
+                (human_dir / GERRIT_REVIEW_PAYLOAD_FILENAME).exists()
+            )
             self.assertIn(
                 "Swarm Telemetry & Agent Timing",
                 md_path.read_text(encoding="utf-8"),

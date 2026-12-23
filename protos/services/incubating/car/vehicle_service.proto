@@ -29,7 +29,8 @@ service VehicleService {
     //
     // Returns the following gRPC error codes:
     // - `OK` (code 0): Upon successfully setting the property.
-    // - `INVALID_ARGUMENT` (code 3): If the property ID is invalid or the data type mismatch.
+    // - `INVALID_ARGUMENT` (code 3): If the property value exceeds the guest pipe frame limit
+    //   or is otherwise invalid.
     // - `INTERNAL` (code 13): If there is an internal error communicating with the Vehicle HAL.
     rpc setVehicleProperty(VehiclePropValue) returns (google.protobuf.Empty) {}
 
@@ -51,6 +52,66 @@ service VehicleService {
     // Returns the following gRPC error codes:
     // - `OK` (code 0): Upon successfully establishing the stream.
     rpc streamVehicleEvents(google.protobuf.Empty) returns (stream VehicleEvent) {}
+
+    // Lists vehicle property configurations (`VehiclePropConfig`) reported by the guest
+    // Vehicle HAL (populated via `GET_CONFIG_ALL_CMD`).
+    //
+    // Clients can inspect `access`, `change_mode`, `value_type`, sample rates, config arrays,
+    // and per-area min/max bounds (`area_configs`) without filesystem access. Results are
+    // sorted deterministically by `prop`.
+    rpc listVehiclePropertyConfigs(ListVehiclePropertyConfigsRequest)
+            returns (ListVehiclePropertyConfigsResponse) {}
+
+    // Retrieves cached vehicle property values reported by the guest Vehicle HAL in bulk
+    // (populated via `GET_PROPERTY_ALL_CMD` and updated by live notifications and host writes).
+    //
+    // Results are sorted deterministically by `(prop, area_id)`.
+    //
+    // Note for `@android/web` (`ts-proto`) clients: `VehiclePropValue.timestamp` and
+    // `int64_values` preserve full 64-bit wire values for native gRPC callers, whereas default
+    // `ts-proto` number bindings decode `int64` via `longToNumber()` and throw if any returned
+    // property carries a value outside the JavaScript safe-integer range
+    // `[-(2^53 - 1), +(2^53 - 1)]` (for example, epoch-nanosecond properties such as
+    // `CLUSTER_HEARTBEAT` or vendor `INT64`/`INT64_VEC` properties). Web clients using default
+    // number bindings should pass `prop_ids` to exclude properties with out-of-range 64-bit
+    // values, or regenerate bindings with `forceLong`.
+    rpc getAllVehicleProperties(GetAllVehiclePropertiesRequest)
+            returns (GetAllVehiclePropertiesResponse) {}
+
+    // Retrieves static host-side VHAL metadata parsed from `*types-meta.json` files located
+    // in the system image and AVD directories (both standard AOSP AIDL metadata and custom
+    // OEM/vendor extension files).
+    //
+    // Includes human-readable property names, documentation descriptions, enum table
+    // references (`data_enums`), and named enum lookup tables so pure-gRPC clients work
+    // without local filesystem access.
+    rpc getVehiclePropertyMetadata(GetVehiclePropertyMetadataRequest)
+            returns (GetVehiclePropertyMetadataResponse) {}
+
+    // Sets a batch of vehicle property values in order via a single unary RPC.
+    //
+    // Designed for replaying multi-property records (e.g. Sensor Replay) over both native
+    // gRPC and gRPC-Web transports where client-streaming RPCs are unsupported. Each value is
+    // validated before any update is dispatched and sent individually over the guest VHAL
+    // transport.
+    //
+    // Returns the following gRPC error codes:
+    // - `OK` (code 0): All updates were accepted and dispatched.
+    // - `INVALID_ARGUMENT` (code 3): One or more property updates exceed the guest pipe frame
+    //   limit; no updates in the batch are dispatched on validation failure.
+    rpc setVehicleProperties(SetVehiclePropertiesRequest)
+            returns (SetVehiclePropertiesResponse) {}
+
+    // Streams typed vehicle property updates from the client to the Vehicle HAL.
+    //
+    // Designed for high-throughput replay over native gRPC (e.g. Sensor Replay).
+    //
+    // Returns the following gRPC error codes:
+    // - `OK` (code 0): Stream completed cleanly and all updates were dispatched.
+    // - `INVALID_ARGUMENT` (code 3): A received property update exceeds the guest pipe frame
+    //   limit (stream terminates immediately).
+    rpc streamVehicleProperties(stream VehiclePropValue)
+            returns (SetVehiclePropertiesResponse) {}
 }
 
 // Uniquely identifies a specific vehicle property instance (combination of property ID and area ID).
@@ -67,12 +128,199 @@ message GetVehiclePropertyRequest {
     VehiclePropertyAddress address = 1;
 }
 
+// Request message for listing guest Vehicle HAL property configurations.
+message ListVehiclePropertyConfigsRequest {
+    // Optional filter of property IDs to return. If empty, all known configs are returned.
+    repeated int32 prop_ids = 1;
+}
+
+// Response message containing guest Vehicle HAL property configurations.
+message ListVehiclePropertyConfigsResponse {
+    // Supported property configurations sorted by `prop`.
+    repeated VehiclePropConfig configs = 1;
+}
+
+// Request message for bulk-reading cached vehicle property values.
+message GetAllVehiclePropertiesRequest {
+    // Optional filter of property IDs to return. If empty, all cached property values are returned.
+    repeated int32 prop_ids = 1;
+}
+
+// Response message containing cached vehicle property values.
+message GetAllVehiclePropertiesResponse {
+    // Cached property values sorted by `(prop, area_id)`.
+    repeated VehiclePropValue values = 1;
+}
+
+// Request message for retrieving host-side `*types-meta.json` VHAL metadata.
+message GetVehiclePropertyMetadataRequest {
+    // Optional filter of property IDs. If empty, all loaded property metadata entries and all
+    // enum lookup tables are returned. If non-empty, returns matching properties and the enum
+    // lookup tables referenced by their `data_enums`.
+    repeated int32 prop_ids = 1;
+}
+
+// Response message containing parsed host `*types-meta.json` metadata.
+message GetVehiclePropertyMetadataResponse {
+    // Human-readable property metadata entries sorted by `prop`.
+    repeated VehiclePropertyMetadata properties = 1;
+    // Named enum lookup tables referenced by `VehiclePropertyMetadata.data_enums`, sorted by
+    // `name`.
+    repeated VehicleEnumMetadata enums = 2;
+    // Basenames of the `*types-meta.json` files successfully loaded, in merge order (later
+    // files override earlier files on duplicate property IDs or enum names).
+    repeated string source_files = 3;
+}
+
+// Request message to write multiple vehicle property values in order.
+message SetVehiclePropertiesRequest {
+    // Ordered list of vehicle property updates to apply.
+    repeated VehiclePropValue values = 1;
+}
+
+// Response message reporting the result of a batch or client-streaming property write.
+message SetVehiclePropertiesResponse {
+    // Number of vehicle property updates accepted and dispatched to the guest Vehicle HAL.
+    int32 applied_count = 1;
+}
+
 // Event notification representing a change in a vehicle property value.
 message VehicleEvent {
     oneof event {
         // The updated vehicle property value containing the new state.
         VehiclePropValue property_change_event = 1;
     }
+}
+
+// Per-area range configuration for a vehicle property.
+//
+// `optional` wire presence represents configured min/max bounds. Because the guest
+// AIDL/HIDL `VehicleEmulator::populateProtoVehicleConfig` emits `(0, 0)` when a
+// scalar property is unbounded, the host omits a bound pair when both `min` and
+// `max` are `0` (while keeping explicit single-zero ranges such as `[0, 100]` or
+// `[-10, 0]`).
+//
+// For `min_int64_value` and `max_int64_value`, sentinel bounds outside the
+// JavaScript safe-integer range `[-(2^53 - 1), +(2^53 - 1)]` (for example
+// `INT64_MIN`/`INT64_MAX`) are omitted by the host so `ts-proto` (`@android/web`)
+// can safely decode messages without throwing in `longToNumber()`.
+message VehicleAreaConfig {
+    // Area ID bitmask (0 for global properties).
+    int32 area_id = 1;
+    // Optional minimum int32 value bound for this area.
+    optional int32 min_int32_value = 2;
+    // Optional maximum int32 value bound for this area.
+    optional int32 max_int32_value = 3;
+    // Optional minimum int64 value bound within JS safe-integer range `[-(2^53-1), +(2^53-1)]`.
+    optional int64 min_int64_value = 4;
+    // Optional maximum int64 value bound within JS safe-integer range `[-(2^53-1), +(2^53-1)]`.
+    optional int64 max_int64_value = 5;
+    // Optional minimum float value bound for this area.
+    optional float min_float_value = 6;
+    // Optional maximum float value bound for this area.
+    optional float max_float_value = 7;
+}
+
+// Configuration and schema for a vehicle property reported by the guest Vehicle HAL.
+message VehiclePropConfig {
+    // Read/write access mode matching Android `VehiclePropertyAccess` constants.
+    enum Access {
+        ACCESS_NONE = 0;
+        ACCESS_READ = 1;
+        ACCESS_WRITE = 2;
+        ACCESS_READ_WRITE = 3;
+    }
+
+    // Change notification mode matching Android `VehiclePropertyChangeMode` constants.
+    enum ChangeMode {
+        CHANGE_MODE_STATIC = 0;
+        CHANGE_MODE_ON_CHANGE = 1;
+        CHANGE_MODE_CONTINUOUS = 2;
+    }
+
+    // Underlying property value type matching Android `VehiclePropertyType` constants.
+    enum ValueType {
+        VALUE_TYPE_UNSPECIFIED = 0;
+        VALUE_TYPE_STRING = 0x00100000;
+        VALUE_TYPE_BOOLEAN = 0x00200000;
+        VALUE_TYPE_INT32 = 0x00400000;
+        VALUE_TYPE_INT32_VEC = 0x00410000;
+        VALUE_TYPE_INT64 = 0x00500000;
+        VALUE_TYPE_INT64_VEC = 0x00510000;
+        VALUE_TYPE_FLOAT = 0x00600000;
+        VALUE_TYPE_FLOAT_VEC = 0x00610000;
+        VALUE_TYPE_BYTES = 0x00700000;
+        VALUE_TYPE_MIXED = 0x00E00000;
+    }
+
+    // The vehicle property ID.
+    int32 prop = 1;
+    // Read/write access mode.
+    Access access = 2;
+    // Change notification mode (static, on-change, continuous).
+    ChangeMode change_mode = 3;
+    // Property value type (from guest config or derived from `prop` ID type nibble).
+    ValueType value_type = 4;
+    // Legacy supported areas bitmask from older guest VHAL messages, when populated.
+    int32 supported_areas = 5;
+    // Per-area configuration entries including optional min/max value bounds.
+    repeated VehicleAreaConfig area_configs = 6;
+    // Optional property configuration flags from the guest VHAL.
+    int32 config_flags = 7;
+    // Property-specific integer configuration array.
+    repeated int32 config_array = 8;
+    // Property-specific configuration string.
+    string config_string = 9;
+    // Minimum sampling rate in Hz (for continuous properties).
+    float min_sample_rate = 10;
+    // Maximum sampling rate in Hz (for continuous properties).
+    float max_sample_rate = 11;
+}
+
+// Human-readable metadata for a single vehicle property parsed from host `*types-meta.json`.
+message VehiclePropertyMetadata {
+    // Vehicle property ID (`value` field inside the `VehicleProperty` enum entry).
+    int32 prop = 1;
+    // Human-readable name or symbolic identifier (`name` field).
+    string name = 2;
+    // Detailed documentation string (`description` field, when present).
+    string description = 3;
+    // Names of enum lookup tables applicable to this property's value
+    // (merged from `data_enums` array and legacy singular `data_enum`).
+    repeated string data_enums = 4;
+    // Optional unit hint string (`unit` field in legacy API 33-34 metadata).
+    string unit = 5;
+    // Optional access hint string (`access` field in legacy metadata).
+    string access = 6;
+    // Optional change mode hint string (`change_mode` field in legacy metadata).
+    string change_mode = 7;
+    // Optional config flags hint string (`config_flags` field in legacy metadata).
+    string config_flags = 8;
+}
+
+// A single named constant in a VHAL enum lookup table from `*types-meta.json`.
+message VehicleEnumEntry {
+    // Constant name (e.g. `GEAR_DRIVE`, `FUEL_TYPE_ELECTRIC`).
+    string name = 1;
+    // Numeric constant value. Stored as `int64` to losslessly represent both negative
+    // signed int32 values (e.g. `ErrorState`: -1..-6) and unsigned 32-bit bitmasks
+    // (e.g. `0xF0000000` = 4026531840).
+    //
+    // Values are constrained by the host metadata loader to the JavaScript safe-integer
+    // range `[-(2^53 - 1), +(2^53 - 1)]` so `@android/web` (`ts-proto`) clients can safely
+    // decode responses via `longToNumber()`; vendor metadata constants outside this range
+    // are skipped.
+    int64 value = 2;
+}
+
+// Named enum lookup table parsed from `*types-meta.json` (e.g. `VehicleGear`, `FuelType`).
+message VehicleEnumMetadata {
+    // Enum name referenced by `VehiclePropertyMetadata.data_enums`.
+    string name = 1;
+    // Optional package name from the metadata entry (e.g. `android.hardware.automotive.vehicle`).
+    string package_name = 2;
+    // Ordered list of enum entries defined in the metadata file.
+    repeated VehicleEnumEntry values = 3;
 }
 
 // Represents the value of a vehicle property in the Vehicle HAL.
@@ -95,6 +343,8 @@ message VehiclePropValue {
     }
 
     // Timestamp in nanoseconds since boot.
+    // Preserves full 64-bit wire values; default `@android/web` (`ts-proto`) number bindings
+    // throw in `longToNumber()` if a value falls outside `[-(2^53 - 1), +(2^53 - 1)]`.
     int64 timestamp = 1;
     // The area ID associated with this property value (e.g. seat, zone).
     int32 area_id = 2;
@@ -107,6 +357,8 @@ message VehiclePropValue {
     // List of float values.
     repeated float float_values = 6;
     // List of 64-bit integer values.
+    // Preserves full 64-bit wire values; default `@android/web` (`ts-proto`) number bindings
+    // throw in `longToNumber()` if any entry falls outside `[-(2^53 - 1), +(2^53 - 1)]`.
     repeated int64 int64_values = 7;
     // Raw byte values.
     bytes byte_values = 8;

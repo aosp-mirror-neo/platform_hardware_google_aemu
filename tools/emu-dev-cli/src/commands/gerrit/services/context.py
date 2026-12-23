@@ -23,6 +23,7 @@ import threading
 from typing import Any
 
 from commands.gerrit.sidecar_updater import GerritSidecarUpdater
+from core.actor_policy import ActorPolicy
 from lib.gerrit_api import DEFAULT_GERRIT_HOST, GerritClient
 
 DEFAULT_SHARED_GERRIT_RW_DIR = Path(
@@ -86,6 +87,7 @@ CONTEXT_SHARED_ATTRS: frozenset[str] = frozenset({
     "auth_email",
     "default_viewer",
     "default_query",
+    "actor_policy",
 })
 
 
@@ -100,9 +102,13 @@ class GerritWorkspaceContext:
         auth_email: str = "",
         client: GerritClient | None = None,
         sidecar_updater: GerritSidecarUpdater | None = None,
+        actor_policy: ActorPolicy | None = None,
     ) -> None:
         self.host = host.rstrip("/")
-        self.client = client or GerritClient(host=self.host)
+        self.actor_policy = actor_policy
+        self.client = client or GerritClient(
+            host=self.host, actor_policy=actor_policy
+        )
         self.sidecar_updater = sidecar_updater or GerritSidecarUpdater()
         self._session_lock = threading.Lock()
         self._session_approved_cls: set[int] = set()

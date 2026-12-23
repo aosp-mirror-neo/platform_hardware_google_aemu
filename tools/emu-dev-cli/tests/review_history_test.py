@@ -584,6 +584,7 @@ class ReviewHistoryAndMetricsTest(unittest.TestCase):
             self.assertEqual(r2["risk_tier"], "lite")
             self.assertEqual(r2["specialist_count"], EXPECTED_INCREMENTAL_SPECIALISTS)
             self.assertFalse((out_r2 / "gerrit_review_payload.json").exists())
+            self.assertFalse((out_r2 / "local_review_verdict.json").exists())
 
         shifted_diff = (
             "diff --git a/partial.cc b/partial.cc\n"

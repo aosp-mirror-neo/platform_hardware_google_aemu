@@ -214,7 +214,12 @@ class EmulatorState:
         self.gps_speed_mps: float = 0.0
         self.gps_bearing_deg: float = 0.0
         self.gps_accuracy_m: float = 3.0
+        self.gps_vertical_accuracy_m: float | None = None
+        self.gps_speed_accuracy_mps: float | None = None
+        self.gps_bearing_accuracy_deg: float | None = None
+        self.gps_fix_timestamp_ms: int | None = None
         self.gps_satellites: int = 8
+        self.gps_signal_enabled: bool = True
         self.gps_time_us: int = int(time.time() * 1_000_000)
 
         # Clipboard State
@@ -852,11 +857,20 @@ class EmulatorState:
         speed_mps: float | None = None,
         bearing_deg: float | None = None,
         accuracy_m: float | None = None,
+        vertical_accuracy_m: float | None = None,
+        speed_accuracy_mps: float | None = None,
+        bearing_accuracy_deg: float | None = None,
+        fix_timestamp_ms: int | None = None,
+        clear_fix_timestamp: bool = False,
         satellites: int | None = None,
+        passive_update: bool | None = None,
+        signal_enabled: bool | None = None,
         time_us: int | None = None,
     ) -> None:
-        """Updates WGS84 location fix and notifies `StreamLocationState` subscribers."""
+        """Updates WGS84 location fix and notifies location stream subscribers."""
         with self._lock:
+            if passive_update is not None:
+                self.gps_passive_update = bool(passive_update)
             if latitude is not None:
                 self.gps_latitude = float(latitude)
             if longitude is not None:
@@ -869,8 +883,20 @@ class EmulatorState:
                 self.gps_bearing_deg = float(bearing_deg)
             if accuracy_m is not None:
                 self.gps_accuracy_m = float(accuracy_m)
+            if vertical_accuracy_m is not None:
+                self.gps_vertical_accuracy_m = float(vertical_accuracy_m)
+            if speed_accuracy_mps is not None:
+                self.gps_speed_accuracy_mps = float(speed_accuracy_mps)
+            if bearing_accuracy_deg is not None:
+                self.gps_bearing_accuracy_deg = float(bearing_accuracy_deg)
+            if fix_timestamp_ms is not None:
+                self.gps_fix_timestamp_ms = int(fix_timestamp_ms)
+            elif clear_fix_timestamp:
+                self.gps_fix_timestamp_ms = None
             if satellites is not None:
                 self.gps_satellites = int(satellites)
+            if signal_enabled is not None:
+                self.gps_signal_enabled = bool(signal_enabled)
             self.gps_time_us = (
                 time_us if time_us is not None else int(time.time() * 1_000_000)
             )
@@ -1097,6 +1123,10 @@ class EmulatorState:
         self.gps_latitude = snap["gps_latitude"]
         self.gps_longitude = snap["gps_longitude"]
         self.gps_altitude = snap["gps_altitude"]
+        self.gps_vertical_accuracy_m = None
+        self.gps_speed_accuracy_mps = None
+        self.gps_bearing_accuracy_deg = None
+        self.gps_fix_timestamp_ms = None
         self.clipboard_text = snap["clipboard_text"]
         self.frame_seq += 1
 

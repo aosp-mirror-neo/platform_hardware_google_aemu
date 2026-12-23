@@ -15,20 +15,25 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 import re
 from typing import Any
 
-from core.actor_policy import ActorPolicy
+from core.actor_policy import ActorPolicy, StateGateMode
 from core.errors import UsageError
 from core.git import GitService, ProdGitService
 from core.process import ProcessRunner
+from core.repo_policy_guard import resolve_repo_actor_policy
+from lib.gerrit_policy import enforce_upload_policy
 
 
 def upload_cl(
     repo_path: Path | str,
     presubmit: bool = True,
     *,
+    notify: str = "OWNER",
+    extra_options: Sequence[str] = (),
     git_service: GitService | None = None,
     process_runner: ProcessRunner | None = None,
     actor_policy: ActorPolicy | None = None,
@@ -43,8 +48,8 @@ def upload_cl(
     `no_verify=True` to append `--no-verify` upfront.
 
     Automatically retries once on missing-upstream errors (`git branch
-    --set-upstream-to ...`) and once with `--no-verify` when prompted by repo
-    hooks (skipped if the invocation timed out).
+    --set-upstream-to ...`) and, when `state_gate_mode` is not `ENFORCE`, once
+    with `--no-verify` when prompted by repo hooks (skipped on timeout).
 
     Raises `UsageError` for blank `repo_path`, `EmuCliError` on `ActorPolicy` /
     `pre_push_hook` / safety-guard violations, and `RuntimeError` if upload fails
@@ -56,22 +61,37 @@ def upload_cl(
             remediation=(
                 "Pass a valid repository directory path (e.g. Path('.'))."),
         )
+    raw_bound = (
+        getattr(git_service, "actor_policy", None)
+        if git_service is not None
+        else None
+    )
+    bound_policy = raw_bound if isinstance(raw_bound, ActorPolicy) else None
+    effective_actor_policy = resolve_repo_actor_policy(bound_policy, actor_policy)
+    policy, eff_notify, cleaned_extra = enforce_upload_policy(
+        presubmit=presubmit,
+        notify=notify,
+        extra_options=extra_options,
+        actor_policy=effective_actor_policy,
+    )
     target_repo = Path(repo_path)
     git = git_service or ProdGitService(
-        process_runner, default_cwd=target_repo, actor_policy=actor_policy)
+        process_runner, default_cwd=target_repo, actor_policy=policy)
     git.set_config("push.negotiate", "false", cwd=target_repo, check=False)
     repo_args = ["upload", "."]
     if branch_current_only:
         repo_args.append("--cbr")
-    repo_args.extend(["-y", "-o", "nokeycheck", "-o", "notify=OWNER"])
+    repo_args.extend(["-y", "-o", "nokeycheck", "-o", f"notify={eff_notify}"])
     if presubmit:
         repo_args.extend(["--label", "Presubmit-Ready+1"])
+    for opt in cleaned_extra:
+        repo_args.extend(["-o", opt])
     if no_verify:
         repo_args.append("--no-verify")
 
     res = git.run_repo_upload(target_repo,
                               repo_args,
-                              actor_policy=actor_policy,
+                              actor_policy=policy,
                               check=False)
     combined = (res.stdout or "") + "\n" + (res.stderr or "")
     if res.returncode != 0 and not res.timed_out:
@@ -86,30 +106,41 @@ def upload_cl(
             )
             res = git.run_repo_upload(target_repo,
                                       repo_args,
-                                      actor_policy=actor_policy,
+                                      actor_policy=policy,
                                       check=False)
             combined = (res.stdout or "") + "\n" + (res.stderr or "")
 
-    if (res.returncode != 0 and not res.timed_out and
+    saw_no_verify_prompt = False
+    if (not res.ok and not res.timed_out and
             "--no-verify" in combined and "--no-verify" not in repo_args):
-        res = git.run_repo_upload(
-            target_repo,
-            [*repo_args, "--no-verify"],
-            actor_policy=actor_policy,
-            check=False,
-        )
-        combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        if policy.state_gate_mode != StateGateMode.ENFORCE:
+            res = git.run_repo_upload(
+                target_repo,
+                [*repo_args, "--no-verify"],
+                actor_policy=policy,
+                check=False,
+            )
+            combined = (res.stdout or "") + "\n" + (res.stderr or "")
+        else:
+            saw_no_verify_prompt = True
 
     if not res.ok:
         detail = combined.strip()
         if res.timed_out:
             raise RuntimeError(f"repo upload timed out in '{target_repo}' "
                                f"(exit {res.returncode}):\n{detail}")
+        hint = (
+            "\nNote: StateGateMode.ENFORCE suppressed '--no-verify' retry; "
+            "resolve the pre-upload hook findings before retrying."
+            if saw_no_verify_prompt
+            else ""
+        )
         raise RuntimeError(f"repo upload failed in '{target_repo}' "
-                           f"(exit {res.returncode}):\n{detail}")
+                           f"(exit {res.returncode}):\n{detail}{hint}")
     return {
         "status": "success",
         "repo_path": str(target_repo),
         "presubmit": presubmit,
+        "notify": eff_notify,
         "output": combined.strip(),
     }

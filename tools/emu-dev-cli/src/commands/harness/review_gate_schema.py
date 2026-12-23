@@ -85,7 +85,11 @@ REFUTATION_VERIFIER_HEADER: Final[str] = (
     "4. **`drop`**: Choose this ONLY when you can prove from the Enclosing "
     "File Context or Diff that the finding is factually false (e.g., the "
     "lock/check/include it claims is missing is explicitly present in the "
-    "file, or it contradicts the code on that line).\n\n")
+    "file, or it contradicts the code on that line). Do NOT `drop` a "
+    "cross-file QEMU parity, runstate/lifecycle, or snapshot-compatibility "
+    "finding citing concrete symbols/files merely because the referenced "
+    "baseline QEMU type or sibling file sits outside the Enclosing File "
+    "Context.\n\n")
 
 
 def _obj_schema(props: dict[str, Any], required: list[str]) -> dict[str, Any]:

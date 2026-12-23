@@ -34,7 +34,6 @@ from lib.gerrit_api import (  # noqa: E402
     parse_cl_identifier,
     render_comments_markdown,
     resolve_project_repo_path,
-    upload_cl,
 )
 
 
@@ -47,6 +46,8 @@ def prepare_batch(
     workspace_root: Path | str = ".",
     checkout: bool = True,
     host: str = DEFAULT_GERRIT_HOST,
+    *,
+    local_only: bool = False,
 ) -> int:
     """Queries Gerrit, prepares the review queue JSON and Markdown dossier, and optionally checks out the CL."""
     client = GerritClient(host=host)
@@ -68,14 +69,7 @@ def prepare_batch(
     primary_repo_str = str(Path(workspace_root).resolve())
 
     for idx, ident in enumerate(target_identifiers):
-        try:
-            change = client.get_change_detail(ident)
-        except Exception as exc:
-            if "404" in str(exc) or "Not Found" in str(exc):
-                upload_cl(Path(workspace_root).resolve(), presubmit=True)
-                change = client.get_change_detail(ident)
-            else:
-                raise
+        change = client.get_change_detail(ident)
         cl_num = int(change.get("_number", 0) or (ident if ident.isdigit() else 0))
         project = str(change.get("project", ""))
         repo_path = resolve_project_repo_path(
@@ -128,8 +122,8 @@ def prepare_batch(
                 threads,
                 repo_path=repo_path,
                 queue_file=queue_file,
-            )
-        )
+                local_only=local_only,
+            ))
 
     queue_payload = {
         "mode": "all_open" if all_open else "single",
@@ -178,10 +172,20 @@ def main() -> int:
     parser.add_argument(
         "--checkout", default="true", help="Whether to fetch/checkout target CL"
     )
+    parser.add_argument(
+        "--local-only",
+        nargs="?",
+        const="true",
+        default="false",
+        help=
+        "Suppress --stage-only reply instructions in rendered Markdown dossier",
+    )
     args = parser.parse_args()
 
     all_open_flag = str(args.all_open).strip().lower() in ("1", "true", "yes")
     checkout_flag = str(args.checkout).strip().lower() not in ("0", "false", "no")
+    local_only_flag = str(args.local_only).strip().lower() in ("1", "true",
+                                                               "yes")
 
     try:
         return prepare_batch(
@@ -192,6 +196,7 @@ def main() -> int:
             repo_out_file=args.repo_out_file,
             workspace_root=args.workspace_root,
             checkout=checkout_flag,
+            local_only=local_only_flag,
         )
     except Exception as exc:
         print(f"Error preparing review batch: {exc}", file=sys.stderr)

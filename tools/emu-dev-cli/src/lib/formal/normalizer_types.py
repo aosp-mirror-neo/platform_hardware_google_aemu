@@ -100,7 +100,7 @@ class NormalizationFallbackRecord:
     remediation: str
     origin_line: int | None = None
     candidate_line: int | None = None
-    context: Mapping[str, str] = EMPTY_STR_MAP
+    context: Mapping[str, str] = field(default_factory=lambda: EMPTY_STR_MAP)
 
     def __post_init__(self) -> None:
         if not isinstance(self.reason, NormalizationFallbackReason):

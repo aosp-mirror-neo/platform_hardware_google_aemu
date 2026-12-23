@@ -101,6 +101,7 @@ def _options_from_args(args: argparse.Namespace) -> SetupOptions:
         skip_gcs=bool(getattr(args, "skip_gcs", False)),
         skip_deploy=bool(getattr(args, "skip_deploy", False)),
         skip_gerrit_watcher=bool(getattr(args, "skip_gerrit_watcher", False)),
+        skip_setup_script=bool(getattr(args, "skip_setup_script", False)),
         update_hub=bool(getattr(args, "update_hub", False)),
         clone_memory=bool(getattr(args, "clone_memory", False)),
         clone_memory_from=getattr(args, "clone_memory_from", None),
@@ -227,6 +228,11 @@ class OttoSetupCommand(Command):
             "--skip-gerrit-watcher",
             action="store_true",
             help="Do not attach the roster-configured Gerrit watcher sidecar.",
+        )
+        parser.add_argument(
+            "--skip-setup-script",
+            action="store_true",
+            help="Do not attach the roster-configured capsule bootstrap setup_script.",
         )
         parser.add_argument(
             "--update-hub",

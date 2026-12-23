@@ -47,6 +47,7 @@ from commands.gerrit.stack.sync import (
     _ensure_change_id_footer,
     render_stack_sync_report,
 )
+from core.actor_policy import ActorKind, ActorPolicy
 from core.context import ExecutionContext
 from core.dispatcher import CliDispatcher, OutputRenderer
 from core.errors import ExecutionError, UsageError
@@ -568,6 +569,99 @@ class StackSyncCliTest(unittest.TestCase):
         self.assertEqual(payload["action"], "gerrit stack sync")
         self.assertTrue(payload["dry_run"])
         self.assertEqual(payload["stacks"][0]["changes"][0]["number"], 860)
+
+    def test_cli_dispatch_json_sync_executes_push_with_notify_owner(self) -> None:
+        c861 = _sync_change(861, parent_commit="base_sha", files=[UNICODE_PATH])
+
+        for kind in (ActorKind.HUMAN, ActorKind.AMBIGUOUS, ActorKind.AUTONOMOUS_AGENT):
+            with self.subTest(actor_kind=kind.value):
+                git = FakeGitService(current_branch_name="feat-sync")
+                git.config_values["user.email"] = "jansene@google.com"
+                git.seed_commit("base_sha", "chore: Base\n")
+                git.seed_commit(
+                    "sha_860_ps1",
+                    f"feat: Merged parent\n\nChange-Id: {change_id(860)}\n",
+                    parents=("base_sha",),
+                )
+                git.seed_commit(
+                    "merge_sha",
+                    "Merge parent\n",
+                    parents=("sha_860_ps1",),
+                    changed_files=("src/upstream.py",),
+                )
+                git.refs["aosp/studio-main"] = "merge_sha"
+                git.seed_commit(
+                    "sha_861_ps1",
+                    f"feat: CLI sync\n\nChange-Id: {change_id(861)}\n",
+                    parents=("sha_860_ps1",),
+                )
+                c861_copy = dict(c861)
+                c861_copy["revisions"] = {
+                    "sha_861_ps1": {
+                        "_number": 1,
+                        "commit": {"parents": [{"commit": "sha_860_ps1"}]},
+                        "files": {UNICODE_PATH: {}},
+                    }
+                }
+                c861_copy["current_revision"] = "sha_861_ps1"
+                c861_copy["owner"] = {"email": "jansene@google.com"}
+
+                def rest_handler(
+                    call: FakeProcessCall, change_obj: dict[str, Any] = c861_copy
+                ) -> ProcessResult:
+                    url = call.args[-1]
+                    if "/related" in url:
+                        body: Any = {
+                            "changes": [
+                                related_entry(861, parent_commit="sha_860_ps1"),
+                                related_entry(860, status="MERGED"),
+                            ]
+                        }
+                    elif "/mergeable" in url:
+                        body = {"mergeable": True}
+                    else:
+                        body = [change_obj]
+                    return ProcessResult(
+                        args=call.args,
+                        returncode=0,
+                        stdout=")]}'\n" + json.dumps(body),
+                    )
+
+                ctx = ExecutionContext.for_testing(
+                    "/tmp/emu-sync-cli",
+                    json_mode=True,
+                    actor_policy=ActorPolicy.for_testing(actor_kind=kind),
+                    services={"git_service": git},
+                )
+                gob_curl = shutil.which("gob-curl") or "/usr/bin/gob-curl"
+                ctx.fake_process_runner.register_prefix(
+                    [gob_curl, "-s", "-f", "-S", "--compressed", "-X", "GET"],
+                    rest_handler,
+                )
+                parser = argparse.ArgumentParser(prog="emu-dev-cli")
+                parser.add_argument("--json", action="store_true")
+                register_parser(parser.add_subparsers(dest="subcommand"))
+                args = parser.parse_args(
+                    ["gerrit", "stack", "sync", "861", "--no-fetch", "--presubmit", "--json"]
+                )
+                stdout = StringIO()
+                exit_code = CliDispatcher(
+                    renderer=OutputRenderer(stdout=stdout, stderr=stdout)
+                ).dispatch(args, ctx=ctx)
+
+                self.assertEqual(exit_code, 0, stdout.getvalue())
+                payload = json.loads(stdout.getvalue())
+                self.assertEqual(payload["action"], "gerrit stack sync")
+                self.assertFalse(payload["dry_run"])
+                changes_by_num = {
+                    c["number"]: c for c in payload["stacks"][0]["changes"]
+                }
+                self.assertEqual(changes_by_num[860]["action"], SYNC_ACTION_MERGED)
+                self.assertEqual(changes_by_num[861]["action"], SYNC_ACTION_REBASED)
+                self.assertEqual(len(git.pushed_refs), 1)
+                _, _, options = git.pushed_refs[0]
+                self.assertIn("notify=OWNER", options)
+                self.assertIn("l=Presubmit-Ready+1", options)
 
 
 if __name__ == "__main__":
